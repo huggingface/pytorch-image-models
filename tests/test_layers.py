@@ -522,3 +522,124 @@ def test_convert_splitbn_norm_act():
     torch.testing.assert_close(out, ref)
     assert keys <= set(model.state_dict().keys())
     assert model.train()(x).min() >= 0
+
+
+def test_attention_flex_parity_fx_and_validation():
+    from timm.layers import (
+        Attention,
+        AttentionFlex,
+        AttentionRope,
+        build_flex_padding_mask,
+        build_varlen_meta,
+        get_self_attn,
+        set_attn_backend,
+    )
+    from timm.layers.attention_flex import has_flex, has_sdpa, has_varlen
+    from timm.models._features_fx import get_graph_node_names
+    from timm.models.eva import EvaAttention
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 64)
+    rope = torch.randn(2, 1, 7, 32)
+    mask = torch.zeros(2, 1, 8, 8)
+
+    # State dict & output parity with Attention, AttentionRope (GQA/MQA), and EvaAttention (fused/unfused)
+    cases = [
+        (Attention(64, num_heads=4, qkv_bias=True).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True).eval()),
+        (AttentionRope(64, num_heads=4, num_kv_heads=2, qkv_fused=False, qk_norm=True, norm_layer=nn.LayerNorm).eval(),
+         AttentionFlex(64, num_heads=4, num_kv_heads=2, qkv_fused=False, qk_norm=True, norm_layer=nn.LayerNorm).eval()),
+        (AttentionRope(64, num_heads=4, num_kv_heads=1, qkv_fused=False).eval(),
+         AttentionFlex(64, num_heads=4, num_kv_heads=1, qkv_fused=False).eval()),
+        (EvaAttention(64, num_heads=4, qkv_bias=True, qkv_fused=True, scale_norm=False).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True, k_bias=False, qkv_fused=True).eval()),
+        (EvaAttention(64, num_heads=4, qkv_bias=True, qkv_fused=False, scale_norm=False).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True, k_bias=False, qkv_fused=False).eval()),
+    ]
+    for ref, flex in cases:
+        flex.load_state_dict(ref.state_dict(), strict=True)
+        with torch.no_grad():
+            y_ref = ref(x)
+            y_sdpa = flex(x)
+            set_attn_backend(flex, 'eager')
+            y_eager = flex(x)
+        torch.testing.assert_close(y_sdpa, y_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(y_eager, y_ref, atol=1e-5, rtol=1e-5)
+
+    # Fused GQA / MQA + EVA k_bias=False parity (and eager vs sdpa when PyTorch >= 2.0)
+    for num_kv in (2, 1):
+        m = AttentionFlex(64, num_heads=4, num_kv_heads=num_kv, qkv_fused=True, k_bias=False).eval()
+        with torch.no_grad():
+            y_default = m(x)
+            m.attn_backend = 'eager'
+            y_eager = m(x)
+        torch.testing.assert_close(y_default, y_eager, atol=1e-5, rtol=1e-5)
+
+    # FX tracing (raw symbolic_trace + timm graph extraction preserving attn.softmax / attn.attn_drop)
+    fx_backends = ('eager', 'sdpa') if has_sdpa else ('eager',)
+    for backend in fx_backends:
+        m = AttentionFlex(64, num_heads=4, num_kv_heads=2, qkv_fused=False, attn_backend=backend).eval()
+        gm_no_rope = torch.fx.symbolic_trace(m, concrete_args={'rope': None})
+        gm_rope = torch.fx.symbolic_trace(m)
+        with torch.no_grad():
+            torch.testing.assert_close(gm_no_rope(x, attn_mask=mask), m(x, attn_mask=mask))
+            torch.testing.assert_close(gm_rope(x, rope=rope, attn_mask=mask), m(x, rope=rope, attn_mask=mask))
+
+    class _Wrap(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = AttentionFlex(64, num_heads=4, attn_backend='eager')
+
+        def forward(self, t):
+            return self.attn(t)
+
+    _, ev_nodes = get_graph_node_names(_Wrap())
+    assert 'attn.softmax' in ev_nodes and 'attn.attn_drop' in ev_nodes
+
+    # Validation & factory checks
+    eva_flex_from_cls = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
+    assert isinstance(eva_flex_from_cls, AttentionFlex) and eva_flex_from_cls.q_bias is not None
+    m_drop = AttentionFlex(64, num_heads=4, attn_drop=0.1)
+    with pytest.raises(ValueError):
+        m_drop.attn_backend = 'unknown'
+    if has_varlen:
+        with pytest.raises(ValueError, match='attn_drop'):
+            m_drop.attn_backend = 'varlen'
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            get_self_attn('standard', attn_backend='varlen', use_flex=False)
+    if has_flex:
+        with pytest.raises(ValueError, match='attn_drop'):
+            m_drop.attn_backend = 'flex'
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            get_self_attn('standard', attn_backend='flex', use_flex=False)
+
+    # Explicit AttentionFlex class and partial(AttentionFlex, ...) preserve EVA k_bias=False and attn_backend
+    from functools import partial
+    eva_cls_attn = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
+    assert eva_cls_attn.q_bias is not None and eva_cls_attn.k_bias is not None
+    eva_partial = get_self_attn(
+        'eva', attn_layer=partial(AttentionFlex, qkv_bias_separate=True), attn_backend='eager')
+    eva_partial_attn = eva_partial(64, num_heads=4, qkv_bias=True)
+    assert eva_partial_attn.q_bias is not None and eva_partial_attn.qkv_bias_separate
+    assert eva_partial_attn.attn_backend == 'eager'
+    if has_flex:
+        flex_partial = get_self_attn('eva', attn_layer=partial(AttentionFlex, qkv_bias_separate=True), attn_backend='flex')
+        assert flex_partial(64, num_heads=4).attn_backend == 'flex'
+
+    # Mismatched structured masks & flex + is_causal
+    if torch.cuda.is_available() and has_flex and has_varlen:
+        xc = torch.randn(2, 8, 64, device='cuda', dtype=torch.bfloat16)
+        valid = torch.ones(2, 8, dtype=torch.bool, device='cuda')
+        valid[1, 5:] = False
+        meta = build_varlen_meta(valid)
+        bmask = build_flex_padding_mask(valid, symmetric=True)
+        mf = AttentionFlex(64, num_heads=4, attn_backend='flex').cuda().to(torch.bfloat16).eval()
+        mv = AttentionFlex(64, num_heads=4, attn_backend='varlen').cuda().to(torch.bfloat16).eval()
+        with torch.no_grad():
+            with pytest.raises(TypeError, match='VarlenMeta'):
+                mf(xc, attn_mask=meta)
+            with pytest.raises(TypeError, match='BlockMask'):
+                mv(xc, attn_mask=bmask)
+            with pytest.raises(AssertionError, match='is_causal'):
+                mf(xc, attn_mask=bmask, is_causal=True)
+
