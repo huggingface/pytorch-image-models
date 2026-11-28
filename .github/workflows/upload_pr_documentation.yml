@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@07d98817a2624c1fe067d4268e1f80d1988cfe71  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@911ed7872ad44fe0e1e6f03c232fbf4ab42c5957  # main
     with:
       package_name: timm
     secrets:
