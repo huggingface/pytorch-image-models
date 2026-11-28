@@ -649,6 +649,11 @@ default_cfgs = generate_default_cfgs({
         # hf_hub_id='timm/',
         # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_5M_224_KD.pth'
     ),
+    'emo2_5m_512.dist_in1k': _cfg_v2(
+        # hf_hub_id='timm/',
+        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_5M_512_KD.pth',
+        input_size=(3, 512, 512), pool_size=(16, 16),
+    ),
     'emo2_20m.untrained': _cfg_v2(),
 })
 
@@ -731,6 +736,17 @@ def emo2_5m(pretrained: bool = False, **kwargs: Any) -> EMO:
         dim_heads=(16, 24, 32, 32), drop_path_rate=0.05, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
     )
     return _create_emo('emo2_5m', pretrained=pretrained, **dict(model_args, **kwargs))
+
+
+@register_model
+def emo2_5m_512(pretrained: bool = False, **kwargs: Any) -> EMO:
+    """ EMO2-5M w/ 8x8 attention windows for 512x512 input """
+    model_args = dict(
+        version='v2', depths=(3, 3, 9, 3), embed_dims=(48, 72, 160, 288), exp_ratios=(2., 3., 4., 4.),
+        dim_heads=(16, 24, 32, 32), drop_path_rate=0.05, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        window_sizes=(8, 8, 8, 8),
+    )
+    return _create_emo('emo2_5m_512', pretrained=pretrained, **dict(model_args, **kwargs))
 
 
 @register_model
