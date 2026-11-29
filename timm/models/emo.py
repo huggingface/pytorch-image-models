@@ -595,6 +595,7 @@ def _cfg_v1(**kwargs: Any) -> Dict[str, Any]:
         paper_ids='arXiv:2301.01146',
         paper_name='Rethinking Mobile Block for Efficient Attention-based Models',
         origin_url='https://github.com/zhangzjn/EMO',
+        license='unknown',
         **kwargs,
     )
 
@@ -604,6 +605,7 @@ def _cfg_v2(**kwargs: Any) -> Dict[str, Any]:
         paper_ids='arXiv:2412.06674',
         paper_name='EMOv2: Pushing 5M Vision Model Frontier',
         origin_url='https://github.com/zhangzjn/EMOv2',
+        license='unknown',
         **kwargs,
     )
 
