@@ -40,9 +40,13 @@ _TRAIN_SYNONYM = dict(train=None, training=None)
 _EVAL_SYNONYM = dict(val=None, valid=None, validation=None, eval=None, evaluation=None)
 
 
+def _split_name(split):
+    return split.split('[')[0]
+
+
 def _search_split(root, split):
     # look for sub-folder with name of split in root and use that if it exists
-    split_name = split.split('[')[0]
+    split_name = _split_name(split)
     try_root = os.path.join(root, split_name)
     if os.path.exists(try_root):
         return try_root
@@ -119,7 +123,7 @@ def create_dataset(
         torch_kwargs = dict(root=root, download=download, **kwargs)
         if name in _TORCH_BASIC_DS:
             ds_class = _TORCH_BASIC_DS[name]
-            use_train = split in _TRAIN_SYNONYM
+            use_train = _split_name(split) in _TRAIN_SYNONYM
             ds = ds_class(train=use_train, **torch_kwargs)
         elif name == 'inaturalist' or name == 'inat':
             assert has_inaturalist, 'Please update to PyTorch 1.10, torchvision 0.11+ for Inaturalist'
@@ -130,26 +134,26 @@ def create_dataset(
                 if len(target_type) == 1:
                     target_type = target_type[0]
                 split = split_split[-1]
-            if split in _TRAIN_SYNONYM:
+            if _split_name(split) in _TRAIN_SYNONYM:
                 split = '2021_train'
-            elif split in _EVAL_SYNONYM:
+            elif _split_name(split) in _EVAL_SYNONYM:
                 split = '2021_valid'
             ds = INaturalist(version=split, target_type=target_type, **torch_kwargs)
         elif name == 'places365':
             assert has_places365, 'Please update to a newer PyTorch and torchvision for Places365 dataset.'
-            if split in _TRAIN_SYNONYM:
+            if _split_name(split) in _TRAIN_SYNONYM:
                 split = 'train-standard'
-            elif split in _EVAL_SYNONYM:
+            elif _split_name(split) in _EVAL_SYNONYM:
                 split = 'val'
             ds = Places365(split=split, **torch_kwargs)
         elif name == 'qmnist':
             assert has_qmnist, 'Please update to a newer PyTorch and torchvision for QMNIST dataset.'
-            use_train = split in _TRAIN_SYNONYM
+            use_train = _split_name(split) in _TRAIN_SYNONYM
             ds = QMNIST(train=use_train, **torch_kwargs)
         elif name == 'imagenet':
             torch_kwargs.pop('download')
             assert has_imagenet, 'Please update to a newer PyTorch and torchvision for ImageNet dataset.'
-            if split in _EVAL_SYNONYM:
+            if _split_name(split) in _EVAL_SYNONYM:
                 split = 'val'
             ds = ImageNet(split=split, **torch_kwargs)
         elif name == 'image_folder' or name == 'folder':

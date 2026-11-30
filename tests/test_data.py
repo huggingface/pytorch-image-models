@@ -6,7 +6,7 @@ import pytest
 import torch
 from PIL import Image
 
-from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
+from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform, dataset_factory
 from timm.data.loader import MultiEpochsDataLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
 from timm.data.auto_augment import (
@@ -20,6 +20,18 @@ from timm.data.auto_augment import (
     rand_augment_transform,
 )
 from timm.data.mixup import rand_bbox_minmax
+
+
+def test_torch_dataset_sliced_split_selects_train(monkeypatch):
+    captured = {}
+
+    class FakeCifar:
+        def __init__(self, train, **kwargs):
+            captured['train'] = train
+
+    monkeypatch.setitem(dataset_factory._TORCH_BASIC_DS, 'cifar10', FakeCifar)
+    create_dataset('torch/cifar10', split='train[:100]', download=False)
+    assert captured['train'] is True
 
 
 def test_hfds_sliced_imagefolder_split(tmp_path, monkeypatch):
