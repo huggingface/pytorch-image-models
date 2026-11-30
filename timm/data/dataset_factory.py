@@ -3,6 +3,7 @@
 Hacked together by / Copyright 2021, Ross Wightman
 """
 import os
+import re
 from typing import Optional
 
 from torchvision.datasets import CIFAR100, CIFAR10, MNIST, KMNIST, FashionMNIST, ImageFolder
@@ -38,14 +39,32 @@ _TORCH_BASIC_DS = dict(
 )
 _TRAIN_SYNONYM = dict(train=None, training=None)
 _EVAL_SYNONYM = dict(val=None, valid=None, validation=None, eval=None, evaluation=None)
+_SPLIT_EXPR_RE = re.compile(r'\[[^\]]*\]|\S\s*\+\s*\S')
 
 
-def _search_split(root, split):
+def _is_train_split(split: str, name: str) -> bool:
+    if split in _TRAIN_SYNONYM:
+        return True
+    if split == 'test' or split in _EVAL_SYNONYM:
+        return False
+    raise ValueError(
+        f"Unsupported split '{split}' for torch/{name}. "
+        f"Expected one of: {', '.join((*_TRAIN_SYNONYM, 'test', *_EVAL_SYNONYM))}."
+    )
+
+
+def _search_split(root: str, split: str) -> str:
     # look for sub-folder with name of split in root and use that if it exists
-    split_name = split.split('[')[0]
-    try_root = os.path.join(root, split_name)
+    if not split:
+        return root
+    try_root = os.path.join(root, split)
     if os.path.exists(try_root):
         return try_root
+    if _SPLIT_EXPR_RE.search(split):
+        raise ValueError(
+            f"Unsupported split '{split}' for folder dataset. "
+            f"Split slice/join notation is only supported by TFDS and Hugging Face datasets."
+        )
 
     def _try(syn):
         for s in syn:
@@ -53,9 +72,9 @@ def _search_split(root, split):
             if os.path.exists(try_root):
                 return try_root
         return root
-    if split_name in _TRAIN_SYNONYM:
+    if split in _TRAIN_SYNONYM:
         root = _try(_TRAIN_SYNONYM)
-    elif split_name in _EVAL_SYNONYM:
+    elif split in _EVAL_SYNONYM:
         root = _try(_EVAL_SYNONYM)
     return root
 
@@ -119,7 +138,7 @@ def create_dataset(
         torch_kwargs = dict(root=root, download=download, **kwargs)
         if name in _TORCH_BASIC_DS:
             ds_class = _TORCH_BASIC_DS[name]
-            use_train = split in _TRAIN_SYNONYM
+            use_train = _is_train_split(split, name)
             ds = ds_class(train=use_train, **torch_kwargs)
         elif name == 'inaturalist' or name == 'inat':
             assert has_inaturalist, 'Please update to PyTorch 1.10, torchvision 0.11+ for Inaturalist'
@@ -144,7 +163,7 @@ def create_dataset(
             ds = Places365(split=split, **torch_kwargs)
         elif name == 'qmnist':
             assert has_qmnist, 'Please update to a newer PyTorch and torchvision for QMNIST dataset.'
-            use_train = split in _TRAIN_SYNONYM
+            use_train = _is_train_split(split, name)
             ds = QMNIST(train=use_train, **torch_kwargs)
         elif name == 'imagenet':
             torch_kwargs.pop('download')
