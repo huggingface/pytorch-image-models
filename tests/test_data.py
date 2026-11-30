@@ -6,6 +6,7 @@ import pytest
 import torch
 from PIL import Image
 
+import timm.data.dataset_factory as dataset_factory
 from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
 from timm.data.loader import MultiEpochsDataLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
@@ -70,6 +71,42 @@ def test_torch_dataset_name_case_insensitive(tmp_path):
     Image.new('RGB', (2, 2)).save(tmp_path / 'cat' / '0.png')
     dataset = create_dataset('Torch/Image_Folder', root=str(tmp_path), search_split=False)
     assert len(dataset) == 1
+
+
+def test_torch_boolean_split_validation(monkeypatch):
+    monkeypatch.setitem(dataset_factory._TORCH_BASIC_DS, 'cifar10', lambda train, **kwargs: train)
+    monkeypatch.setattr(dataset_factory, 'has_qmnist', True)
+    monkeypatch.setattr(dataset_factory, 'QMNIST', lambda train, **kwargs: train)
+
+    for name in ('torch/cifar10', 'torch/qmnist'):
+        for split in ('train', 'training'):
+            assert create_dataset(name, split=split) is True
+        for split in ('test', 'val', 'validation', 'eval'):
+            assert create_dataset(name, split=split) is False
+        for split in ('train[:100]', 'train+test', 'trn'):
+            with pytest.raises(ValueError, match='Unsupported split'):
+                create_dataset(name, split=split)
+
+
+def test_folder_search_split_validation(tmp_path):
+    for folder, count in (('train', 1), ('val', 2), ('train+extra', 3), ('data[v2]', 4)):
+        class_dir = tmp_path / folder / 'cat'
+        class_dir.mkdir(parents=True)
+        for idx in range(count):
+            Image.new('RGB', (2, 2)).save(class_dir / f'{idx}.png')
+
+    assert len(create_dataset('', root=str(tmp_path), split='training')) == 1
+    assert len(create_dataset('', root=str(tmp_path), split='validation')) == 2
+    assert len(create_dataset('', root=str(tmp_path), split='train+extra')) == 3
+    assert len(create_dataset('', root=str(tmp_path), split='data[v2]')) == 4
+    assert len(create_dataset('', root=str(tmp_path / 'val'), split='validation')) == 2
+
+    for name in ('', 'torch/image_folder'):
+        for split in (
+            'train[:1]', 'train[:80%]', 'train[4shard]', 'train+val', 'train + validation', 'train[:1]+val[:1]',
+        ):
+            with pytest.raises(ValueError, match='TFDS and Hugging Face'):
+                create_dataset(name, root=str(tmp_path), split=split)
 
 
 @pytest.mark.parametrize('count', [None, 4])
