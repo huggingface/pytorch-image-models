@@ -335,20 +335,21 @@ class TinyNeXt(nn.Module):
         else:
             stages = self.stages[:max_index + 1]
 
+        feat_idx = -1
         for feat_idx, stage in enumerate(stages):
             x = stage(x)
             if feat_idx in take_indices:
-                if norm and feat_idx == last_idx:
-                    x_inter = self.norm(x)  # applying final norm last intermediate
-                else:
-                    x_inter = x
-                intermediates.append(x_inter)
+                intermediates.append(x)
 
         if intermediates_only:
+            if norm and last_idx in take_indices:
+                intermediates[-1] = self.norm(intermediates[-1])
             return intermediates
 
         if feat_idx == last_idx:
             x = self.norm(x)
+            if norm and last_idx in take_indices:
+                intermediates[-1] = x
 
         return x, intermediates
 
@@ -364,7 +365,7 @@ class TinyNeXt(nn.Module):
         prune_end = max_index < len(self.stages) - 1
         if prune_norm or prune_end:
             self.norm = nn.Identity()
-        self.stages = self.stages[:max_index + 1]  # truncate blocks w/ stem as idx 0
+        self.stages = self.stages[:max_index + 1]  # truncate stages
         if prune_end:
             # features now end at the last kept tap, the head is sized for the final features so it goes too
             self.num_features = self.head_hidden_size = self.feature_info[max_index]['num_chs']
