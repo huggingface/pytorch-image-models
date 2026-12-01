@@ -5,7 +5,7 @@ and regenerate. -->
 
 **Category:** Efficient/Mobile · **Code:**
 [`timm/models/tinynext.py`](https://github.com/huggingface/pytorch-image-models/blob/main/timm/models/tinynext.py) ·
-**Architectures:** 3 · **Pretrained weights:** 0 (0 with ImageNet-1k results)
+**Architectures:** 3 · **Pretrained weights:** 3 (0 with ImageNet-1k results)
 
 TinyNeXt is a tiny hybrid vision transformer for TinyML, combining convolutional stages with lightweight attention.
 
@@ -17,6 +17,12 @@ TinyNeXt is a tiny hybrid vision transformer for TinyML, combining convolutional
 
 See the [Quickstart](../quickstart) for loading pretrained weights, image preprocessing and fine-tuning, and [Feature
 Extraction](../feature_extraction) for using the models as backbones.
+
+```py
+>>> import timm
+>>> model = timm.create_model('tinynext_m.in1k', pretrained=True)
+>>> data_config = timm.data.resolve_model_data_config(model)
+```
 
 ## Model API support
 
@@ -40,9 +46,9 @@ architectures of the same class are expected to behave the same. See the [Model 
 
 | Architecture | Params (M) | GMACs | Input size | Pretrained weights |
 |---|---:|---:|---:|---:|
-| `tinynext_m` | 2.33 | - | 224 | 0 |
-| `tinynext_s` | 1.31 | - | 224 | 0 |
-| `tinynext_t` | 1.03 | - | 224 | 0 |
+| `tinynext_m` | 2.33 | - | 224 | 1 |
+| `tinynext_s` | 1.31 | - | 224 | 1 |
+| `tinynext_t` | 1.03 | - | 224 | 1 |
 
 GMACs and parameter counts are for the default input size and classifier of each architecture, from the [benchmark
 results](https://github.com/huggingface/pytorch-image-models/tree/main/results).
@@ -54,7 +60,11 @@ Top-1 is ImageNet-1k validation accuracy from
 the listed eval size, - if the weight has no ImageNet-1k result (e.g. pretraining or image-text weights). Classes is the
 size of the pretrained classifier, none for weights without one.
 
-No pretrained weights.
+| Weight | Input size | Top-1 (%) | Eval size | Classes | License | Hub |
+|---|---:|---:|---:|---:|---|---|
+| `tinynext_m.in1k` | 224 | - | - | 1000 | mit | [timm](https://huggingface.co/timm/tinynext_m.in1k) |
+| `tinynext_s.in1k` | 224 | - | - | 1000 | mit | [timm](https://huggingface.co/timm/tinynext_s.in1k) |
+| `tinynext_t.in1k` | 224 | - | - | 1000 | mit | [timm](https://huggingface.co/timm/tinynext_t.in1k) |
 
 ## Citation
 

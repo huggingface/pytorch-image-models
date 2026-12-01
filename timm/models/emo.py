@@ -612,48 +612,37 @@ def _cfg_v2(**kwargs: Any) -> Dict[str, Any]:
 
 default_cfgs = generate_default_cfgs({
     'emo_1m.in1k': _cfg_v1(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMO/blob/main/resources/EMO_1M/net.pth'
+        hf_hub_id='timm/',
     ),
     'emo_2m.in1k': _cfg_v1(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMO/blob/main/resources/EMO_2M/net.pth'
+        hf_hub_id='timm/',
     ),
     'emo_5m.in1k': _cfg_v1(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMO/blob/main/resources/EMO_5M/net.pth'
+        hf_hub_id='timm/',
     ),
     'emo_6m.in1k': _cfg_v1(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMO/blob/main/resources/EMO_6M/net.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_1m.in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_1M_224.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_1m.dist_in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_1M_224_KD.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_2m.in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_2M_224.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_2m.dist_in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_2M_224_KD.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_5m.in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_5M_224.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_5m.dist_in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_5M_224_KD.pth'
+        hf_hub_id='timm/',
     ),
     'emo2_5m_512.dist_in1k': _cfg_v2(
-        # hf_hub_id='timm/',
-        # url='https://github.com/zhangzjn/EMOv2/blob/main/resources/Cls/EMOv2_5M_512_KD.pth',
+        hf_hub_id='timm/',
         input_size=(3, 512, 512), pool_size=(16, 16),
     ),
     'emo2_20m.untrained': _cfg_v2(),
