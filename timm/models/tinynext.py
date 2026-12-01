@@ -459,16 +459,13 @@ def _cfg(url: str = '', **kwargs: Any) -> Dict[str, Any]:
 
 default_cfgs = generate_default_cfgs({
     'tinynext_t.in1k': _cfg(
-        # hf_hub_id='timm/'
-        # url="https://github.com/yuffeenn/TinyNeXt/blob/main/classification/logs/tinynext_t/tinynext_t.pth",
+        hf_hub_id='timm/',
     ),
     'tinynext_s.in1k': _cfg(
-        # hf_hub_id='timm/',
-        # url="https://github.com/yuffeenn/TinyNeXt/blob/main/classification/logs/tinynext_s/tinynext_s.pth",
+        hf_hub_id='timm/',
     ),
     'tinynext_m.in1k': _cfg(
-        # hf_hub_id='timm/',
-        # url="https://github.com/yuffeenn/TinyNeXt/blob/main/classification/logs/tinynext_m/tinynext_m.pth",
+        hf_hub_id='timm/',
     ),
 })
 
