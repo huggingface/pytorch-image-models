@@ -606,13 +606,6 @@ FAMILIES: Dict[str, Dict[str, Any]] = {
             'the `_enc` variants keep the native projector that maps the tokens to the language model width.'
         ),
     ),
-    'rapidnet': dict(
-        title='RapidNet',
-        category='Efficient/Mobile',
-        description=(
-            'RapidNet is a mobile backbone using multi-level dilated convolutions for efficient feature extraction.'
-        ),
-    ),
     'rdnet': dict(
         title='RDNet',
         category='CNN',
