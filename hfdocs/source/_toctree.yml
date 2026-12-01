@@ -211,8 +211,6 @@
       title: MobileViT
     - local: models/lcnetv2
       title: PP-LCNetV2
-    - local: models/rapidnet
-      title: RapidNet
     - local: models/repghost
       title: RepGhost
     - local: models/repvit
