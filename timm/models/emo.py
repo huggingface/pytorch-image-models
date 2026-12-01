@@ -12,11 +12,11 @@ EMO: Rethinking Mobile Block for Efficient Attention-based Models(ICCV2023)
 }
 
 EMOv2: Pushing 5M Vision Model Frontier(TPAMI2025)
-- `Emov2: Pushing 5 m vision model frontier` - https://arxiv.org/abs/2412.06674
+- `EMOv2: Pushing 5M Vision Model Frontier` - https://arxiv.org/abs/2412.06674
 - code: https://github.com/zhangzjn/EMOv2
 
 @article{zhang2025emov2,
-  title={Emov2: Pushing 5 m vision model frontier},
+  title={EMOv2: Pushing 5M Vision Model Frontier},
   author={Zhang, Jiangning and Hu, Teng and He, Haoyang and Xue, Zhucun and Wang, Yabiao and Wang, Chengjie and Liu, Yong and Li, Xiangtai and Tao, Dacheng},
   journal={IEEE Transactions on Pattern Analysis and Machine Intelligence},
   year={2025},
@@ -273,7 +273,7 @@ class Stage(nn.Module):
                 version=version,
                 **dd,
             ))
-        self.blocks = nn.Sequential(*blocks) if blocks else nn.Identity()
+        self.blocks = nn.Sequential(*blocks)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.downsample(x)
@@ -298,8 +298,9 @@ class EMO(nn.Module):
             dim_heads: Tuple[int, ...] = (32, 32, 32, 32),
             window_sizes: Tuple[int, ...] = (7, 7, 7, 7),
             attn_ss: Tuple[bool, ...] = (False, False, True, True),
-            attn_drop: float = 0.,
             drop_rate: float = 0.,
+            proj_drop_rate: float = 0.,
+            attn_drop_rate: float = 0.,
             drop_path_rate: float = 0.,
             layer_scale_init_value: Optional[float] = None,
             version: str = 'v1',
@@ -324,7 +325,7 @@ class EMO(nn.Module):
                 nn.BatchNorm2d(stem_dim, eps=1e-6, **dd),
                 nn.SiLU(),
                 SqueezeExcite(stem_dim, rd_ratio=1, act_layer=act_layers[0], **dd),
-                nn.Dropout(drop_rate),
+                nn.Dropout(proj_drop_rate),
                 nn.Conv2d(stem_dim, stem_dim, 1, bias=False, **dd)
             )
         else:
@@ -355,8 +356,8 @@ class EMO(nn.Module):
                 dim_head=dim_heads[i],
                 window_size=window_sizes[i],
                 attn_s=attn_ss[i],
-                drop=drop_rate,
-                attn_drop=attn_drop,
+                drop=proj_drop_rate,
+                attn_drop=attn_drop_rate,
                 dpr=dprs[sum(depths[:i]):sum(depths[:i + 1])],
                 layer_scale_init_value=layer_scale_init_value,
                 version=version,
@@ -463,20 +464,21 @@ class EMO(nn.Module):
         else:
             stages = self.stages[:max_index + 1]
 
+        feat_idx = -1
         for feat_idx, stage in enumerate(stages):
             x = stage(x)
             if feat_idx in take_indices:
-                if norm and feat_idx == last_idx:
-                    x_inter = self.norm(x)  # applying final norm last intermediate
-                else:
-                    x_inter = x
-                intermediates.append(x_inter)
+                intermediates.append(x)
 
         if intermediates_only:
+            if norm and last_idx in take_indices:
+                intermediates[-1] = self.norm(intermediates[-1])
             return intermediates
 
         if feat_idx == last_idx:
             x = self.norm(x)
+            if norm and last_idx in take_indices:
+                intermediates[-1] = x
 
         return x, intermediates
 
@@ -500,7 +502,7 @@ class EMO(nn.Module):
         prune_end = max_index < len(self.stages) - 1
         if prune_norm or prune_end:
             self.norm = nn.Identity()  # final norm is sized for (and only applied to) the last stage
-        self.stages = self.stages[:max_index + 1]  # truncate blocks w/ stem as idx 0
+        self.stages = self.stages[:max_index + 1]  # truncate stages
         if prune_end:
             # features now end at the last kept tap, the head is sized for the final features so it goes too
             self.num_features = self.head_hidden_size = self.feature_info[max_index]['num_chs']
@@ -527,6 +529,8 @@ class EMO(nn.Module):
 
 
 def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: nn.Module) -> Dict[str, torch.Tensor]:
+    if 'stem.0.weight' in state_dict:
+        return state_dict
     out_dict = {}
     for k, v in state_dict.items():
         if k.startswith('stage0.'):
@@ -664,7 +668,7 @@ def emo_1m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO-1M """
     model_args = dict(
         version='v1', depths=(2, 2, 8, 3), embed_dims=(32, 48, 80, 168), exp_ratios=(2., 2.5, 3.0, 3.5),
-        dim_heads=(16, 16, 20, 21), drop_path_rate=0.04036,
+        dim_heads=(16, 16, 20, 21),
     )
     return _create_emo('emo_1m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -674,7 +678,7 @@ def emo_2m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO-2M """
     model_args = dict(
         version='v1', depths=(3, 3, 9, 3), embed_dims=(32, 48, 120, 200), exp_ratios=(2., 2.5, 3.0, 3.5),
-        dim_heads=(16, 16, 20, 20), drop_path_rate=0.05,
+        dim_heads=(16, 16, 20, 20),
     )
     return _create_emo('emo_2m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -684,7 +688,7 @@ def emo_5m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO-5M """
     model_args = dict(
         version='v1', depths=(3, 3, 9, 3), embed_dims=(48, 72, 160, 288), exp_ratios=(2., 3., 4., 4.),
-        dim_heads=(24, 24, 32, 32), drop_path_rate=0.05,
+        dim_heads=(24, 24, 32, 32),
     )
     return _create_emo('emo_5m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -694,7 +698,7 @@ def emo_6m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO-6M """
     model_args = dict(
         version='v1', depths=(3, 3, 9, 3), embed_dims=(48, 72, 160, 320), exp_ratios=(2., 3., 4., 5.),
-        dim_heads=(16, 24, 20, 32), drop_path_rate=0.05,
+        dim_heads=(16, 24, 20, 32),
     )
     return _create_emo('emo_6m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -704,7 +708,7 @@ def emo2_1m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO2-1M """
     model_args = dict(
         version='v2', depths=(2, 2, 8, 3), embed_dims=(32, 48, 80, 180), exp_ratios=(2., 2.5, 3.0, 3.5),
-        dim_heads=(16, 16, 20, 20), drop_path_rate=0.04036, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        dim_heads=(16, 16, 20, 20), layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
     )
     return _create_emo('emo2_1m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -714,7 +718,7 @@ def emo2_2m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO2-2M """
     model_args = dict(
         version='v2', depths=(3, 3, 9, 3), embed_dims=(32, 48, 120, 200), exp_ratios=(2., 2.5, 3.0, 3.5),
-        dim_heads=(16, 16, 20, 20), drop_path_rate=0.05, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        dim_heads=(16, 16, 20, 20), layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
     )
     return _create_emo('emo2_2m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -724,7 +728,7 @@ def emo2_5m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO2-5M """
     model_args = dict(
         version='v2', depths=(3, 3, 9, 3), embed_dims=(48, 72, 160, 288), exp_ratios=(2., 3., 4., 4.),
-        dim_heads=(16, 24, 32, 32), drop_path_rate=0.05, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        dim_heads=(16, 24, 32, 32), layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
     )
     return _create_emo('emo2_5m', pretrained=pretrained, **dict(model_args, **kwargs))
 
@@ -734,7 +738,7 @@ def emo2_5m_512(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO2-5M w/ 8x8 attention windows for 512x512 input """
     model_args = dict(
         version='v2', depths=(3, 3, 9, 3), embed_dims=(48, 72, 160, 288), exp_ratios=(2., 3., 4., 4.),
-        dim_heads=(16, 24, 32, 32), drop_path_rate=0.05, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        dim_heads=(16, 24, 32, 32), layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
         window_sizes=(8, 8, 8, 8),
     )
     return _create_emo('emo2_5m_512', pretrained=pretrained, **dict(model_args, **kwargs))
@@ -745,6 +749,6 @@ def emo2_20m(pretrained: bool = False, **kwargs: Any) -> EMO:
     """ EMO2-20M """
     model_args = dict(
         version='v2', depths=(3, 3, 13, 3), embed_dims=(64, 128, 320, 448), exp_ratios=(2., 3., 4., 4.),
-        dim_heads=(16, 32, 32, 32), drop_path_rate=0.1, layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
+        dim_heads=(16, 32, 32, 32), layer_scale_init_value=1e-6, dw_kss=(5, 5, 5, 5),
     )
     return _create_emo('emo2_20m', pretrained=pretrained, **dict(model_args, **kwargs))
