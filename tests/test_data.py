@@ -367,3 +367,205 @@ def test_eval_transform_center_crop_uses_requested_interpolation(img_size, inter
     transform = create_transform(input_size=(3, *img_size), interpolation=interpolation, crop_pct=0.875)
     resize = transform.transforms[0]
     assert resize.interpolation == str_to_interp_mode(interpolation)
+
+
+def test_transform_backend_registry_and_kwargs():
+    from timm.data.transform_backends import TorchvisionBackend, TransformBackendKind, get_backend, list_backends
+
+    # the kinds are a closed set, a kind or its name selects the backend
+    assert list_backends() == tuple(kind.value for kind in TransformBackendKind)
+    assert 'torchvision' in list_backends()
+    assert TransformBackendKind('torchvision') == 'torchvision'
+    assert TorchvisionBackend.name() is TransformBackendKind.TORCHVISION
+    assert isinstance(get_backend(TransformBackendKind.TORCHVISION), TorchvisionBackend)
+    backend = get_backend('torchvision')
+    assert isinstance(backend, TorchvisionBackend)
+    assert get_backend(backend) is backend
+    assert not backend.loads_bytes
+    with pytest.raises(ValueError, match='backend must be one of'):
+        get_backend('unknown')
+    with pytest.raises(ValueError, match='backend must be one of'):
+        create_transform(input_size=(3, 16, 16), backend='unknown')
+    with pytest.raises(ValueError, match='backend_kwargs'):
+        get_backend('torchvision', {'device': 'cpu'})
+    with pytest.raises(ValueError, match='backend instance'):
+        get_backend(backend, {'device': 'cpu'})
+
+
+def test_transform_backend_resolves_timm_ops_before_library_ops():
+    import torchvision.transforms
+    from timm.data import transforms
+    from timm.data.transform_backends import get_backend
+
+    backend = get_backend('torchvision')
+    assert backend.ResizeKeepRatio is transforms.ResizeKeepRatio
+    assert backend.str_to_interp_mode is transforms.str_to_interp_mode
+    assert backend.Resize is torchvision.transforms.Resize
+    assert backend.Compose is torchvision.transforms.Compose
+    assert backend.ToTensor is transforms.ToTensor  # timm's op shadows the library's
+    with pytest.raises(AttributeError, match='no op'):
+        backend.NoSuchOp
+
+
+def test_create_loader_applies_the_backend_loader_adapter():
+    from timm.data.transform_backends import LoaderAdapter, TorchvisionBackend
+
+    class Backend(TorchvisionBackend):
+        def create_loader_adapter(self, transform, batch_size, collate_fn):
+            calls.append(('create_loader_adapter', batch_size))
+            return LoaderAdapter(
+                transform=lambda x: (transform(x), 'adapted'),
+                collate_fn=lambda batch: [sample[0] for sample in batch],
+                wrap_loader=lambda loader: ('wrapped', loader),
+            )
+
+    calls = []
+    backend = Backend()
+    dataset = torch.utils.data.TensorDataset(torch.zeros(3, 3, 8, 8))
+    dataset.transform = None
+
+    tag, loader = create_loader(
+        dataset,
+        input_size=(3, 8, 8),
+        batch_size=2,
+        use_prefetcher=False,
+        num_workers=0,
+        backend=backend,
+    )
+
+    assert tag == 'wrapped'
+    assert calls == [('create_loader_adapter', 2)]
+    assert dataset.transform(Image.new('RGB', (8, 8)))[1] == 'adapted'
+    assert loader.collate_fn is not None and loader.batch_size == 2
+
+
+def test_create_transform_with_a_backend_instance_matches_the_name():
+    from timm.data.transform_backends import get_backend
+
+    image = Image.new('RGB', (40, 30), color=(10, 20, 30))
+    by_name = create_transform(input_size=(3, 16, 16), backend='torchvision')(image)
+    by_instance = create_transform(input_size=(3, 16, 16), backend=get_backend('torchvision'))(image)
+    assert torch.equal(by_name, by_instance)
+
+
+def _backend_names():
+    from timm.data.transform_backends import list_backends
+
+    return list_backends()
+
+
+@pytest.mark.parametrize('backend', _backend_names())
+@pytest.mark.parametrize('is_training', [False, True])
+@pytest.mark.parametrize('use_prefetcher', [False, True])
+def test_create_transform_builds_pipelines_for_each_backend(backend, is_training, use_prefetcher):
+    image = Image.new('RGB', (48, 32), color=(10, 20, 30))
+    transform = create_transform(
+        input_size=(3, 16, 16),
+        is_training=is_training,
+        use_prefetcher=use_prefetcher,
+        backend=backend,
+    )
+    out = transform(image)
+    assert out.shape == (3, 16, 16)
+    assert out.dtype == (torch.uint8 if use_prefetcher else torch.float32)
+
+
+@pytest.mark.parametrize('backend', _backend_names())
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        dict(is_training=True, no_aug=True),
+        dict(is_training=True, auto_augment='rand-m9-mstd0.5', re_prob=0.25),
+        dict(is_training=True, color_jitter=0.4, grayscale_prob=0.5, gaussian_blur_prob=0.5, vflip=0.5),
+        dict(is_training=True, train_crop_mode='rkrc'),
+        dict(is_training=True, normalize=False),
+        dict(is_training=False, crop_mode='squash'),
+        dict(is_training=False, crop_mode='border'),
+        dict(is_training=False, input_size=(3, 16, 24)),
+        dict(is_training=False, normalize=False),
+    ],
+    ids=lambda kwargs: '-'.join(f'{k}={v}' for k, v in kwargs.items()),
+)
+def test_create_transform_pipeline_variants_for_each_backend(backend, kwargs):
+    kwargs = dict(dict(input_size=(3, 16, 16)), **kwargs)
+    transform = create_transform(backend=backend, **kwargs)
+    out = transform(Image.new('RGB', (48, 32), color=(10, 20, 30)))
+    assert out.shape == kwargs['input_size']
+
+
+@pytest.mark.parametrize('backend', _backend_names())
+def test_create_transform_separate_returns_three_stages_for_each_backend(backend):
+    primary, secondary, final = create_transform(
+        input_size=(3, 16, 16),
+        is_training=True,
+        auto_augment='rand-m9-mstd0.5',
+        separate=True,
+        backend=backend,
+    )
+    img = primary(Image.new('RGB', (48, 32)))
+    assert img.size == (16, 16)
+    assert final(secondary(img)).shape == (3, 16, 16)
+
+
+@pytest.mark.parametrize('backend', _backend_names())
+@pytest.mark.parametrize('is_training', [False, True])
+def test_create_transform_naflex_for_each_backend(backend, is_training):
+    # not every backend supports NaFlex, they must either build it or refuse with NotImplementedError
+    try:
+        transform = create_transform(
+            input_size=(3, 16, 16),
+            is_training=is_training,
+            naflex=True,
+            patch_size=8,
+            max_seq_len=16,
+            backend=backend,
+        )
+    except NotImplementedError:
+        return
+    assert callable(transform)
+
+
+def _recording_backend(unsupported=()):
+    """Create a torchvision based backend that records the ops the factory builds from it."""
+    from timm.data.transform_backends import TorchvisionBackend
+
+    built = []
+    checked = []
+
+    class RecordingBackend(TorchvisionBackend):
+        def __getattr__(self, name):
+            attr = super().__getattr__(name)
+            built.append(name)
+            return attr
+
+        def check_supported(self, **options):
+            checked.append({k: v for k, v in options.items() if v})
+            for option in unsupported:
+                if options.get(option):
+                    raise NotImplementedError(f"recording backend doesn't support {option}")
+
+    return RecordingBackend(), built, checked
+
+
+@pytest.mark.parametrize('is_training', [False, True])
+def test_create_transform_builds_ops_from_the_selected_backend(is_training):
+    backend, built, checked = _recording_backend()
+
+    transform = create_transform(input_size=(3, 16, 16), is_training=is_training, backend=backend)
+
+    assert transform(Image.new('RGB', (48, 32))).shape == (3, 16, 16)
+    assert 'Compose' in built and 'Normalize' in built
+    assert 'RandomResizedCropAndInterpolation' in built if is_training else 'CenterCrop' in built
+    assert checked  # the factory asked the backend what it supports
+
+
+def test_create_transform_rejects_options_the_backend_does_not_support():
+    backend, _, _ = _recording_backend(unsupported=('auto_augment', 'naflex'))
+
+    create_transform(input_size=(3, 16, 16), is_training=True, backend=backend)  # nothing unsupported enabled
+    with pytest.raises(NotImplementedError, match='auto_augment'):
+        create_transform(
+            input_size=(3, 16, 16), is_training=True, auto_augment='rand-m9-mstd0.5', backend=backend,
+        )
+    with pytest.raises(NotImplementedError, match='naflex'):
+        create_transform(input_size=(3, 16, 16), is_training=False, naflex=True, backend=backend)

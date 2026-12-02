@@ -183,6 +183,14 @@ Transform behavior:
 - `create_transform` and `create_loader` default to `bilinear` interpolation and ImageNet mean / std, not the model's
   values. Pass the resolved data config to match the model's pretraining.
 
+Transform backends:
+
+- `create_transform` and `create_loader` take `backend`, a name from [`list_backends`](#timm.data.list_backends)
+  (default `'torchvision'`) or a [`BaseTransformsBackend`](#timm.data.BaseTransformsBackend) subclass,
+  and `backend_kwargs` with backend-specific config.
+- A backend raises `NotImplementedError` for an enabled option it doesn't support, e.g. `auto_augment` or NaFlex.
+- `train.py` and `validate.py` select it with `--transform-backend` and `--transform-backend-kwargs key=value ...`.
+
 ### Datasets
 
 [`create_dataset`](#timm.data.create_dataset) selects the dataset implementation and reader from a prefix of `name`:
@@ -335,6 +343,9 @@ The `train.py` options are:
 [[autodoc]] timm.data.auto_augment_transform
 [[autodoc]] timm.data.auto_augment.augment_and_mix_transform
 [[autodoc]] timm.data.random_erasing.RandomErasing
+[[autodoc]] timm.data.get_backend
+[[autodoc]] timm.data.list_backends
+[[autodoc]] timm.data.BaseTransformsBackend
 
 ### Datasets
 
