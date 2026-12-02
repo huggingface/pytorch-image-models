@@ -25,6 +25,7 @@ from collections import OrderedDict
 from contextlib import suppress
 from datetime import datetime
 from functools import partial
+from operator import length_hint
 
 import torch
 import torch.nn as nn
@@ -36,7 +37,10 @@ from timm.data import (
     create_dataset,
     create_loader,
     create_naflex_loader,
+    dataset_info_from_dataset,
+    dataset_info_to_label_config,
     resolve_input_data_config,
+    validate_split_class_maps,
     Mixup,
     FastCollateMixup,
     AugMixDataset,
@@ -115,6 +119,9 @@ group.add_argument('--dataset-download', action='store_true', default=False,
                    help='Allow download of dataset for torch/ and tfds/ datasets that support it.')
 group.add_argument('--class-map', default='', type=str, metavar='FILENAME',
                    help='path to class to idx mapping file (default: "")')
+group.add_argument('--dataset-info', default=None, type=str, metavar='FILENAME',
+                   help='path to dataset info file (.json, .yaml, or HF README.md) specifying label names '
+                        'and descriptions (jsonl datasets; overrides dataset root sidecar, default: None)')
 group.add_argument('--input-img-mode', default=None, type=str,
                    help='Dataset image conversion mode for input images.')
 group.add_argument('--input-key', default=None, type=str,
@@ -916,6 +923,7 @@ def main():
         split=args.train_split,
         is_training=True,
         class_map=args.class_map,
+        dataset_info=args.dataset_info or None,
         download=args.dataset_download,
         batch_size=args.batch_size,
         seed=args.seed,
@@ -929,6 +937,7 @@ def main():
         trust_remote_code=args.dataset_trust_remote_code,
     )
 
+    pure_kd = args.kd_model_name is not None and args.task_loss_weight == 0
     dataset_eval = None
     if args.val_split:
         dataset_eval = create_dataset(
@@ -937,6 +946,7 @@ def main():
             split=args.val_split,
             is_training=False,
             class_map=args.class_map,
+            dataset_info=args.dataset_info or None,
             download=args.dataset_download,
             batch_size=args.batch_size,
             input_img_mode=input_img_mode,
@@ -947,6 +957,31 @@ def main():
             num_samples=args.val_num_samples,
             trust_remote_code=args.dataset_trust_remote_code,
         )
+        train_reader = getattr(dataset_train, 'reader', None)
+        eval_reader = getattr(dataset_eval, 'reader', None)
+        if (
+                args.train_split != args.val_split
+                and getattr(train_reader, 'metadata_path', None) is not None
+                and getattr(eval_reader, 'metadata_path', None) is not None
+                and not train_reader.split_matched
+                and not eval_reader.split_matched
+                and os.path.realpath(train_reader.metadata_path) == os.path.realpath(eval_reader.metadata_path)
+        ):
+            raise ValueError(
+                f"Both train and validation splits loaded all records from '{train_reader.metadata_path}' "
+                f"(no split filename, 'split' field, or image path prefix matched). "
+                f"Add split metadata, use per-split manifests, or pass --val-split '' to disable validation."
+            )
+        if not pure_kd:
+            class_map_warning = validate_split_class_maps(dataset_train, dataset_eval)
+            if class_map_warning and utils.is_primary(args):
+                _logger.warning(class_map_warning)
+
+    # Extract before AugMixDataset wrapping hides dataset_train.reader; skip when pure KD ignores train labels.
+    train_label_info = (
+        dataset_info_from_dataset(dataset_train, num_classes=model.num_classes)
+        if utils.is_primary(args) and not pure_kd else None
+    )
 
     # create data loaders w/ augmentation pipeline
     train_interpolation = args.train_interpolation
@@ -1362,11 +1397,20 @@ def main():
             max_history=args.checkpoint_hist,
             task=task,
         )
-        if args.resume and os.path.dirname(os.path.abspath(args.resume)) == os.path.abspath(output_dir):
+        in_place_resume = bool(
+            args.resume and os.path.dirname(os.path.abspath(args.resume)) == os.path.abspath(output_dir)
+        )
+        if in_place_resume:
             # resuming in place, carry on the ranked checkpoint history and best metric tracking
             saver.load_state_dict_from_checkpoint(args.resume)
         with open(os.path.join(output_dir, 'args.yaml'), 'w') as f:
             f.write(args_text)
+        label_info_path = os.path.join(output_dir, 'label_info.json')
+        if train_label_info is not None:
+            with open(label_info_path, 'w', encoding='utf-8') as f:
+                json.dump(dataset_info_to_label_config(train_label_info), f, indent=2)
+        elif not in_place_resume and os.path.isfile(label_info_path):
+            os.remove(label_info_path)
 
         if args.log_wandb:
             if has_wandb:
@@ -1794,7 +1838,7 @@ def validate(
     model.eval()
 
     end = time.perf_counter()
-    last_idx = len(loader) - 1
+    last_idx = length_hint(loader) - 1
     with torch.inference_mode():
         for batch_idx, (input, target) in enumerate(loader):
             last_batch = batch_idx == last_idx
@@ -1833,7 +1877,7 @@ def validate(
             time_now = time.perf_counter()
             batch_time_m.update(time_now - end)
             end = time_now
-            if utils.is_primary(args) and (last_batch or batch_idx % args.log_interval == 0):
+            if last_idx >= 0 and utils.is_primary(args) and (last_batch or batch_idx % args.log_interval == 0):
                 log_name = 'Test' + log_suffix
                 metric_text = '  '.join(f'{name}: {value:.4f}' for name, value in evaluator.summary().items())
                 _logger.info(
