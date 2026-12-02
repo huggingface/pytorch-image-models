@@ -97,6 +97,8 @@ class NaFlexCollator:
                 - patch_coord: Coordinates for each patch (y, x)
                 - patch_valid: Valid indicators
         """
+        if isinstance(batch[0], dict):
+            raise TypeError('NaFlexCollator does not support dict sample columns.')
         assert isinstance(batch[0], tuple)
         batch_size = len(batch)
 

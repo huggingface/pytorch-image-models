@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse
 
 import torch
@@ -36,7 +36,7 @@ from .class_map import load_class_map, remap_target
 from .targets import (
     check_target_format, get_field, has_field, multi_field_class_to_idx, multi_field_target, parse_target_keys,
 )
-from .reader import Reader
+from .reader import Reader, normalize_filename_value, warn_streaming_filenames
 from .shared_count import SharedCount
 
 _logger = logging.getLogger(__name__)
@@ -74,7 +74,7 @@ def _load_info(root, names=('_info.json', 'info.json')):
 
 @dataclass
 class SplitInfo:
-    num_samples: int
+    num_samples: Optional[int]
     filenames: Tuple[str]
     shard_lengths: Tuple[int] = ()
     alt_label: str = ''
@@ -130,7 +130,7 @@ def _parse_split_info(split: str, info: Dict, root: Union[str, os.PathLike]):
         # split in WDS string braceexpand format, sample count can be included with a | separator
         # ex: `dataset-split-{0000..9999}.tar|100000` for 9999 shards, covering 100,000 samples
         split = split.split('|')
-        num_samples = 0
+        num_samples = None
         split_name = ''
         if len(split) > 1:
             num_samples = int(split[1])
@@ -186,33 +186,61 @@ def _decode(
         image_mode='RGB',
         target_key=None,
         alt_label='',
+        want_input: bool = True,
+        want_filename: bool = False,
+        filename_key: Optional[str] = None,
+        extra_columns: Sequence[str] = (),
+        for_filenames: bool = False,
 ):
     """ Custom sample decode
-    * decode and convert PIL Image
+    * decode and convert PIL Image (when want_input is True)
     * resolve the target: the .cls byte string as an int when no key is set, otherwise from the json sidecar,
       either the target_key (or the split's alt_label) field holding an int, or a list (class indices, or a
       multi-hot vector under the 'multihot' target format) passed through for the target transform,
       or a tuple of binary field names whose on (> 0) fields form the multi-label index list
-    * pass through JSON byte string (if it exists) without parse
+    * resolve sample filename and extra columns (json sidecar takes precedence over direct tar members)
     """
-    json_key = target_key or alt_label
-    if json_key:
+    meta = None
+    meta_loaded = False
+
+    def _get_meta():
+        nonlocal meta, meta_loaded
+        if not meta_loaded:
+            meta_loaded = True
+            if 'json' in sample and sample['json'] is not None:
+                try:
+                    parsed = json.loads(sample['json'])
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+                    raise WdsTargetKeyError(
+                        f"ReaderWds: invalid json sidecar in sample '{sample.get('__key__')}': {e}"
+                    ) from e
+                if not isinstance(parsed, dict):
+                    raise WdsTargetKeyError(
+                        f"ReaderWds: expected JSON object in sidecar of sample '{sample.get('__key__')}', "
+                        f'got {type(parsed).__name__}.'
+                    )
+                meta = parsed
+        return meta
+
+    if target_key is False or target_key == '':
+        target = -1
+    elif (json_key := target_key or alt_label):
         # targets are encoded in json metadata, missing sidecar / key is a hard error (see log_and_continue)
         multi_field = isinstance(json_key, (tuple, list))
         keys = tuple(json_key) if multi_field else (json_key,)
-        if 'json' not in sample:
+        meta_dict = _get_meta()
+        if meta_dict is None:
             raise WdsTargetKeyError(
                 f"Target key(s) {list(keys)} require a json sidecar, sample '{sample.get('__key__')}' has none.")
-        meta = json.loads(sample['json'])
-        missing = [key for key in keys if not has_field(meta, key)]
+        missing = [key for key in keys if not has_field(meta_dict, key)]
         if missing:
             raise WdsTargetKeyError(
                 f"Target key(s) {missing} not found in the json sidecar of sample '{sample.get('__key__')}', "
-                f"available keys: {sorted(meta)}.")
+                f"available keys: {sorted(meta_dict)}.")
         if multi_field:
-            target = multi_field_target(meta, keys)
+            target = multi_field_target(meta_dict, keys)
         else:
-            target = get_field(meta, json_key)
+            target = get_field(meta_dict, json_key)
             if isinstance(target, (list, tuple)):
                 target = list(target)  # index list or multi-hot vector, values left for the target transform
             else:
@@ -223,17 +251,80 @@ def _decode(
     else:
         target = int(sample['cls'])
 
-    # decode image
-    img = getfirst(sample, image_key)
-    with io.BytesIO(img) as b:
-        img = Image.open(b)
-        img.load()
-    if image_mode:
-        img = img.convert(image_mode)
+    img = None
+    if want_input:
+        raw_img = getfirst(sample, image_key)
+        with io.BytesIO(raw_img) as b:
+            img = Image.open(b)
+            img.load()
+        if image_mode:
+            img = img.convert(image_mode)
 
-    # json passed through in undecoded state
-    decoded = dict(jpg=img, target=target, json=sample.get('json', None))
-    return decoded
+    if not want_filename and not extra_columns and not for_filenames:
+        return dict(image=img, target=target)
+
+    sample_ctx = f"in sample '{sample.get('__key__')}'"
+
+    def _lookup_field(key: str, kind: str) -> Tuple[Any, bool]:
+        meta_dict = _get_meta()
+        if meta_dict is not None and has_field(meta_dict, key):
+            return get_field(meta_dict, key), True
+        if '/' not in key and key in sample:
+            return sample[key], False
+        avail = sorted(set(sample.keys()) | (set(meta_dict.keys()) if meta_dict else set()))
+        raise WdsTargetKeyError(f"ReaderWds: {kind} '{key}' not found {sample_ctx}, available fields: {avail}.")
+
+    resolved_filename: Optional[str] = None
+    if want_filename:
+        if filename_key is not None:
+            raw_name, _ = _lookup_field(filename_key, 'filename_key')
+            try:
+                resolved_filename = normalize_filename_value(raw_name, filename_key, 'ReaderWds', context=sample_ctx)
+            except ValueError as e:
+                raise WdsTargetKeyError(str(e)) from e
+            if resolved_filename is None:
+                raise WdsTargetKeyError(
+                    f"ReaderWds: filename_key '{filename_key}' ({sample_ctx}) is missing or empty."
+                )
+        else:
+            try:
+                resolved_filename = normalize_filename_value(
+                    sample.get('__key__'), '__key__', 'ReaderWds', context=sample_ctx
+                )
+            except ValueError as e:
+                raise WdsTargetKeyError(str(e)) from e
+            if resolved_filename is None:
+                raise WdsTargetKeyError(
+                    f'ReaderWds: could not resolve sample filename; available fields: {sorted(sample.keys())}. '
+                    f"Specify filename_key=... or omit 'filename' from columns."
+                )
+
+    extras: Optional[Dict[str, Any]] = None
+    if extra_columns:
+        extras = {}
+        for col in extra_columns:
+            val, from_json = _lookup_field(col, 'column')
+            if not from_json and isinstance(val, bytes):
+                try:
+                    val = val.decode('utf-8')
+                except UnicodeDecodeError:
+                    pass
+            extras[col] = val
+
+    legacy_filename = None
+    if for_filenames and 'filename' in sample and sample['filename'] is not None:
+        raw_fn = sample['filename']
+        legacy_filename = raw_fn.decode('utf-8', errors='replace') if isinstance(raw_fn, bytes) else str(raw_fn)
+
+    return dict(
+        image=img,
+        target=target,
+        json=sample.get('json', None),
+        __key__=sample.get('__key__'),
+        resolved_filename=resolved_filename,
+        legacy_filename=legacy_filename,
+        extras=extras,
+    )
 
 
 def pytorch_worker_seed():
@@ -341,14 +432,21 @@ class ReaderWds(Reader):
             class_map: Optional[dict] = None,
             input_key: str = 'jpg;png;webp',
             input_img_mode: str = 'RGB',
-            target_key: Optional[str] = None,
+            target_key: Optional[Union[str, bool]] = None,
             target_format: Optional[str] = None,
             target_img_mode: str = '',
-            filename_key: str = 'filename',
+            filename_key: Optional[str] = None,
             sample_shuffle_size: Optional[int] = None,
             sample_initial_size: Optional[int] = None,
+            *,
+            columns: Optional[Union[str, Sequence[str]]] = None,
+            filename_basename: bool = False,
     ):
-        super().__init__()
+        super().__init__(
+            columns=columns,
+            filename_key=filename_key,
+            filename_basename=filename_basename,
+        )
         if wds is None:
             raise RuntimeError(
                 'Please install webdataset 0.2.x package `pip install git+https://github.com/webdataset/webdataset`.')
@@ -363,10 +461,12 @@ class ReaderWds(Reader):
 
         self.input_key = input_key
         self.input_img_mode = input_img_mode
-        self.target_key = target_key  # None reads the .cls file, any key names a field of the json sidecar
-        self.target_keys = parse_target_keys(target_key)  # comma separated keys select binary sidecar fields
-        self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
-        self.filename_key = filename_key
+        self.has_targets = self._resolve_has_targets(target_key)
+        self.target_key = target_key if self.has_targets else False  # None reads .cls, str reads .json, False skips
+        self.target_keys = parse_target_keys(target_key) if self.has_targets else None
+        self.dense_target = (
+            check_target_format(target_format, self.target_keys) == 'multihot' if self.has_targets else False
+        )
         self.key_ext = '.JPEG'  # extension to add to key for original filenames (DS specific, default ImageNet)
 
         self.info = _load_info(self.root)
@@ -378,13 +478,17 @@ class ReaderWds(Reader):
         if is_training and not self.num_samples:
             raise RuntimeError(f'Invalid split definition, num_samples not specified in train mode.')
         self.remap_class = False
-        source_classes = multi_field_class_to_idx(self.target_keys) if self.target_keys else {}
-        self._source_names = {index: name for name, index in source_classes.items()}
-        if class_map:
-            self.class_to_idx = load_class_map(class_map)
-            self.remap_class = True
+        if self.has_targets:
+            source_classes = multi_field_class_to_idx(self.target_keys) if self.target_keys else {}
+            self._source_names = {index: name for name, index in source_classes.items()}
+            if class_map:
+                self.class_to_idx = load_class_map(class_map)
+                self.remap_class = True
+            else:
+                self.class_to_idx = source_classes
         else:
-            self.class_to_idx = source_classes
+            self._source_names = {}
+            self.class_to_idx = {}
 
         # Distributed world state
         self.dist_rank = 0
@@ -465,12 +569,15 @@ class ReaderWds(Reader):
                     _decode,
                     image_key=self.input_key,
                     image_mode=self.input_img_mode,
-                    target_key=self.target_keys or self.target_key,
+                    target_key=False if not self.has_targets else (self.target_keys or self.target_key),
                     alt_label=self.split_info.alt_label,
+                    want_input=self.want_input,
+                    want_filename=self.want_filename,
+                    filename_key=self.filename_key,
+                    extra_columns=self.extra_columns,
                 ),
                 handler=log_and_continue,
             ),
-            wds.rename(image=self.input_key, target='target')
         ])
         self.ds = wds.DataPipeline(*pipeline)
 
@@ -483,6 +590,8 @@ class ReaderWds(Reader):
                 yield s
 
     def _num_samples_per_worker(self):
+        if self.num_samples is None:
+            raise TypeError('This WebDataset stream has no known length.')
         num_worker_samples = self.num_samples / max(self.global_num_workers, self.dist_num_replicas)
         if self.is_training or self.dist_num_replicas > 1:
             num_worker_samples = math.ceil(num_worker_samples)
@@ -494,13 +603,12 @@ class ReaderWds(Reader):
         if self.ds is None:
             self._lazy_init()
 
-        num_worker_samples = self._num_samples_per_worker()
-        if self.is_training or self.dist_num_replicas > 1:
+        if self.is_training or (self.dist_num_replicas > 1 and self.num_samples is not None):
             # NOTE: doing distributed validation w/ WDS is messy, hard to meet constraints that
             # same # of batches needed across all replicas w/ seeing each sample once.
             # with_epoch() is simple but could miss a shard's worth of samples in some workers,
             # and duplicate in others. Best to keep num DL workers low and a divisor of #val shards.
-            ds = self.ds.with_epoch(num_worker_samples)
+            ds = self.ds.with_epoch(self._num_samples_per_worker())
         else:
             ds = self.ds
 
@@ -508,9 +616,17 @@ class ReaderWds(Reader):
         # _logger.info(f'start {i}, {self.worker_id}')  # FIXME temporary debug
         for sample in ds:
             target = sample['target']
-            if self.remap_class:
+            if self.has_targets and self.remap_class:
                 target = remap_target(target, self.class_to_idx, self._source_names, dense=self.dense_target)
-            yield sample['image'], target
+            if self.columns is not None:
+                yield self._build_sample_dict(
+                    input_val=sample['image'],
+                    target_val=target,
+                    filename_val=sample.get('resolved_filename'),
+                    extras=sample.get('extras'),
+                )
+            else:
+                yield sample['image'], target
             i += 1
         # _logger.info(f'end {i}, {self.worker_id}')  # FIXME temporary debug
 
@@ -519,22 +635,46 @@ class ReaderWds(Reader):
         return num_samples
 
     def _filename(self, index, basename=False, absolute=False):
-        assert False, "Not supported"  # no random access to examples
+        raise NotImplementedError('Filename lookup by index is not supported for streaming datasets.')
 
     def filenames(self, basename=False, absolute=False):
-        """ Return all filenames in dataset, overrides base"""
-        if self.ds is None:
-            self._lazy_init()
+        """Return all filenames in dataset, overrides base."""
+        warn_streaming_filenames()
+        abs_shard_filenames = [os.path.join(self.root, f) for f in self.split_info.filenames]
+        ds = wds.DataPipeline(
+            wds.SimpleShardList(abs_shard_filenames),
+            wds.tarfile_to_samples(handler=log_and_continue),
+            wds.map(
+                partial(
+                    _decode,
+                    image_key=self.input_key,
+                    image_mode=self.input_img_mode,
+                    target_key=False if not self.has_targets else (self.target_keys or self.target_key),
+                    alt_label=self.split_info.alt_label,
+                    want_input=False,
+                    want_filename=self.filename_key is not None,
+                    filename_key=self.filename_key,
+                    for_filenames=True,
+                ),
+                handler=log_and_continue,
+            ),
+        )
 
         names = []
-        for sample in self.ds:
-            if self.filename_key in sample:
-                name = sample[self.filename_key]
-            elif '__key__' in sample:
+        for sample in ds:
+            if self.filename_key is not None and sample.get('resolved_filename') is not None:
+                name = sample['resolved_filename']
+            elif sample.get('legacy_filename') is not None:
+                name = sample['legacy_filename']
+                if basename:
+                    name = os.path.basename(name)
+            elif sample.get('__key__'):
                 name = sample['__key__'] + self.key_ext
+                if basename:
+                    name = os.path.basename(name)
             else:
-                assert False, "No supported name field present"
+                raise ValueError('ReaderWds: no supported name field present in sample.')
             names.append(name)
-            if len(names) >= self.num_samples:
+            if self.num_samples and len(names) >= self.num_samples:
                 break  # safety for ds.repeat() case
         return names

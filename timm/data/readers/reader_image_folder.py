@@ -6,7 +6,7 @@ on the folder hierarchy, just leaf folders by default.
 Hacked together by / Copyright 2020 Ross Wightman
 """
 import os
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from timm.utils.misc import natural_key
 
@@ -63,8 +63,17 @@ class ReaderImageFolder(Reader):
             root,
             class_map='',
             input_key=None,
+            *,
+            columns: Optional[Union[str, Sequence[str]]] = None,
+            filename_key: Optional[str] = None,
+            filename_basename: bool = False,
     ):
-        super().__init__()
+        super().__init__(
+            columns=columns,
+            filename_key=filename_key,
+            filename_basename=filename_basename,
+            supports_record_fields=False,
+        )
 
         self.root = root
         class_to_idx = None
@@ -85,6 +94,12 @@ class ReaderImageFolder(Reader):
 
     def __getitem__(self, index):
         path, target = self.samples[index]
+        if self.columns is not None:
+            return self._build_sample_dict(
+                input_val=open(path, 'rb') if self.want_input else None,
+                target_val=target,
+                filename_val=self._filename(index, basename=self.filename_basename) if self.want_filename else None,
+            )
         return open(path, 'rb'), target
 
     def __len__(self):

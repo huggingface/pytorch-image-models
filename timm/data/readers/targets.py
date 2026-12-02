@@ -1,5 +1,5 @@
 """Helpers for resolving target fields, including multi-field binary targets (one on/off field per label)."""
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 TARGET_FORMATS = ('indices', 'multihot')
 
@@ -65,6 +65,25 @@ def get_field(container, path: str):
     if path in container:
         return container[path]
     return _resolve(container, path.split('/'))
+
+
+def child_field_paths(
+        mapping: Any,
+        key: str,
+        paths: Collection[str],
+) -> Tuple[bool, Set[str]]:
+    """Match ``key`` against relative ``paths`` in ``mapping``, returning ``(whole_selected, subpaths)``.
+
+    Literal keys in ``mapping`` (including TFDS keys containing ``'/'``) take precedence before
+    splitting nested ``'/'`` paths, matching :func:`has_field` and :func:`get_field`.
+    """
+    whole = key in paths
+    sub: Set[str] = set()
+    prefix = key + '/'
+    for path in paths:
+        if path not in mapping and path.startswith(prefix):
+            sub.add(path[len(prefix):])
+    return whole, sub
 
 
 def parse_target_keys(target_key: Optional[str]) -> Optional[Tuple[str, ...]]:

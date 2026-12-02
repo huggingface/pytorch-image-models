@@ -28,7 +28,8 @@ try:
 except ImportError:
     has_imagenet = False
 
-from .dataset import IterableImageDataset, ImageDataset
+from .dataset import IterableImageDataset, ImageDataset, TorchvisionDataset, _validate_torchvision_columns
+from .readers.reader_factory import _check_dataset_info_supported, _parse_reader_name
 
 _TORCH_BASIC_DS = dict(
     cifar10=CIFAR10,
@@ -100,6 +101,7 @@ def create_dataset(
 
     In parentheses after each arg are the type of dataset supported for each arg, one of:
       * Folder - default, timm folder (or tar) based ImageDataset
+      * JSONL - local folder with ``metadata.jsonl`` (or ``<split>.jsonl``) sidecar annotations
       * Torch - torchvision based datasets
       * HFDS - Hugging Face Datasets
       * HFIDS - Hugging Face Datasets Iterable (streaming mode, with IterableDataset)
@@ -108,21 +110,21 @@ def create_dataset(
       * All - any of the above
 
     Args:
-        name: Dataset name, empty is okay for folder based datasets. The prefix (e.g. `hfds/`) is case-insensitive,
-            the remainder is passed through as-is (case-sensitive) except for `torch/` names.
+        name: Dataset name, empty is okay for folder based datasets. The prefix (e.g. `hfds/`, `jsonl/`) is
+            case-insensitive, the remainder is passed through as-is (case-sensitive) except for `torch/` names.
         root: Root folder of dataset (All)
         split: Dataset split (All)
         search_split: Search for split specific child fold from root so one can specify
-            `imagenet/` instead of `/imagenet/val`, etc on cmd line / config. (Folder, Torch)
-        class_map: Specify class -> index mapping via text file or dict (Folder)
-        load_bytes: Load data, return images as undecoded bytes (Folder)
+            `imagenet/` instead of `/imagenet/val`, etc on cmd line / config. (Folder, JSONL, Torch)
+        class_map: Specify class -> index mapping via text/json/pkl file or dict (Folder, JSONL, HFDS, HFIDS, TFDS, WDS)
+        load_bytes: Load data, return images as undecoded bytes (Folder, JSONL, HFDS)
         download: Download dataset if not present and supported (HFIDS, TFDS, Torch)
         is_training: Create dataset in train mode, this is different from the split.
             For Iterable / TDFS it enables shuffle, ignored for other datasets. (TFDS, WDS, HFIDS)
         batch_size: Batch size hint for iterable datasets (TFDS, WDS, HFIDS)
         seed: Seed for iterable datasets (TFDS, WDS, HFIDS)
         repeats: Dataset repeats per iteration i.e. epoch (TFDS, WDS, HFIDS)
-        input_img_mode: Input image color conversion mode e.g. 'RGB', 'L' (folder, TFDS, WDS, HFDS, HFIDS)
+        input_img_mode: Input image color conversion mode e.g. 'RGB', 'L' (All)
         trust_remote_code: Trust remote code in Hugging Face Datasets if True (HFDS, HFIDS)
         **kwargs: Other args to pass through to underlying Dataset and/or Reader classes
 
@@ -131,9 +133,28 @@ def create_dataset(
     """
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     # only the prefix is case-insensitive, the rest of the name is passed through as-is except for torch
-    prefix, sep, _ = name.partition('/')
-    prefix = prefix.lower() if sep else ''
+    prefix, _ = _parse_reader_name(name)
+    raw_dataset_info = kwargs.get('dataset_info')
+    _check_dataset_info_supported(prefix, raw_dataset_info)
+    if prefix != 'jsonl' and (raw_dataset_info is False or raw_dataset_info == ''):
+        kwargs.pop('dataset_info', None)
+    raw_target_key = kwargs.get('target_key')
+    target_disabled = raw_target_key is False or raw_target_key == ''
+    if prefix == 'torch' and target_disabled:
+        kwargs.pop('target_key', None)
     if prefix == 'torch':
+        columns = kwargs.pop('columns', None)
+        filename_key = kwargs.pop('filename_key', None)
+        filename_basename = kwargs.pop('filename_basename', False)
+        additional_features = kwargs.pop('additional_features', None)
+        _validate_torchvision_columns(
+            columns=columns,
+            filename_key=filename_key,
+            additional_features=additional_features,
+            target_disabled=target_disabled,
+        )
+        transform = kwargs.pop('transform', None)
+        target_transform = kwargs.pop('target_transform', None)
         name = name.split('/', 2)[-1].lower()
         torch_kwargs = dict(root=root, download=download, **kwargs)
         if name in _TORCH_BASIC_DS:
@@ -179,14 +200,23 @@ def create_dataset(
             ds = ImageFolder(root, **kwargs)
         else:
             assert False, f"Unknown torchvision dataset {name}"
+        ds = TorchvisionDataset(
+            ds,
+            input_img_mode=input_img_mode,
+            transform=transform,
+            target_transform=target_transform,
+            columns=columns,
+            filename_key=filename_key,
+            filename_basename=filename_basename,
+            additional_features=additional_features,
+        )
     elif prefix == 'hfds':
-        # NOTE right now, HF datasets default arrow format is a random-access Dataset,
-        # There will be a IterableDataset variant too, TBD
         ds = ImageDataset(
             root,
             reader=name,
             split=split,
             class_map=class_map,
+            load_bytes=load_bytes,
             input_img_mode=input_img_mode,
             trust_remote_code=trust_remote_code,
             **kwargs,
@@ -235,6 +265,17 @@ def create_dataset(
             seed=seed,
             input_img_mode=input_img_mode,
             **kwargs
+        )
+    elif prefix == 'jsonl':
+        ds = ImageDataset(
+            root,
+            reader=name,
+            split=split,
+            class_map=class_map,
+            load_bytes=load_bytes,
+            input_img_mode=input_img_mode,
+            search_split=search_split,
+            **kwargs,
         )
     else:
         # FIXME support more advance split cfg for ImageFolder/Tar datasets in the future

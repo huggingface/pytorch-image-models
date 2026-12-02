@@ -9,7 +9,7 @@ Hacked together by / Copyright 2020 Ross Wightman
 import math
 import os
 import sys
-from typing import Optional
+from typing import Any, Collection, Mapping, Optional, Sequence, Union
 
 import torch
 import torch.distributed as dist
@@ -37,8 +37,16 @@ except ImportError as e:
 
 from .class_map import load_class_map, remap_target
 from ._hfds import get_class_labels
-from .targets import check_target_format, get_field, multi_field_class_to_idx, multi_field_target, parse_target_keys
-from .reader import Reader
+from .targets import (
+    check_target_format,
+    child_field_paths,
+    get_field,
+    has_field,
+    multi_field_class_to_idx,
+    multi_field_target,
+    parse_target_keys,
+)
+from .reader import Reader, warn_streaming_filenames
 from .shared_count import SharedCount
 
 
@@ -59,6 +67,58 @@ def decode_example(serialized_image, feature, dct_method='INTEGER_ACCURATE', cha
 def even_split_indices(split, n, num_samples):
     partitions = [round(i * num_samples / n) for i in range(n + 1)]
     return [f"{split}[{partitions[i]}:{partitions[i + 1]}]" for i in range(n)]
+
+
+def _build_tfds_decoders(
+        features: Any,
+        needed_paths: Collection[str],
+        input_key: Optional[str] = None,
+        input_decoder: Any = None,
+) -> Optional[dict]:
+    """Build a schema-matching TFDS decoder tree with ``SkipDecoding()`` at unrequested leaves."""
+    custom_paths = (input_key,) if (input_key and input_decoder is not None) else ()
+    if not features:
+        if not custom_paths:
+            return None
+        nested: Any = input_decoder
+        for part in reversed(input_key.split('/')):  # type: ignore[union-attr]
+            nested = {part: nested}
+        return nested
+
+    dict_types = (Mapping, tfds.features.FeaturesDict)
+
+    def _walk(
+            node: Any,
+            needed: Collection[str],
+            custom: Collection[str],
+            selected_all: bool,
+            has_custom_leaf: bool,
+    ) -> Any:
+        while not isinstance(node, dict_types) and hasattr(node, 'feature'):
+            node = node.feature
+        if isinstance(node, dict_types):
+            out = {}
+            for key, sub_node in node.items():
+                c_whole, c_needed = child_field_paths(node, key, needed)
+                u_whole, c_custom = child_field_paths(node, key, custom)
+                sub_dec = _walk(
+                    sub_node,
+                    c_needed,
+                    c_custom,
+                    selected_all=selected_all or c_whole,
+                    has_custom_leaf=has_custom_leaf or u_whole,
+                )
+                if sub_dec is not None:
+                    out[key] = sub_dec
+            return out or None
+        if has_custom_leaf:
+            return input_decoder
+        if selected_all:
+            return None
+        return tfds.decode.SkipDecoding()
+
+    result = _walk(features, needed_paths, custom_paths, selected_all=False, has_custom_leaf=False)
+    return result if isinstance(result, dict) and result else None
 
 
 class ReaderTfds(Reader):
@@ -103,7 +163,11 @@ class ReaderTfds(Reader):
             target_img_mode='',
             prefetch_size=None,
             shuffle_size=None,
-            max_threadpool_size=None
+            max_threadpool_size=None,
+            *,
+            columns: Optional[Union[str, Sequence[str]]] = None,
+            filename_key: Optional[str] = None,
+            filename_basename: bool = False,
     ):
         """ Tensorflow-datasets Wrapper
 
@@ -124,7 +188,11 @@ class ReaderTfds(Reader):
             shuffle_size: override default tf.data shuffle buffer size
             max_threadpool_size: override default threadpool size for tf.data
         """
-        super().__init__()
+        super().__init__(
+            columns=columns,
+            filename_key=filename_key,
+            filename_basename=filename_basename,
+        )
         self.root = root
         self.split = split
         self.is_training = is_training
@@ -140,25 +208,35 @@ class ReaderTfds(Reader):
         # TFDS builder and split information
         self.input_key = input_key  # FIXME support tuples / lists of inputs and targets and full range of Feature
         self.input_img_mode = input_img_mode
-        self.target_key = target_key
+        self.has_targets = self._resolve_has_targets(target_key)
+        self.target_key = (target_key or 'label') if self.has_targets else None
         self.target_img_mode = target_img_mode  # for dense pixel targets
         self.builder = tfds.builder(name, data_dir=root)
         # NOTE: the tfds command line app can be used download & prepare datasets if you don't enable download flag
         if download:
             self.builder.download_and_prepare()
+        features = self.builder.info.features
+        self._available_fields = sorted(features.keys()) if features else None
+        self._validate_schema(features, input_key=self.input_key, has_source_path=False)
         self.remap_class = False
-        self.target_keys = parse_target_keys(target_key)  # comma separated keys select binary fields
-        self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
-        if self.target_keys:
-            source_classes = multi_field_class_to_idx(self.target_keys, self.builder.info.features)
+        if self.has_targets:
+            self.target_keys = parse_target_keys(self.target_key)  # comma separated keys select binary fields
+            self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
+            if self.target_keys:
+                source_classes = multi_field_class_to_idx(self.target_keys, self.builder.info.features)
+            else:
+                source_classes = get_class_labels(self.builder.info, self.target_key)
+            self._source_names = {index: name for name, index in source_classes.items()}
+            if class_map:
+                self.class_to_idx = load_class_map(class_map)
+                self.remap_class = True
+            else:
+                self.class_to_idx = source_classes
         else:
-            source_classes = get_class_labels(self.builder.info, self.target_key)
-        self._source_names = {index: name for name, index in source_classes.items()}
-        if class_map:
-            self.class_to_idx = load_class_map(class_map)
-            self.remap_class = True
-        else:
-            self.class_to_idx = source_classes
+            self.target_keys = None
+            self.dense_target = False
+            self._source_names = {}
+            self.class_to_idx = {}
         self.split_info = self.builder.info.splits[split]
         self.num_samples = self.split_info.num_examples
 
@@ -195,16 +273,35 @@ class ReaderTfds(Reader):
             self.num_workers = max(1, num_workers)  # zero loader workers still has the main process
             self.global_num_workers = self.dist_num_replicas * self.num_workers
 
-    def _input_decoders(self):
-        """TFDS decoder override for the input image feature, keyed by input_key (nested for '/' paths)."""
-        decoder = decode_example(channels=1 if self.input_img_mode == 'L' else 3)
+    def _input_decoders(self, for_filenames: bool = False):
+        """Build TFDS decoder overrides: input-only in tuple mode, schema tree in column/filename mode."""
         features = self.builder.info.features
-        if self.input_key in features or '/' not in self.input_key:
-            return {self.input_key: decoder}
-        decoders = decoder
-        for part in reversed(self.input_key.split('/')):
-            decoders = {part: decoders}
-        return decoders
+        if self.columns is None and not for_filenames:
+            decoder = decode_example(channels=1 if self.input_img_mode == 'L' else 3)
+            if not features or self.input_key in features or '/' not in self.input_key:
+                return {self.input_key: decoder}
+            decoders = decoder
+            for part in reversed(self.input_key.split('/')):
+                decoders = {part: decoders}
+            return decoders
+
+        want_input = False if for_filenames else self.want_input
+        needed_paths = self._needed_field_paths(
+            features=features,
+            input_key=self.input_key,
+            target_key=self.target_key,
+            target_keys=self.target_keys,
+            for_filenames=for_filenames,
+        )
+        img_decoder = None
+        if want_input and (not features or has_field(features, self.input_key)):
+            img_decoder = decode_example(channels=1 if self.input_img_mode == 'L' else 3)
+        return _build_tfds_decoders(
+            features,
+            needed_paths,
+            input_key=self.input_key,
+            input_decoder=img_decoder,
+        )
 
     def _lazy_init(self):
         """ Lazily initialize the dataset.
@@ -297,6 +394,42 @@ class ReaderTfds(Reader):
             num_worker_samples = math.ceil(num_worker_samples / self.batch_size) * self.batch_size
         return int(num_worker_samples)
 
+    def _decode_input(self, sample):
+        input_data = get_field(sample, self.input_key)
+        if self.input_img_mode:
+            if self.input_img_mode == 'L' and input_data.ndim == 3:
+                input_data = input_data[:, :, 0]
+            input_data = Image.fromarray(input_data, mode=self.input_img_mode)
+        return input_data
+
+    def _get_target(self, sample):
+        if not self.has_targets:
+            return -1
+        target_data = multi_field_target(sample, self.target_keys) if self.target_keys \
+            else get_field(sample, self.target_key)
+        if self.target_img_mode:
+            # dense pixel target
+            target_data = Image.fromarray(target_data, mode=self.target_img_mode)
+        elif self.remap_class:
+            target_data = remap_target(
+                target_data, self.class_to_idx, self._source_names, dense=self.dense_target,
+            )
+        return target_data
+
+    def _extract_tuple_sample(self, sample):
+        return self._decode_input(sample), self._get_target(sample)
+
+    def _extract_column_sample(self, sample):
+        input_data = self._decode_input(sample) if self.want_input else None
+        target_data = self._get_target(sample)
+        return self._build_structured_sample(
+            sample,
+            input_val=input_data,
+            target_val=target_data,
+            source_field=self.input_key,
+            available_fields=self._available_fields,
+        )
+
     def __iter__(self):
         if self.ds is None or self.reinit_each_iter:
             self._lazy_init()
@@ -307,23 +440,14 @@ class ReaderTfds(Reader):
         #   2. determine loop ending condition in training w/ repeat enabled so that only full batch_size
         #     batches are produced (underlying tfds iter wraps around)
         target_sample_count = self._num_samples_per_worker()
+        extract_sample = self._extract_column_sample if self.columns is not None else self._extract_tuple_sample
 
         # Iterate until exhausted or sample count hits target when training (ds.repeat enabled)
         sample_count = 0
+        sample_out = None
         for sample in self.ds:
-            input_data = get_field(sample, self.input_key)
-            if self.input_img_mode:
-                if self.input_img_mode == 'L' and input_data.ndim == 3:
-                    input_data = input_data[:, :, 0]
-                input_data = Image.fromarray(input_data, mode=self.input_img_mode)
-            target_data = multi_field_target(sample, self.target_keys) if self.target_keys \
-                else get_field(sample, self.target_key)
-            if self.target_img_mode:
-                # dense pixel target
-                target_data = Image.fromarray(target_data, mode=self.target_img_mode)
-            elif self.remap_class:
-                target_data = remap_target(target_data, self.class_to_idx, self._source_names, dense=self.dense_target)
-            yield input_data, target_data
+            sample_out = extract_sample(sample)
+            yield sample_out
             sample_count += 1
             if self.is_training and sample_count >= target_sample_count:
                 # Need to break out of loop when repeat() is enabled for training w/ oversampling
@@ -339,7 +463,7 @@ class ReaderTfds(Reader):
             # If using input_context or % based splits, sample count can vary significantly across workers and this
             # approach should not be used (hence disabled if self.subsplit isn't set).
             while sample_count < target_sample_count:
-                yield input_data, target_data  # yield prev sample again
+                yield dict(sample_out) if isinstance(sample_out, dict) else sample_out  # yield prev sample again
                 sample_count += 1
 
     def __len__(self):
@@ -347,23 +471,28 @@ class ReaderTfds(Reader):
         return num_samples
 
     def _filename(self, index, basename=False, absolute=False):
-        assert False, "Not supported"  # no random access to samples
+        raise NotImplementedError('Filename lookup by index is not supported for streaming datasets.')
 
     def filenames(self, basename=False, absolute=False):
-        """ Return all filenames in dataset, overrides base"""
-        if self.ds is None:
-            self._lazy_init()
+        """Return all filenames in dataset, overrides base."""
+        warn_streaming_filenames()
+        ds = tfds.as_numpy(
+            self.builder.as_dataset(
+                split=self.split,
+                shuffle_files=False,
+                decoders=self._input_decoders(for_filenames=True),
+            )
+        )
         names = []
-        for sample in self.ds:
-            if len(names) > self.num_samples:
+        for sample in ds:
+            if self.num_samples and len(names) >= self.num_samples:
                 break  # safety for ds.repeat() case
-            if 'file_name' in sample:
-                name = sample['file_name']
-            elif 'filename' in sample:
-                name = sample['filename']
-            elif 'id' in sample:
-                name = sample['id']
-            else:
-                assert False, "No supported name field present"
-            names.append(name)
+            names.append(
+                self._resolve_record_filename(
+                    sample,
+                    source_field=self.input_key,
+                    basename=basename,
+                    available_fields=self._available_fields,
+                )
+            )
         return names
