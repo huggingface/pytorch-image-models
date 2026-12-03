@@ -416,6 +416,29 @@ def test_native_checkpoint_file_adapts_head_for_custom_load_source(tmp_path):
             assert torch.equal(dst_state_dict[key], value), key
 
 
+def test_nest_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
+    # fine-tuning at a higher resolution resamples the per-level position embeddings
+    import timm
+
+    src_model = timm.create_model('nest_tiny', pretrained=False)
+    checkpoint_path = tmp_path / 'nest.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    dst_model = timm.create_model(
+        'nest_tiny',
+        pretrained=True,
+        img_size=288,
+        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
+    )
+
+    src_state_dict = src_model.state_dict()
+    for i in range(len(dst_model.levels)):
+        assert dst_model.levels[i].pos_embed.shape[2] == 18 * 18
+        assert src_state_dict[f'levels.{i}.pos_embed'].shape[2] == 14 * 14
+    assert torch.equal(dst_model.patch_embed.proj.weight, src_model.patch_embed.proj.weight)
+    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
