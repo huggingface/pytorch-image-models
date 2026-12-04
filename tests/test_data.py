@@ -8,7 +8,7 @@ from PIL import Image
 
 import timm.data.dataset_factory as dataset_factory
 from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
-from timm.data.loader import MultiEpochsDataLoader
+from timm.data.loader import MultiEpochsDataLoader, PrefetchLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
 from timm.data.auto_augment import (
     _HPARAMS_DEFAULT,
@@ -20,7 +20,7 @@ from timm.data.auto_augment import (
     auto_augment_transform,
     rand_augment_transform,
 )
-from timm.data.mixup import rand_bbox_minmax
+from timm.data.mixup import FastCollateMixup, rand_bbox_minmax
 
 
 def test_hfds_sliced_imagefolder_split(tmp_path, monkeypatch):
@@ -220,6 +220,43 @@ def test_multi_epochs_loader_follows_sampler_epoch():
         sampler.set_epoch(epoch)
         expected = list(sampler)
         assert torch.cat([x for x, in loader]).tolist() == expected
+
+
+def test_fast_collate_mixup_toggle_persistent_workers():
+    labels = torch.arange(8)
+    images = (labels * 32).to(torch.uint8).view(8, 1, 1, 1).expand(8, 3, 4, 4)
+    dataset = torch.utils.data.TensorDataset(images, labels)
+    loader = PrefetchLoader(
+        torch.utils.data.DataLoader(
+            dataset,
+            batch_size=4,
+            num_workers=2,
+            persistent_workers=True,
+            collate_fn=FastCollateMixup(mixup_alpha=1., num_classes=8, label_smoothing=0.),
+            generator=torch.Generator().manual_seed(7),
+        ),
+        device=torch.device('cpu'),
+        mean=(0., 0., 0.),
+        std=(1., 1., 1.),
+    )
+
+    _, mixed_targets = zip(*loader)
+    mixed_targets = torch.cat(mixed_targets)
+    assert torch.all((mixed_targets > 0).sum(dim=-1) == 2)
+
+    loader.mixup_enabled = False
+    assert not loader.mixup_enabled
+    unmixed_images, unmixed_targets = zip(*loader)
+    torch.testing.assert_close(
+        torch.cat(unmixed_targets),
+        torch.nn.functional.one_hot(labels, num_classes=8).float(),
+    )
+    torch.testing.assert_close(torch.cat(unmixed_images), images.float() / 255.)
+
+    loader.mixup_enabled = True
+    assert loader.mixup_enabled
+    _, remixed_targets = zip(*loader)
+    assert torch.all((torch.cat(remixed_targets) > 0).sum(dim=-1) == 2)
 
 
 class _PatchDictDataset(torch.utils.data.Dataset):
