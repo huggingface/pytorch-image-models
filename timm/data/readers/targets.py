@@ -19,9 +19,18 @@ def check_target_format(target_format: Optional[str], target_keys: Optional[Sequ
     return target_format
 
 
+def _is_key_container(value) -> bool:
+    return (
+        not isinstance(value, (str, bytes, bytearray))
+        and hasattr(value, 'keys')
+        and hasattr(value, '__contains__')
+        and hasattr(value, '__getitem__')
+    )
+
+
 def _unwrap_sequence(value, part: str):
     """Descend through Sequence-style feature wrappers (HF datasets / TFDS) that have no key of their own."""
-    while not (hasattr(value, '__contains__') and part in value) and hasattr(value, 'feature'):
+    while not (_is_key_container(value) and part in value) and hasattr(value, 'feature'):
         value = value.feature
     return value
 
@@ -32,7 +41,7 @@ def _contains(value, parts) -> bool:
             # a list of dicts, the remaining path must exist in every item
             return all(_contains(item, parts[i:]) for item in value)
         value = _unwrap_sequence(value, part)
-        if not hasattr(value, '__contains__') or part not in value:
+        if not _is_key_container(value) or part not in value:
             return False
         value = value[part]
     return True
@@ -49,7 +58,7 @@ def _resolve(value, parts):
 
 def has_field(container, path: str) -> bool:
     """Whether a field name, or a '/' separated path into nested dict-like containers, exists."""
-    if path in container:
+    if _is_key_container(container) and path in container:
         return True
     return _contains(container, path.split('/'))
 
@@ -62,7 +71,7 @@ def get_field(container, path: str):
     ClassLabel inside a sequence of dicts. In samples the same path yields the list of values whether
     the sequence is stored as a dict of lists (HF Sequence, TFDS) or a list of dicts (HF List, JSON).
     """
-    if path in container:
+    if _is_key_container(container) and path in container:
         return container[path]
     return _resolve(container, path.split('/'))
 

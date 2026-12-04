@@ -204,8 +204,8 @@ Dataset options:
 - **`split`** selects the dataset split (default `validation`). For WebDataset it can also be a shard pattern with a
   sample count, `'imagenet-train-{0000..1023}.tar|1281167'`.
 - **`search_split=True`** (default) makes folder and `jsonl` datasets look for split sub-folders / per-split manifests
-  named `split` or a train (`train`, `training`), eval (`val`, `valid`, `validation`, `eval`, `evaluation`), or test
-  (`test`, `testing`) synonym.
+  named `split` or a train (`train`, `training`) or eval (`val`, `valid`, `validation`, `eval`, `evaluation`) synonym
+  (plus `test`, `testing` for `jsonl`).
 - **`add_img_extensions`** adds to the default image extensions (`.png`, `.jpg` and `.jpeg`).
 - **`dataset_info`** supplies source `label_names` / `label_descriptions` (a [`DatasetInfo`](#timm.data.DatasetInfo),
   dict, `.json`, `.yaml`, or HF `README.md`), overriding side-loaded `_info.json` / `README.md` for `jsonl` datasets.
@@ -230,8 +230,8 @@ Other keyword arguments pass through to the reader. For the JSONL, Hugging Face,
 - **`input_key`** selects the image field (`file_name` for `jsonl`, `image` for `hfds`/`hfids`/`tfds`, `jpg;png;webp`
   for `wds`).
 - **`target_key`** selects the label field (`label` by default, for `wds` the `.cls` file or a `.json` sidecar field
-  named by `target_key`; `False` or `''` skips target reading for unlabeled data). A comma separated value reads one
-  binary field per class; `/` traverses nested fields.
+  named by `target_key`). A comma separated value reads one binary field per class; `/` traverses nested fields. Omit
+  `'target'` from `columns` (e.g. `columns=('input', 'filename')`) when reading unlabeled data.
 - **`target_format='multihot'`** reads dense multi-hot vectors instead of lists of class indices for multi-label data.
 - **`target_transform=MultiLabelTarget(num_classes)`** encodes targets as float multi-hot tensors.
   Pass `dense=True` to [`MultiLabelTarget`](#timm.data.MultiLabelTarget) for multi-hot fields.

@@ -22,15 +22,36 @@ def remote_code_kwargs(trust_remote_code: bool) -> dict:
     return dict(trust_remote_code=True)
 
 
-def get_class_labels(info, label_key: str = 'label'):
-    """Class name -> index mapping of a ClassLabel feature (or Sequence of them) in HF datasets / TFDS info."""
+def _unwrap_leaf_feature(info, label_key: str = 'label'):
     features = getattr(info, 'features', None)
     feature = get_field(features, label_key) if features is not None and has_field(features, label_key) else None
-    # Sequence / List of ClassLabel uses the same vocabulary as a scalar ClassLabel.
-    while hasattr(feature, 'feature'):
-        feature = feature.feature
+    while True:
+        if hasattr(feature, 'feature'):
+            feature = feature.feature
+        elif isinstance(feature, (list, tuple)) and len(feature) == 1:
+            feature = feature[0]
+        else:
+            break
+    return feature
+
+
+def get_class_labels(info, label_key: str = 'label'):
+    """Class name -> index mapping of a ClassLabel feature (or Sequence of them) in HF datasets / TFDS info."""
+    feature = _unwrap_leaf_feature(info, label_key)
     names = getattr(feature, 'names', None)
     return {name: index for index, name in enumerate(names)} if names is not None else {}
+
+
+def is_string_target_feature(info, label_key: str = 'label') -> bool:
+    """Return whether ``label_key`` in HF datasets / TFDS info is a raw string/text target feature."""
+    feature = _unwrap_leaf_feature(info, label_key)
+    if feature is None or getattr(feature, 'names', None) is not None:
+        return False
+    tf_dtype = getattr(feature, 'tf_dtype', None)
+    if tf_dtype is not None:
+        return getattr(tf_dtype, 'name', None) == 'string'
+    dtype = getattr(feature, 'dtype', None)
+    return isinstance(dtype, str) and dtype in ('string', 'large_string')
 
 
 def hf_has_image_path(features: Any, input_key: str) -> bool:
@@ -120,9 +141,10 @@ class _ProjectedHfDataset:
     def __init__(self, ds: Any, features: Any):
         self._ds = ds.with_format('arrow')
         self._features = features
+        self._token_per_repo_id = getattr(ds, '_token_per_repo_id', None) or None
 
     def _decode_row(self, table: Any) -> Dict[str, Any]:
-        return self._features.decode_example(table.to_pylist()[0])
+        return self._features.decode_example(table.to_pylist()[0], token_per_repo_id=self._token_per_repo_id)
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
         return self._decode_row(self._ds[index])

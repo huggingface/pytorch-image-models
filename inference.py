@@ -52,7 +52,6 @@ _FMT_EXT = {
     'csv': '.csv',
 }
 
-torch.backends.cudnn.benchmark = True
 _logger = logging.getLogger('inference')
 
 
@@ -357,7 +356,10 @@ def main():
         dataset_info = None
         if args.dataset_info:
             dataset_info = load_dataset_info(args.dataset_info, required=True)
-        elif (label_names := pretrained_cfg.get('label_names', None)) is not None:
+        elif (
+                pretrained_cfg.get('num_classes') in (None, args.num_classes)
+                and (label_names := pretrained_cfg.get('label_names', None)) is not None
+        ):
             # custom labels pushed with the model (e.g. fine-tuned on a non-ImageNet dataset)
             dataset_info = CustomDatasetInfo(
                 label_names=label_names,

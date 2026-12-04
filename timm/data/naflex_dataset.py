@@ -23,6 +23,7 @@ import torch
 from torch.utils.data import Dataset, IterableDataset, DataLoader
 from PIL import Image
 
+from .loader import _uses_sample_columns
 from .naflex_transforms import Patchify
 from .readers.shared_count import SharedCount
 from timm.layers import to_2tuple
@@ -255,6 +256,8 @@ class NaFlexMapDatasetWrapper(IterableDataset):
         super().__init__()
         if not hasattr(base_dataset, '__len__') or not hasattr(base_dataset, '__getitem__'):
             raise TypeError("base_dataset must be a map-style dataset (implement __len__ and __getitem__)")
+        if _uses_sample_columns(base_dataset):
+            raise TypeError('NaFlexMapDatasetWrapper does not support dict sample columns.')
 
         self.base_dataset = base_dataset
         self.seq_lens = sorted(list(set(seq_lens))) # Ensure unique and sorted
@@ -529,7 +532,22 @@ class NaFlexMapDatasetWrapper(IterableDataset):
             for idx in indices:
                 try:
                     # Get original image and label from map-style dataset
-                    img, label = self.base_dataset[idx]
+                    sample = self.base_dataset[idx]
+                except IndexError:
+                    warnings.warn(
+                        f"IndexError encountered for index {idx} (possibly due to padding/repeated indices). "
+                        "Skipping sample."
+                    )
+                    continue
+                except Exception as e:
+                    warnings.warn(f"Error processing sample index {idx}. Error: {e}. Skipping sample.")
+                    continue
+
+                if isinstance(sample, dict):
+                    raise TypeError('NaFlexMapDatasetWrapper does not support dict sample columns.')
+
+                try:
+                    img, label = sample
 
                     # Apply transform if available
                     # Handle cases where transform might return None or fail
@@ -540,10 +558,6 @@ class NaFlexMapDatasetWrapper(IterableDataset):
 
                     batch_imgs.append(processed_img)
                     batch_targets.append(label)
-
-                except IndexError:
-                     warnings.warn(f"IndexError encountered for index {idx} (possibly due to padding/repeated indices). Skipping sample.")
-                     continue
                 except Exception as e:
                     # Log other potential errors during data loading/processing
                     warnings.warn(f"Error processing sample index {idx}. Error: {e}. Skipping sample.")

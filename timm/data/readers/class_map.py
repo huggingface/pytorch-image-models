@@ -23,6 +23,18 @@ def _is_sequence(value) -> bool:
     return isinstance(value, (list, tuple)) or getattr(value, 'ndim', 0) > 0  # lists, tuples, numpy / torch arrays
 
 
+def resolve_label_key(label, class_to_idx, source_names=None):
+    """Return the key in ``class_to_idx`` matching ``label`` under remap precedence (int > source_name > str(int))."""
+    if isinstance(label, numbers.Integral) and not isinstance(label, bool) and label not in class_to_idx:
+        if source_names and label in source_names and source_names[label] in class_to_idx:
+            return source_names[label]
+        if str(int(label)) in class_to_idx:
+            return str(int(label))
+        if source_names:
+            return source_names[label]
+    return label
+
+
 def remap_labels(label, class_to_idx, source_names=None):
     """Map a label, or a sequence of labels, through class_to_idx.
 
@@ -33,14 +45,7 @@ def remap_labels(label, class_to_idx, source_names=None):
     """
     if _is_sequence(label):
         return [remap_labels(value, class_to_idx, source_names) for value in label]
-    if isinstance(label, numbers.Integral) and not isinstance(label, bool) and label not in class_to_idx:
-        if source_names and label in source_names and source_names[label] in class_to_idx:
-            label = source_names[label]
-        elif str(int(label)) in class_to_idx:
-            label = str(int(label))
-        elif source_names:
-            label = source_names[label]
-    return class_to_idx[label]
+    return class_to_idx[resolve_label_key(label, class_to_idx, source_names)]
 
 
 def _parse_source_index(key) -> int:
@@ -56,14 +61,8 @@ def _parse_source_index(key) -> int:
     return index
 
 
-def remap_dense_target(values, class_to_idx):
-    """Reorder a dense (multi-hot) target by position through a source index -> class index map.
-
-    Positions absent from the map are dropped. When multiple source indices map to the same
-    destination index, their values are merged with ``max`` (logical OR for binary targets,
-    order-independent). Vector positions carry no names, so the map must be keyed by integer
-    (or integer-string, as from JSON) source index.
-    """
+def parse_dense_index_map(class_to_idx):
+    """Parse a dense (multihot) class map into ``{source_index: target_index}``."""
     if not class_to_idx:
         raise ValueError('class_map dict must be non-empty.')
     index_map = {}
@@ -75,6 +74,18 @@ def remap_dense_target(values, class_to_idx):
             raise ValueError(
                 f'Dense (multihot) class map target index must be a non-negative integer, got {target_idx!r}.')
         index_map[source] = int(target_idx)
+    return index_map
+
+
+def remap_dense_target(values, class_to_idx):
+    """Reorder a dense (multi-hot) target by position through a source index -> class index map.
+
+    Positions absent from the map are dropped. When multiple source indices map to the same
+    destination index, their values are merged with ``max`` (logical OR for binary targets,
+    order-independent). Vector positions carry no names, so the map must be keyed by integer
+    (or integer-string, as from JSON) source index.
+    """
+    index_map = parse_dense_index_map(class_to_idx)
     values = list(values)
     max_source = max(index_map)
     if max_source >= len(values):

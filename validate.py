@@ -169,7 +169,7 @@ parser.add_argument('--results-file', default='', type=str, metavar='FILENAME',
 parser.add_argument('--results-format', default='csv', type=str,
                     help='Format for results file one of (csv, json) (default: csv).')
 parser.add_argument('--real-labels', default='', type=str, metavar='FILENAME',
-                    help='Real labels JSON file for imagenet evaluation')
+                    help='ReaL labels JSON file for map-style ImageNet datasets with filenames')
 parser.add_argument('--valid-labels', default='', type=str, metavar='FILENAME',
                     help='Valid label indices txt file for validation of partial label space')
 parser.add_argument('--retry', default=False, action='store_true',
@@ -335,6 +335,8 @@ def validate(args):
         valid_labels = None
 
     if args.real_labels:
+        if isinstance(dataset, torch.utils.data.IterableDataset):
+            raise ValueError('--real-labels requires a map-style dataset with filenames.')
         real_labels = RealLabelsImagenet(dataset.filenames(basename=True), real_json=args.real_labels)
     else:
         real_labels = None

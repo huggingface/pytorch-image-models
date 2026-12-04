@@ -36,7 +36,7 @@ except ImportError as e:
     raise e
 
 from .class_map import load_class_map, remap_target
-from ._hfds import get_class_labels
+from ._hfds import get_class_labels, is_string_target_feature
 from .targets import (
     check_target_format,
     child_field_paths,
@@ -168,6 +168,7 @@ class ReaderTfds(Reader):
             columns: Optional[Union[str, Sequence[str]]] = None,
             filename_key: Optional[str] = None,
             filename_basename: bool = False,
+            num_samples: Optional[int] = None,
     ):
         """ Tensorflow-datasets Wrapper
 
@@ -193,6 +194,7 @@ class ReaderTfds(Reader):
             filename_key=filename_key,
             filename_basename=filename_basename,
         )
+        self.name = name
         self.root = root
         self.split = split
         self.is_training = is_training
@@ -208,8 +210,8 @@ class ReaderTfds(Reader):
         # TFDS builder and split information
         self.input_key = input_key  # FIXME support tuples / lists of inputs and targets and full range of Feature
         self.input_img_mode = input_img_mode
-        self.has_targets = self._resolve_has_targets(target_key)
-        self.target_key = (target_key or 'label') if self.has_targets else None
+        self.has_targets = self.want_target
+        self.target_key = target_key if self.has_targets else None
         self.target_img_mode = target_img_mode  # for dense pixel targets
         self.builder = tfds.builder(name, data_dir=root)
         # NOTE: the tfds command line app can be used download & prepare datasets if you don't enable download flag
@@ -219,6 +221,7 @@ class ReaderTfds(Reader):
         self._available_fields = sorted(features.keys()) if features else None
         self._validate_schema(features, input_key=self.input_key, has_source_path=False)
         self.remap_class = False
+        self._has_string_targets = False
         if self.has_targets:
             self.target_keys = parse_target_keys(self.target_key)  # comma separated keys select binary fields
             self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
@@ -226,6 +229,8 @@ class ReaderTfds(Reader):
                 source_classes = multi_field_class_to_idx(self.target_keys, self.builder.info.features)
             else:
                 source_classes = get_class_labels(self.builder.info, self.target_key)
+                if not self.dense_target and not self.target_img_mode:
+                    self._has_string_targets = is_string_target_feature(self.builder.info, self.target_key)
             self._source_names = {index: name for name, index in source_classes.items()}
             if class_map:
                 self.class_to_idx = load_class_map(class_map)
@@ -238,7 +243,16 @@ class ReaderTfds(Reader):
             self._source_names = {}
             self.class_to_idx = {}
         self.split_info = self.builder.info.splits[split]
-        self.num_samples = self.split_info.num_examples
+        if num_samples is not None:
+            if num_samples <= 0:
+                raise ValueError(f"'num_samples' must be positive when specified, got {num_samples}.")
+            self.num_samples = int(num_samples)
+        else:
+            self.num_samples = self.split_info.num_examples or None
+        if self.is_training and self.num_samples is None:
+            raise ValueError(
+                f"TFDS split '{split}' has no known sample count; pass num_samples=... in training mode."
+            )
 
         # Distributed world state
         self.dist_rank = 0
@@ -343,7 +357,7 @@ class ReaderTfds(Reader):
                 # read patterns for distributed training (overlap across shards) so better to use InputContext there
                 if has_buggy_even_splits:
                     # my even_split workaround doesn't work on subsplits, upgrade tfds!
-                    if not isinstance(self.split_info, tfds.core.splits.SubSplitInfo):
+                    if not isinstance(self.split_info, tfds.core.splits.SubSplitInfo) and self.num_samples is not None:
                         subsplits = even_split_indices(self.split, self.global_num_workers, self.num_samples)
                         self.subsplit = subsplits[global_worker_id]
                 else:
@@ -375,17 +389,25 @@ class ReaderTfds(Reader):
         getattr(options, thread_member).private_threadpool_size = max(1, self.max_threadpool_size // self.num_workers)
         getattr(options, thread_member).max_intra_op_parallelism = 1
         ds = ds.with_options(options)
-        if self.is_training or self.repeats > 1:
+        if self.is_training:
             # to prevent excessive drop_last batch behaviour w/ IterableDatasets
             # see warnings at https://pytorch.org/docs/stable/data.html#multi-process-data-loading
             ds = ds.repeat()  # allow wrap around and break iteration manually
-        if self.is_training:
-            ds = ds.shuffle(min(self.num_samples, self.shuffle_size) // self.global_num_workers, seed=self.worker_seed)
-        ds = ds.prefetch(min(self.num_samples // self.global_num_workers, self.prefetch_size))
+            shuffle_buf = max(1, min(self.num_samples, self.shuffle_size) // self.global_num_workers)
+            ds = ds.shuffle(shuffle_buf, seed=self.worker_seed)
+        elif self.repeats > 1:
+            ds = ds.repeat(self.repeats)
+        prefetch_buf = (
+            self.prefetch_size if self.num_samples is None
+            else max(1, min(self.num_samples // self.global_num_workers, self.prefetch_size))
+        )
+        ds = ds.prefetch(prefetch_buf)
         self.ds = tfds.as_numpy(ds)
         self.init_count += 1
 
     def _num_samples_per_worker(self):
+        if self.num_samples is None:
+            raise TypeError('This TFDS stream has no known length.')
         num_worker_samples = \
             max(1, self.repeats) * self.num_samples / max(self.global_num_workers, self.dist_num_replicas)
         if self.is_training or self.dist_num_replicas > 1:
@@ -411,9 +433,24 @@ class ReaderTfds(Reader):
             # dense pixel target
             target_data = Image.fromarray(target_data, mode=self.target_img_mode)
         elif self.remap_class:
-            target_data = remap_target(
-                target_data, self.class_to_idx, self._source_names, dense=self.dense_target,
-            )
+            if not self.dense_target:
+                if isinstance(target_data, bytes):
+                    target_data = target_data.decode('utf-8')
+                elif (
+                        (isinstance(target_data, (list, tuple)) or getattr(target_data, 'ndim', 0) == 1)
+                        and len(target_data) > 0
+                        and isinstance(target_data[0], bytes)
+                ):
+                    target_data = [v.decode('utf-8') if isinstance(v, bytes) else v for v in target_data]
+            try:
+                target_data = remap_target(
+                    target_data, self.class_to_idx, self._source_names, dense=self.dense_target,
+                )
+            except KeyError as e:
+                raise ValueError(
+                    f"Label {e.args[0]!r} for key '{self.target_key}' in TFDS dataset '{self.name}' "
+                    f"(split='{self.split}') not found in class_map."
+                ) from e
         return target_data
 
     def _extract_tuple_sample(self, sample):
@@ -439,7 +476,11 @@ class ReaderTfds(Reader):
         #     This adds extra samples and will slightly alter validation results.
         #   2. determine loop ending condition in training w/ repeat enabled so that only full batch_size
         #     batches are produced (underlying tfds iter wraps around)
-        target_sample_count = self._num_samples_per_worker()
+        need_sample_target = (
+            self.is_training
+            or (self.dist_num_replicas > 1 and self.num_samples is not None)
+        )
+        target_sample_count = self._num_samples_per_worker() if need_sample_target else None
         extract_sample = self._extract_column_sample if self.columns is not None else self._extract_tuple_sample
 
         # Iterate until exhausted or sample count hits target when training (ds.repeat enabled)
@@ -456,8 +497,13 @@ class ReaderTfds(Reader):
                 break
 
         # Pad across distributed nodes (make counts equal by adding samples)
-        if not self.is_training and self.dist_num_replicas > 1 and self.subsplit is not None and \
-                0 < sample_count < target_sample_count:
+        if (
+                not self.is_training
+                and self.dist_num_replicas > 1
+                and self.subsplit is not None
+                and target_sample_count is not None
+                and 0 < sample_count < target_sample_count
+        ):
             # Validation batch padding only done for distributed training where results are reduced across nodes.
             # For single process case, it won't matter if workers return different batch sizes.
             # If using input_context or % based splits, sample count can vary significantly across workers and this

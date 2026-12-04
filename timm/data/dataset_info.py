@@ -3,7 +3,9 @@ import json
 import logging
 from numbers import Integral
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+
+from .readers.class_map import parse_dense_index_map, resolve_label_key
 
 _logger = logging.getLogger(__name__)
 
@@ -20,6 +22,7 @@ LabelNames = Union[List[str], Tuple[str, ...], Dict[Union[int, str], str]]
 
 
 class DatasetInfo(ABC):
+    """Abstract interface for dataset class names, indices, and optional descriptions."""
 
     def __init__(self):
         pass
@@ -192,12 +195,27 @@ _FEATURE_CONTAINERS = ('feature', 'sequence', 'list', 'struct', 'dtype')
 _LABEL_WRAPPERS = ('sequence', 'list', 'feature', 'dtype', 'class_label')
 
 
+def _unwrap_unnamed_list(val: Any) -> Any:
+    seen_ids = set()
+    while (
+            isinstance(val, list)
+            and len(val) == 1
+            and isinstance(val[0], dict)
+            and 'name' not in val[0]
+            and id(val) not in seen_ids
+    ):
+        seen_ids.add(id(val))
+        val = val[0]
+    return val
+
+
 def _unwrap_feature_container(container: Any, target_part: str) -> Any:
+    container = _unwrap_unnamed_list(container)
     seen_ids = set()
     while isinstance(container, dict) and target_part not in container and id(container) not in seen_ids:
         seen_ids.add(id(container))
         for key in _FEATURE_CONTAINERS:
-            val = container.get(key)
+            val = _unwrap_unnamed_list(container.get(key))
             if isinstance(val, (dict, list)):
                 container = val
                 break
@@ -215,7 +233,7 @@ def _find_named(items: List[Any], name: str) -> Optional[Dict[str, Any]]:
 
 def _find_feature_spec(features: Any, target_key: str) -> Optional[Dict[str, Any]]:
     if isinstance(features, dict) and target_key in features:
-        spec = features[target_key]
+        spec = _unwrap_unnamed_list(features[target_key])
         return spec if isinstance(spec, dict) else None
     if isinstance(features, list):
         match = _find_named(features, target_key)
@@ -236,6 +254,7 @@ def _find_feature_spec(features: Any, target_key: str) -> Optional[Dict[str, Any
             current = match
         else:
             return None
+    current = _unwrap_unnamed_list(current)
     return current if isinstance(current, dict) else None
 
 
@@ -254,7 +273,7 @@ def _extract_names_from_spec(spec: Dict[str, Any]) -> Tuple[Optional[LabelNames]
             return names, descriptions
         next_val = None
         for key in _LABEL_WRAPPERS:
-            val = current.get(key)
+            val = _unwrap_unnamed_list(current.get(key))
             if isinstance(val, dict):
                 next_val = val
                 break
@@ -278,7 +297,12 @@ def _attach_top_descriptions(
 
 def _iter_top_feature_specs(features: Any) -> List[Tuple[str, Dict[str, Any]]]:
     if isinstance(features, dict):
-        return [(k, v) for k, v in features.items() if isinstance(k, str) and isinstance(v, dict)]
+        out = []
+        for k, v in features.items():
+            unwrapped = _unwrap_unnamed_list(v)
+            if isinstance(k, str) and isinstance(unwrapped, dict):
+                out.append((k, unwrapped))
+        return out
     if isinstance(features, list):
         return [
             (item['name'], item) for item in features
@@ -394,14 +418,32 @@ def dataset_info_to_label_config(dataset_info: DatasetInfo) -> Dict[str, Any]:
     return cfg
 
 
-def _extract_class_map_info(
-        dataset_or_map: Any,
-) -> Tuple[Dict[Any, Any], Optional[Any], Dict[int, str], bool, bool]:
-    """Return ``(class_to_idx, owner, source_names, remapped, dense)`` for a dataset, reader, or dict."""
+class _ClassMapInfo(NamedTuple):
+    class_to_idx: Dict[Any, Any]
+    owner: Optional[Any]
+    source_names: Dict[int, str]
+    remapped: bool
+    dense: bool
+    has_string_targets: bool
+
+
+def _extract_class_map_info(dataset_or_map: Any) -> _ClassMapInfo:
     if dataset_or_map is None:
-        return {}, None, {}, False, False
+        return _ClassMapInfo({}, None, {}, False, False, False)
     if isinstance(dataset_or_map, dict):
-        return dataset_or_map, None, {}, False, False
+        return _ClassMapInfo(dataset_or_map, None, {}, False, False, False)
+    seen: Set[int] = set()
+    while (
+            getattr(dataset_or_map, 'reader', None) is None
+            and not isinstance(getattr(dataset_or_map, 'class_to_idx', None), dict)
+    ):
+        seen.add(id(dataset_or_map))
+        inner = getattr(dataset_or_map, 'dataset', None)
+        if inner is None:
+            inner = getattr(dataset_or_map, 'base_dataset', None)
+        if inner is None or id(inner) in seen:
+            break
+        dataset_or_map = inner
     owner = None
     c2i = None
     reader = getattr(dataset_or_map, 'reader', None)
@@ -416,135 +458,80 @@ def _extract_class_map_info(
             owner = dataset_or_map
             c2i = cand
     if not c2i:
-        return {}, None, {}, False, False
-    # Shared by ReaderHfds, ReaderHfids, ReaderTfds, ReaderWds, and ReaderImageJsonl.
+        return _ClassMapInfo({}, None, {}, False, False, False)
     raw_source_names = getattr(owner, '_source_names', None)
     source_names: Dict[int, str] = raw_source_names if isinstance(raw_source_names, dict) else {}
-    remapped = bool(getattr(owner, 'remap_class', False))
-    dense = bool(getattr(owner, 'dense_target', False))
-    return c2i, owner, source_names, remapped, dense
-
-
-def _parse_class_map_source_idx(
-        key: Any,
-        *,
-        dense: bool,
-        source_name_values: Set[str],
-) -> Optional[int]:
-    """Return the source class index referenced by ``key``, or ``None`` if it is a label name."""
-    if isinstance(key, Integral) and not isinstance(key, bool):
-        return int(key)
-    if isinstance(key, str) and (dense or key not in source_name_values):
-        try:
-            src_idx = int(key)
-        except ValueError:
-            return None
-        if dense:
-            return src_idx if src_idx >= 0 else None
-        # remap_labels only falls back to canonical str(int(label)) for non-negative integer labels
-        if src_idx >= 0 and str(src_idx) == key:
-            return src_idx
-    return None
-
-
-def _has_index_remap(
-        class_to_idx: Dict[Any, Any],
-        source_names: Dict[int, str],
-        remapped: bool,
-        dense: bool,
-) -> bool:
-    if not remapped:
-        return False
-    if dense:
-        return True
-    source_name_values = set(source_names.values())
-    return any(
-        _parse_class_map_source_idx(k, dense=False, source_name_values=source_name_values) is not None
-        for k in class_to_idx
+    return _ClassMapInfo(
+        class_to_idx=c2i,
+        owner=owner,
+        source_names=source_names,
+        remapped=bool(getattr(owner, 'remap_class', False)),
+        dense=bool(getattr(owner, 'dense_target', False)),
+        has_string_targets=bool(getattr(owner, '_has_string_targets', False)),
     )
 
 
-def _resolve_class_map(
-        class_to_idx: Dict[Any, Any],
-        source_names: Dict[int, str],
-        remapped: bool,
-        dense: bool = False,
-) -> Tuple[Dict[Any, Any], Dict[int, Any], Dict[int, Any]]:
-    """Resolve source-index keys in ``class_to_idx`` to source label names following remap precedence.
+def _is_source_index_key(key: Any) -> bool:
+    """Whether ``key`` is an integer or canonical non-negative decimal string (as in JSON class maps)."""
+    if isinstance(key, Integral) and not isinstance(key, bool):
+        return True
+    if isinstance(key, str):
+        try:
+            src_idx = int(key)
+        except ValueError:
+            return False
+        return src_idx >= 0 and str(src_idx) == key
+    return False
 
-    Returns:
-        ``(resolved_names, source_idx_to_logit, unresolved_indices)`` where ``resolved_names`` holds
-        named/non-index entries, ``source_idx_to_logit`` maps every referenced source index to its
-        target logit, and ``unresolved_indices`` holds source-index entries absent from ``source_names``.
-    """
-    if not class_to_idx or not source_names:
-        return dict(class_to_idx), {}, {}
 
-    resolved: Dict[Any, Any] = {}
-    source_idx_to_logit: Dict[int, Any] = {}
-    unresolved_indices: Dict[int, Any] = {}
-    consumed_keys: Set[Any] = set()
-    shadowed_keys: Set[Any] = set()
-    if dense and remapped:
-        dense_entries: Dict[int, Tuple[Any, Any]] = {}
-        for raw_name, idx in class_to_idx.items():
-            src_idx = _parse_class_map_source_idx(raw_name, dense=True, source_name_values=set())
-            if src_idx is not None and src_idx not in dense_entries:
-                dense_entries[src_idx] = (raw_name, idx)
-        for src_idx, (raw_key, idx) in dense_entries.items():
-            source_idx_to_logit[src_idx] = idx
-            consumed_keys.add(raw_key)
-            if src_idx in source_names:
-                resolved[source_names[src_idx]] = idx
+def _resolve_export_entries(info: _ClassMapInfo) -> Tuple[Dict[Any, Any], List[Tuple[Any, Any]]]:
+    """Resolve ``(named_entries, unnamed_entries)`` for label export, keeping unnamed contributors for merge checks."""
+    if not info.remapped:
+        return dict(info.class_to_idx), []
+    if info.dense:
+        index_map = parse_dense_index_map(info.class_to_idx)
+        named: Dict[Any, Any] = {}
+        unnamed: List[Tuple[Any, Any]] = []
+        for src_idx, target_idx in index_map.items():
+            if src_idx in info.source_names:
+                named[info.source_names[src_idx]] = target_idx
             else:
-                unresolved_indices[src_idx] = idx
-    else:
-        int_entries: Dict[int, Tuple[Any, Any]] = {
-            int(k): (k, v) for k, v in class_to_idx.items()
-            if isinstance(k, Integral) and not isinstance(k, bool)
-        }
-        str_entries: Dict[str, Any] = {
-            k: v for k, v in class_to_idx.items()
-            if isinstance(k, str)
-        }
-        for src_idx, src_name in source_names.items():
-            if src_idx in int_entries:
-                raw_key, idx = int_entries[src_idx]
-                resolved[src_name] = idx
-                source_idx_to_logit[src_idx] = idx
-                consumed_keys.add(raw_key)
-                shadowed_keys.add(src_name)
-                shadowed_keys.add(str(src_idx))
-            elif remapped and src_name in str_entries:
-                idx = str_entries[src_name]
-                resolved[src_name] = idx
-                source_idx_to_logit[src_idx] = idx
-                consumed_keys.add(src_name)
-                shadowed_keys.add(str(src_idx))
-            elif remapped and str(src_idx) in str_entries:
-                idx = str_entries[str(src_idx)]
-                resolved[src_name] = idx
-                source_idx_to_logit[src_idx] = idx
-                consumed_keys.add(str(src_idx))
-
-    source_name_values = set(source_names.values())
-    for raw_name, idx in class_to_idx.items():
-        if raw_name in consumed_keys or raw_name in shadowed_keys:
-            continue
-        if isinstance(raw_name, Integral) and not isinstance(raw_name, bool):
-            src_idx = int(raw_name)
-            unresolved_indices[src_idx] = idx
-            source_idx_to_logit[src_idx] = idx
-            continue
-        if remapped:
-            src_idx = _parse_class_map_source_idx(raw_name, dense=False, source_name_values=source_name_values)
-            if src_idx is not None:
-                unresolved_indices[src_idx] = idx
-                source_idx_to_logit[src_idx] = idx
+                unnamed.append((src_idx, target_idx))
+        return named, unnamed
+    if info.source_names:
+        named = {}
+        consumed: Set[Any] = set()
+        shadowed: Set[Any] = set()
+        for src_idx, src_name in info.source_names.items():
+            key = resolve_label_key(src_idx, info.class_to_idx, info.source_names)
+            if key in info.class_to_idx:
+                named[src_name] = info.class_to_idx[key]
+                consumed.add(key)
+                if key == src_idx and not isinstance(key, bool):
+                    shadowed.add(src_name)
+                    shadowed.add(str(src_idx))
+                elif key == src_name:
+                    shadowed.add(str(src_idx))
+        unnamed = []
+        source_name_values = set(info.source_names.values())
+        for raw_key, raw_idx in info.class_to_idx.items():
+            if raw_key in consumed or raw_key in shadowed:
                 continue
-        if raw_name not in resolved:
-            resolved[raw_name] = idx
-    return resolved, source_idx_to_logit, unresolved_indices
+            if _is_source_index_key(raw_key) and raw_key not in source_name_values:
+                unnamed.append((raw_key, raw_idx))
+            elif raw_key not in named:
+                named[raw_key] = raw_idx
+        return named, unnamed
+    if info.has_string_targets:
+        return dict(info.class_to_idx), []
+    named = {}
+    unnamed = []
+    for raw_key, raw_idx in info.class_to_idx.items():
+        if _is_source_index_key(raw_key):
+            unnamed.append((raw_key, raw_idx))
+        else:
+            named[raw_key] = raw_idx
+    return named, unnamed
 
 
 def dataset_info_from_dataset(
@@ -572,25 +559,19 @@ def dataset_info_from_dataset(
         )
         return None
 
-    raw_class_to_idx, owner, source_names, remapped, dense = _extract_class_map_info(dataset)
-    if not raw_class_to_idx:
+    info = _extract_class_map_info(dataset)
+    if not info.class_to_idx:
         _log_skip(logging.INFO, 'Skipping label info extraction: dataset has no class_to_idx label names.')
         return None
 
-    if remapped and not source_names and not getattr(owner, '_has_string_targets', False) and all(
-            _parse_class_map_source_idx(k, dense=dense, source_name_values=set()) is not None
-            for k in raw_class_to_idx
-    ):
-        _log_skip(
-            logging.INFO,
-            'Skipping label info extraction: class_to_idx has integer keys without label names.',
-        )
+    try:
+        named_entries, unnamed_entries = _resolve_export_entries(info)
+    except ValueError as e:
+        _log_skip(logging.WARNING, f'Skipping label info extraction: {e}')
         return None
 
-    class_to_idx, _, unresolved_indices = _resolve_class_map(raw_class_to_idx, source_names, remapped, dense)
-
     idx_to_name: Dict[int, str] = {}
-    for raw_name, raw_idx in class_to_idx.items():
+    for raw_name, raw_idx in named_entries.items():
         if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
             _log_skip(logging.WARNING, f'Skipping label info extraction: non-integer class index {raw_idx!r}.')
             return None
@@ -631,9 +612,8 @@ def dataset_info_from_dataset(
             return None
         idx_to_name[idx] = name
 
-    # Check unresolved source indices through range and merge detection so a remap merging an
-    # unnamed source index onto a named logit never exports that single name as the sole label.
-    for src_idx, raw_idx in unresolved_indices.items():
+    # Prevent a merged output logit from being exported under a single contributor's name.
+    for src_key, raw_idx in unnamed_entries:
         if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
             _log_skip(logging.WARNING, f'Skipping label info extraction: non-integer class index {raw_idx!r}.')
             return None
@@ -648,7 +628,7 @@ def dataset_info_from_dataset(
             _log_skip(
                 logging.WARNING,
                 f"Skipping label info extraction: class map merges '{idx_to_name[idx]}' and "
-                f'source index {src_idx} onto index {idx}.',
+                f'source index {src_key} onto index {idx}.',
             )
             return None
 
@@ -667,7 +647,7 @@ def dataset_info_from_dataset(
         label_names = {str(i): idx_to_name[i] for i in sorted_indices}
 
     label_descriptions: Optional[Dict[str, str]] = None
-    src_info = getattr(owner, 'dataset_info', None)
+    src_info = getattr(info.owner, 'dataset_info', None)
     if isinstance(src_info, DatasetInfo):
         src_descs = src_info.label_descriptions(as_dict=True)
         if isinstance(src_descs, dict) and src_descs and all(n in src_descs for n in names):
@@ -676,76 +656,114 @@ def dataset_info_from_dataset(
     return CustomDatasetInfo(label_names=label_names, label_descriptions=label_descriptions)
 
 
+def _resolved_split_names(info: _ClassMapInfo) -> Dict[Any, Any]:
+    """Return established ``name -> output_index`` mappings for a split, or ``{}`` if unnamed."""
+    if not info.class_to_idx:
+        return {}
+    if not info.remapped:
+        return {k: v for k, v in info.class_to_idx.items() if isinstance(k, str)}
+    if info.source_names:
+        if info.dense:
+            try:
+                index_map = parse_dense_index_map(info.class_to_idx)
+            except ValueError:
+                return {}
+            return {
+                src_name: index_map[src_idx]
+                for src_idx, src_name in info.source_names.items()
+                if src_idx in index_map
+            }
+        resolved: Dict[Any, Any] = {}
+        for src_idx, src_name in info.source_names.items():
+            key = resolve_label_key(src_idx, info.class_to_idx, info.source_names)
+            if key in info.class_to_idx:
+                resolved[src_name] = info.class_to_idx[key]
+        return resolved
+    if info.has_string_targets:
+        return {k: v for k, v in info.class_to_idx.items() if isinstance(k, str)}
+    return {}
+
+
+def _is_declared_merge(
+        output_idx: Any,
+        eval_name: Any,
+        train_group: Sequence[Any],
+        train_info: _ClassMapInfo,
+        eval_info: _ClassMapInfo,
+        eval_names: Dict[Any, Any],
+) -> bool:
+    """Whether a split's name-keyed ``class_map`` or resolved vocabulary merges these names onto ``output_idx``."""
+    candidates: List[Dict[Any, Any]] = []
+    if eval_info.remapped:
+        candidates.append(eval_names)
+    for info in (train_info, eval_info):
+        if info.remapped and not info.dense:
+            candidates.append(info.class_to_idx)
+    return any(
+        eval_name in mapping
+        and mapping[eval_name] == output_idx
+        and all(tn in mapping and mapping[tn] == output_idx for tn in train_group)
+        for mapping in candidates
+    )
+
+
 def validate_split_class_maps(
         train_dataset_or_map: Any,
         eval_dataset_or_map: Any,
 ) -> Optional[str]:
-    """Validate that train and eval ``class_to_idx`` mappings agree in both directions.
+    """Validate that train and eval known class name mappings agree in both directions.
 
-    Checks both ``name -> index`` and ``index -> name`` so eval samples are never scored against
-    the wrong training class logit (supports many-to-one ``class_map`` merges without false errors).
-    When source label names are available on index-remapped readers, compares the resolved final
-    ``name -> index`` mappings rather than the raw remap dictionaries, keeping unresolved source
-    indices distinct from class names.
+    Compares resolved ``name -> output_index`` mappings from each split's declared vocabulary or
+    known string targets. Returns ``None`` when either split has no established class names or when
+    the mappings match.
 
     Returns:
-        None when both mappings are identical or either split has no ``class_to_idx``.
-        A warning message string when there is no demonstrated conflict but the mappings differ
-        (e.g. strict subset, extra eval classes at unused indices, or ambiguous unnamed remap keys).
+        None when both mappings match or either split has no established class names.
+        A warning message string when there are no conflicts but the name sets differ.
 
     Raises:
-        ValueError: If a class name maps to different indices across splits, or a named eval class
-            absent from train occupies a class index already used by train.
+        ValueError: If a class name maps to different indices across splits, or an eval-only name
+            occupies a training index without a declared merge (a split's name-keyed ``class_map``
+            or resolved vocabulary mapping those names to the same output).
     """
-    train_raw, _, train_source_names, train_remapped, train_dense = _extract_class_map_info(train_dataset_or_map)
-    eval_raw, _, eval_source_names, eval_remapped, eval_dense = _extract_class_map_info(eval_dataset_or_map)
-    if not train_raw or not eval_raw:
+    train_info = _extract_class_map_info(train_dataset_or_map)
+    eval_info = _extract_class_map_info(eval_dataset_or_map)
+    train_names = _resolved_split_names(train_info)
+    eval_names = _resolved_split_names(eval_info)
+    if not train_names or not eval_names or train_names == eval_names:
         return None
 
-    train_uses_idx = _has_index_remap(train_raw, train_source_names, train_remapped, train_dense)
-    eval_uses_idx = _has_index_remap(eval_raw, eval_source_names, eval_remapped, eval_dense)
-    if train_uses_idx and eval_uses_idx and (bool(train_source_names) != bool(eval_source_names)):
-        # Only one split has source label names for a shared index-keyed remap; compare raw index maps.
-        train_map = train_raw
-        eval_map = eval_raw
-        train_idx_to_logit: Dict[int, Any] = {}
-        eval_idx_to_logit: Dict[int, Any] = {}
-        train_unresolved: Dict[int, Any] = {}
-        eval_unresolved: Dict[int, Any] = {}
-    else:
-        train_map, train_idx_to_logit, train_unresolved = _resolve_class_map(
-            train_raw, train_source_names, train_remapped, train_dense,
+    if set(eval_names) == {''}:
+        raise ValueError(
+            f'Validation split has no class subdirectories (unlabeled flat root), while train has '
+            f'{len(train_names)} class(es). Organize validation images into class subdirectories, '
+            f"provide a labeled dataset/manifest, or disable validation (e.g. --val-split '')."
         )
-        eval_map, eval_idx_to_logit, eval_unresolved = _resolve_class_map(
-            eval_raw, eval_source_names, eval_remapped, eval_dense,
+    if set(train_names) == {''}:
+        raise ValueError(
+            f'Training split has no class subdirectories (unlabeled flat root), while validation has '
+            f'{len(eval_names)} class(es). Organize training images into class subdirectories or '
+            f'provide a labeled dataset/manifest.'
         )
 
-    shared_index_remap = (
-        train_remapped
-        and eval_remapped
-        and bool(train_idx_to_logit)
-        and train_idx_to_logit == eval_idx_to_logit
-    )
-
-    if train_map == eval_map and (not train_unresolved and not eval_unresolved or shared_index_remap):
-        return None
+    def _fmt_name(name: Any) -> str:
+        return '<unlabeled root>' if name == '' else repr(name)
 
     train_idx_to_names: Dict[Any, List[Any]] = {}
-    for name, idx in train_map.items():
+    for name, idx in train_names.items():
         train_idx_to_names.setdefault(idx, []).append(name)
-    eval_idx_to_names: Dict[Any, List[Any]] = {}
-    for name, idx in eval_map.items():
-        eval_idx_to_names.setdefault(idx, []).append(name)
 
     name_conflicts: List[str] = []
     index_conflicts: List[str] = []
-    for name, eval_idx in eval_map.items():
-        if name in train_map:
-            if train_map[name] != eval_idx:
-                name_conflicts.append(f'{name!r} (train={train_map[name]}, eval={eval_idx})')
+    for name, eval_idx in eval_names.items():
+        if name in train_names:
+            if train_names[name] != eval_idx:
+                name_conflicts.append(f'{_fmt_name(name)} (train={train_names[name]}, eval={eval_idx})')
         elif eval_idx in train_idx_to_names:
-            train_names = ', '.join(repr(n) for n in train_idx_to_names[eval_idx])
-            index_conflicts.append(f'index {eval_idx} (train={train_names}, eval={name!r})')
+            train_group = train_idx_to_names[eval_idx]
+            if not _is_declared_merge(eval_idx, name, train_group, train_info, eval_info, eval_names):
+                names_str = ', '.join(_fmt_name(n) for n in train_group)
+                index_conflicts.append(f'index {eval_idx} (train={names_str}, eval={_fmt_name(name)})')
 
     if name_conflicts or index_conflicts:
         details = []
@@ -758,44 +776,17 @@ def validate_split_class_maps(
             'Provide a shared --dataset-info, _info.json, or --class-map so both splits share class indices.'
         )
 
-    missing_in_eval = sorted(str(k) for k in (train_map.keys() - eval_map.keys()))
-    extra_in_eval = sorted(str(k) for k in (eval_map.keys() - train_map.keys()))
-    ambiguous_eval = []
-    ambiguous_train = []
-    unresolved_mismatches = []
-    if not shared_index_remap:
-        for src_idx in sorted(train_unresolved.keys() & eval_unresolved.keys()):
-            if train_unresolved[src_idx] != eval_unresolved[src_idx]:
-                unresolved_mismatches.append(
-                    f'{src_idx} (train={train_unresolved[src_idx]}, eval={eval_unresolved[src_idx]})'
-                )
-        for src_idx, eval_idx in eval_unresolved.items():
-            if eval_idx in train_idx_to_names:
-                ambiguous_eval.append(f'{src_idx}->{eval_idx}')
-        for src_idx, train_idx in train_unresolved.items():
-            if train_idx in eval_idx_to_names:
-                ambiguous_train.append(f'{src_idx}->{train_idx}')
-
+    missing_in_eval = sorted(
+        '<unlabeled root>' if k == '' else str(k) for k in (train_names.keys() - eval_names.keys())
+    )
+    extra_in_eval = sorted(
+        '<unlabeled root>' if k == '' else str(k) for k in (eval_names.keys() - train_names.keys())
+    )
     parts = []
     if missing_in_eval:
         parts.append(f'{len(missing_in_eval)} train class(es) absent from eval ({missing_in_eval[:5]})')
     if extra_in_eval:
         parts.append(f'{len(extra_in_eval)} eval class(es) absent from train ({extra_in_eval[:5]})')
-    if unresolved_mismatches:
-        parts.append(
-            f'{len(unresolved_mismatches)} unresolved source index(es) map to different indices '
-            f'({unresolved_mismatches[:5]})'
-        )
-    if ambiguous_eval:
-        parts.append(
-            f'{len(ambiguous_eval)} unresolved eval source index(es) map to occupied train indices '
-            f'({ambiguous_eval[:5]})'
-        )
-    if ambiguous_train:
-        parts.append(
-            f'{len(ambiguous_train)} unresolved train source index(es) map to occupied eval indices '
-            f'({ambiguous_train[:5]})'
-        )
     if not parts:
         return None
     return (

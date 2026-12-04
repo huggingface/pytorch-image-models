@@ -752,16 +752,19 @@ def test_hfds_split_expression_uses_loaded_sample_count(hf_dataset, monkeypatch)
     assert len(sliced) == sliced.reader.num_samples == 2
     assert [sliced[index][1] for index in range(len(sliced))] == [[5, 1, 0], [2]]
 
-    # Unlabeled mode (target_key=False) reads images and filenames without requiring a 'label' column
-    unlab = create_dataset('hfds/fixture', split='train[:2]', target_key=False)
-    assert [unlab[i][1] for i in range(len(unlab))] == [-1, -1]
+    # Unlabeled mode (omitting 'target' from columns) reads images and filenames without requiring a 'label' column
+    unlab = create_dataset('hfds/fixture', split='train[:2]', columns=('input', 'filename'), filename_basename=True)
+    assert [unlab[i]['filename'] for i in range(len(unlab))] == ['0.png', '1.png']
     assert unlab.filenames(basename=True) == ['0.png', '1.png']
-    unlab_stream = create_dataset('hfids/fixture', split='train', target_key=False, num_samples=8)
-    assert [t for _, t in unlab_stream] == [-1] * 8
+    unlab_stream = create_dataset(
+        'hfids/fixture', split='train', num_samples=8, columns=('input', 'filename'), filename_basename=True,
+    )
+    assert [r['filename'] for r in unlab_stream] == [f'{i}.png' for i in range(8)]
     with pytest.warns(FutureWarning, match='deprecated'):
         assert unlab_stream.filenames(basename=True) == [f'{i}.png' for i in range(8)]
 
 
+@pytest.mark.usefixtures('isolate_cli_backend_flags')
 def test_hfids_multishard_single_pass_inference_and_filename_rules(monkeypatch, tmp_path, caplog):
     datasets = pytest.importorskip('datasets')
     pytest.importorskip('pandas')
@@ -930,11 +933,21 @@ def test_hfids_multishard_single_pass_inference_and_filename_rules(monkeypatch, 
         splits=datasets.SplitDict({'validation': datasets.SplitInfo(name='validation', num_examples=1)}),
     )
     ds_exif = datasets.Dataset.from_dict(
-        {'image': [{'bytes': jpeg, 'path': 'rot/0.jpg'}], 'raw': [{'bytes': jpeg, 'path': str(jpeg_path)}]},
-        info=exif_info,
+        {
+            'image': [{'bytes': jpeg, 'path': 'rot/0.jpg'}],
+            'raw': [{'bytes': jpeg, 'path': str(jpeg_path)}],
+            'label': [0],
+        },
+        info=datasets.DatasetInfo(
+            features=datasets.Features({
+                **exif_info.features,
+                'label': datasets.Value('int64'),
+            }),
+            splits=exif_info.splits,
+        ),
     )
     monkeypatch.setattr(datasets, 'load_dataset_builder', lambda *a, **kw: _FixtureBuilder(ds_exif, num_shards=2))
-    tuple_img, _ = next(iter(create_dataset('hfids/exif', split='validation', target_key=False)))
+    tuple_img, _ = next(iter(create_dataset('hfids/exif', split='validation')))
     named_sample = next(iter(create_dataset(
         'hfids/exif', split='validation', columns=('input', 'filename'), filename_basename=True,
     )))
@@ -1495,6 +1508,96 @@ def test_class_weights_script(monkeypatch, tmp_path, hf_dataset):
     class_weights.main()
     stats = json.loads(printed[0])
     assert stats['pos_counts'] == [4, 4] and stats['class_names'] == ['no', 'yes']
+
+    # .tar archive uses np.ndarray reader.targets without extracting image members; 2D .targets uses __getitem__
+    import tarfile
+    tar_path = tmp_path / 'cls.tar'
+    with tarfile.open(tar_path, 'w') as tf:
+        for name, raw in (('a/0.jpg', b'corrupt'), ('b/1.jpg', b'corrupt'), ('b/2.jpg', b'corrupt')):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+    ds_tar = create_dataset('', root=str(tar_path))
+    assert list(class_weights.iter_targets(ds_tar)) == [0, 1, 1]
+    tar_out = tmp_path / 'tar_stats.json'
+    monkeypatch.setattr('sys.argv', ['class_weights.py', '--data-dir', str(tar_path), '--output', str(tar_out)])
+    class_weights.main()
+    assert json.loads(tar_out.read_text())['pos_counts'] == [1, 2]
+
+    class _QmnistLike(torch.utils.data.Dataset):
+        def __init__(self):
+            self.targets = torch.tensor([[3, 99, 100], [1, 88, 101]])
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, idx):
+            return Image.new('L', (4, 4)), int(self.targets[idx, 0])
+
+    assert list(class_weights.iter_targets(_QmnistLike())) == [3, 1]
+
+
+def test_hfids_schemaless_columns(monkeypatch):
+    datasets = pytest.importorskip('datasets')
+    import timm.data.readers.reader_hfids as reader_hfids_mod
+    schemaless_ds = datasets.IterableDataset.from_generator(
+        lambda: (
+            {'image': Image.new('RGB', (4, 4)), 'label': i, 'id': f's{i}'}
+            for i in range(2)
+        ),
+    )
+    assert schemaless_ds.features is None
+    fake_builder = SimpleNamespace(
+        info=SimpleNamespace(features=None, splits={}),
+        as_streaming_dataset=lambda split=None: schemaless_ds,
+    )
+    monkeypatch.setattr(reader_hfids_mod.datasets, 'load_dataset_builder', lambda *a, **kw: fake_builder)
+    ds_schemaless = create_dataset(
+        'hfids/schemaless', split='train', columns=('input', 'filename'), filename_key='id',
+    )
+    assert [r['filename'] for r in ds_schemaless] == ['s0', 's1']
+
+
+def test_hf_string_target_label_export(monkeypatch):
+    datasets = pytest.importorskip('datasets')
+    from timm.data import dataset_info_from_dataset
+    str_hf_ds = datasets.Dataset.from_dict(
+        {'image': [Image.new('RGB', (4, 4)), Image.new('RGB', (4, 4))], 'label': ['0', '1']},
+        features=datasets.Features({'image': datasets.Image(), 'label': datasets.Value('string')}),
+    )
+    monkeypatch.setattr(datasets, 'load_dataset', lambda *a, **kw: str_hf_ds)
+    str_builder = SimpleNamespace(
+        info=str_hf_ds.info,
+        as_streaming_dataset=lambda split=None: str_hf_ds.to_iterable_dataset(num_shards=1),
+    )
+    monkeypatch.setattr(datasets, 'load_dataset_builder', lambda *a, **kw: str_builder)
+    for prefix in ('hfds/str_digits', 'hfids/str_digits'):
+        ds_dig = create_dataset(prefix, split='train', class_map={'0': 1, '1': 0})
+        assert [t for _, t in ds_dig] == [1, 0]
+        assert dataset_info_from_dataset(ds_dig, num_classes=2).label_names() == ['1', '0']
+        ds_bad = create_dataset(prefix, split='train', class_map={'0': 0})
+        with pytest.raises(ValueError, match=r"Label '1' for key 'label'.*not found in class_map"):
+            list(ds_bad)
+        if hasattr(ds_bad.reader, 'iter_targets'):
+            with pytest.raises(ValueError, match=r"Label '1' for key 'label' at index 1.*not found in class_map"):
+                list(ds_bad.reader.iter_targets())
+
+
+def test_hfids_eval_repeats(monkeypatch, hf_dataset):
+    ds_rep = create_dataset(
+        'hfids/fixture', split='train', target_key='person', repeats=2,
+    )
+    assert len(ds_rep) == 16
+    assert len(list(ds_rep)) == 16
+
+
+def test_hfids_zero_num_samples_uses_split_metadata(hf_dataset):
+    ds_zero = create_dataset(
+        'hfids/fixture', split='train', target_key='person', is_training=True, batch_size=2, num_samples=0,
+    )
+    assert len(ds_zero) == 8
+    with pytest.raises(ValueError, match='non-negative'):
+        create_dataset('hfids/fixture', split='train', target_key='person', num_samples=-1)
 
 
 @pytest.mark.usefixtures('isolate_cli_backend_flags')

@@ -57,12 +57,23 @@ class ImageDataset(data.Dataset):
         self._max_retries = _ERROR_RETRY
 
     def _decode_image(self, raw_input):
-        if self.load_bytes:
-            return raw_input.read()
-        img = Image.open(raw_input)
-        if self.input_img_mode:
-            img = img.convert(self.input_img_mode)  # decodes pixels, so decode errors are skipped
-        return img
+        if isinstance(raw_input, Image.Image):
+            if self.input_img_mode:
+                return raw_input.convert(self.input_img_mode)
+            raw_input.load()
+            return raw_input
+        try:
+            if self.load_bytes:
+                return raw_input.read()
+            img = Image.open(raw_input)
+            if self.input_img_mode:
+                img = img.convert(self.input_img_mode)  # decodes pixels, so decode errors are skipped
+            else:
+                img.load()
+            return img
+        finally:
+            if hasattr(raw_input, 'close'):
+                raw_input.close()
 
     def _transform_target(self, target):
         if target is None:
@@ -79,21 +90,17 @@ class ImageDataset(data.Dataset):
             return sample
 
         for _ in range(self._max_retries):
-            raw_input = None
             try:
                 raw_sample = self.reader[index]
                 if isinstance(raw_sample, dict):
                     sample = dict(raw_sample)
                     if 'input' in sample:
-                        raw_input = sample['input']
-                        sample['input'] = self._decode_image(raw_input)
+                        sample['input'] = self._decode_image(sample['input'])
                 else:
                     raw_input, target, *features = raw_sample
                     img = self._decode_image(raw_input)
                 break
             except (IOError, OSError) as e:  # be specific
-                if raw_input is not None and hasattr(raw_input, 'close'):
-                    raw_input.close()
                 _logger.warning(f'Skipped sample (index {index}). {e}')
                 index = (index + 1) % len(self.reader)
         else:
@@ -162,13 +169,20 @@ class IterableImageDataset(data.IterableDataset):
                 input_img_mode=input_img_mode,
                 input_key=input_key,
                 target_key=target_key,
-                max_steps=max_steps,
                 **kwargs,
             )
         else:
             self.reader = reader
         self.transform = transform
         self.target_transform = target_transform
+        del max_steps
+
+    def _transform_target(self, target):
+        if target is None:
+            return -1
+        if self.target_transform is not None:
+            return self.target_transform(target)
+        return target
 
     def __iter__(self):
         for item in self.reader:
@@ -176,15 +190,14 @@ class IterableImageDataset(data.IterableDataset):
                 sample = dict(item)
                 if 'input' in sample and self.transform is not None:
                     sample['input'] = self.transform(sample['input'])
-                if 'target' in sample and self.target_transform is not None:
-                    sample['target'] = self.target_transform(sample['target'])
+                if 'target' in sample:
+                    sample['target'] = self._transform_target(sample['target'])
                 yield sample
             else:
                 img, target = item
                 if self.transform is not None:
                     img = self.transform(img)
-                if self.target_transform is not None:
-                    target = self.target_transform(target)
+                target = self._transform_target(target)
                 yield img, target
 
     def __len__(self):
@@ -268,7 +281,6 @@ def _validate_torchvision_columns(
         columns: Optional[Union[str, Sequence[str]]] = None,
         filename_key: Optional[str] = None,
         additional_features: Any = None,
-        target_disabled: bool = False,
 ) -> Optional[Tuple[str, ...]]:
     if additional_features is not None:
         raise ValueError("torch/* datasets do not support 'additional_features'.")
@@ -284,8 +296,6 @@ def _validate_torchvision_columns(
         extra = [col for col in cols if col not in RESERVED_COLUMNS]
         if extra:
             raise ValueError(f'torch/* datasets do not support extra columns {extra}.')
-        if target_disabled and 'target' in cols:
-            raise ValueError("Cannot request 'target' in columns when target_key is disabled.")
     return cols
 
 

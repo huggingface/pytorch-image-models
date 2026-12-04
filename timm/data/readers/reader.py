@@ -96,14 +96,6 @@ class Reader:
                     f'{type(self).__name__} does not support extra record columns {list(self.extra_columns)}.'
                 )
 
-    def _resolve_has_targets(self, target_key: Any) -> bool:
-        target_disabled = target_key is False or target_key == ''
-        if self.columns is not None:
-            if self.want_target and target_disabled:
-                raise ValueError("Cannot request 'target' in columns when target_key is disabled.")
-            return self.want_target
-        return not target_disabled
-
     def _validate_schema(
             self,
             features: Any,
@@ -145,7 +137,6 @@ class Reader:
             target_keys: Optional[Sequence[str]],
             *,
             source_path_key: Optional[str] = None,
-            additional_features: Optional[Sequence[str]] = None,
             for_filenames: bool = False,
     ) -> List[str]:
         if for_filenames:
@@ -156,7 +147,6 @@ class Reader:
         if self.want_filename:
             paths.extend(self._filename_field_paths(features, source_path_key))
         paths.extend(self.extra_columns)
-        paths.extend(additional_features or ())
         return list(dict.fromkeys(paths))
 
     def _resolve_explicit_filename(

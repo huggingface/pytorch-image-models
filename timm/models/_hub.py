@@ -44,7 +44,7 @@ except ImportError:
 _logger = logging.getLogger(__name__)
 
 __all__ = ['get_cache_dir', 'download_cached_file', 'has_hf_hub', 'hf_split', 'load_model_config_from_hf',
-           'load_state_dict_from_hf', 'save_for_hf', 'push_to_hf_hub']
+           'load_state_dict_from_hf', 'save_config_for_hf', 'save_for_hf', 'push_to_hf_hub']
 
 # Default name for a weights file hosted on the Huggingface Hub.
 HF_WEIGHTS_NAME = "pytorch_model.bin"  # default pytorch pkl

@@ -1071,7 +1071,7 @@ def test_jsonl_unlabeled_mode_floats_class_map_errors_and_multifield_info(tmp_pa
     _save_img(tmp_path / '0.png')
     _save_img(tmp_path / '1.png')
 
-    # 1. target_key=False / '' skips target reading, root _info.json, class_map, and sibling scans
+    # 1. Omitting 'target' from columns skips target reading, root _info.json, class_map, and sibling scans
     _write_jsonl(tmp_path / 'unlabeled.jsonl', [
         {'file_name': '0.png'},
         {'file_name': '1.png', 'label': {'nested_unused': 1}},
@@ -1079,28 +1079,27 @@ def test_jsonl_unlabeled_mode_floats_class_map_errors_and_multifield_info(tmp_pa
     (tmp_path / '_info.json').write_text(json.dumps({'label_names': ['only_a']}), encoding='utf-8')
     with pytest.raises(ValueError, match="Target key 'label' not found at line 1"):
         create_dataset('jsonl/unlabeled.jsonl', root=str(tmp_path), split='')
-    for no_target in (False, ''):
-        ds_unlab = create_dataset(
-            'jsonl/unlabeled.jsonl', root=str(tmp_path), split='',
-            target_key=no_target, class_map={'only_a': 0},
-        )
-        assert [t for _, t in ds_unlab] == [-1, -1]
-        assert ds_unlab.reader.class_to_idx == {} and ds_unlab.reader.dataset_info is None
-    with pytest.raises(ValueError, match='target_key is disabled'):
+    ds_unlab = create_dataset(
+        'jsonl/unlabeled.jsonl', root=str(tmp_path), split='',
+        columns=('input', 'filename'), class_map={'only_a': 0},
+    )
+    assert [r['filename'] for r in ds_unlab] == ['0.png', '1.png']
+    assert ds_unlab.reader.class_to_idx == {} and ds_unlab.reader.dataset_info is None
+    with pytest.raises(ValueError, match="'target' is omitted from columns"):
         create_dataset(
             'jsonl/unlabeled.jsonl', root=str(tmp_path), split='',
-            target_key=False, dataset_info={'label_names': ['a']},
+            columns=('input',), dataset_info={'label_names': ['a']},
         )
     (tmp_path / '_info.json').unlink()
 
-    # Sibling corrupt/large train manifest is never opened when target_key=False
+    # Sibling corrupt/large train manifest is never opened when 'target' is omitted from columns
     sib_root = tmp_path / 'sib_unlabeled'
     _save_img(sib_root / 'val' / '0.png')
     _write_jsonl(sib_root / 'val' / 'metadata.jsonl', [{'file_name': '0.png', 'label': 'unseen_cls'}])
     (sib_root / 'train').mkdir(parents=True)
     (sib_root / 'train' / 'metadata.jsonl').write_text('{corrupt sibling\n', encoding='utf-8')
-    ds_sib_unlab = create_dataset('jsonl', root=str(sib_root), split='validation', target_key=False)
-    assert [t for _, t in ds_sib_unlab] == [-1]
+    ds_sib_unlab = create_dataset('jsonl', root=str(sib_root), split='validation', columns=('input', 'filename'))
+    assert [r['filename'] for r in ds_sib_unlab] == ['0.png']
 
     # 2. Scalar and list integral floats cast to int; non-integral / invalid list elements raise with line no
     _write_jsonl(tmp_path / 'int_float.jsonl', [
@@ -1194,6 +1193,7 @@ def test_jsonl_unlabeled_mode_floats_class_map_errors_and_multifield_info(tmp_pa
     assert dataset_info_from_dataset(ds_digit_int, num_classes=2) is None
 
 
+@pytest.mark.usefixtures('isolate_cli_backend_flags')
 def test_inference_jsonl_dataset_info_multilabel_and_local_export(monkeypatch, tmp_path):
     pytest.importorskip('pandas')
     import timm
@@ -1302,3 +1302,35 @@ def test_inference_jsonl_dataset_info_multilabel_and_local_export(monkeypatch, t
     inference.main()
     cls_preds = json.loads((out_dir / 'cls_pred.json').read_text(encoding='utf-8'))
     assert cls_preds['a.png'] == {'label': 'pollen'}
+
+    # Overriding --num-classes 2 on a 4-class exported model ignores stale pretrained_cfg['label_names']
+    # and automatically falls back to reporting numeric class index under --exclude-output
+    model_two = timm.create_model(f'local-dir:{export_dir}', pretrained=True, num_classes=2)
+    with torch.no_grad():
+        model_two.fc.weight.zero_()
+        model_two.fc.bias.copy_(torch.tensor([-2.0, 3.0]))
+    monkeypatch.setattr(inference, 'create_model', lambda *a, **kw: model_two)
+    monkeypatch.setattr('sys.argv', [
+        'inference.py', '--dataset', 'jsonl', '--data-dir', str(ds_dir), '--split', 'validation',
+        '--model', f'local-dir:{export_dir}', '--num-classes', '2', '--device', 'cpu', '--workers', '0',
+        '--results-dir', str(out_dir), '--results-file', 'override_nc', '--results-format', 'json',
+        '--exclude-output', '--no-console-results',
+    ])
+    inference.main()
+    override_preds = json.loads((out_dir / 'override_nc.json').read_text(encoding='utf-8'))
+    assert override_preds['a.png'] == {'index': 1}
+
+    # Unrequested 'file_name' values (null / absolute path) do not fail target-only or explicit filename_key reads
+    unused_fn_dir = tmp_path / 'unused_fn'
+    _write_jsonl(unused_fn_dir / 'metadata.jsonl', [
+        {'file_name': None, 'id': 'row_a', 'label': 'cat'},
+        {'file_name': '/abs/outside.jpg', 'id': 'row_b', 'label': 'dog'},
+    ])
+    assert [r['target'] for r in create_dataset('jsonl', root=str(unused_fn_dir), split='', columns=('target',))] == [
+        0, 1,
+    ]
+    assert [
+        r['filename'] for r in create_dataset(
+            'jsonl', root=str(unused_fn_dir), split='', columns=('filename',), filename_key='id',
+        )
+    ] == ['row_a', 'row_b']

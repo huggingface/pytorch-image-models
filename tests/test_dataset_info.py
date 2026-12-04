@@ -483,3 +483,55 @@ def test_dataset_info_from_dataset_and_label_config(tmp_path, caplog):
     reloaded = load_dataset_info(sidecar, required=True)
     assert reloaded.label_names() == ['house_finch', 'tench']
     assert reloaded.index_to_description(0) == 'Carpodacus'
+
+    # 6. 1-element list ClassLabel / nested struct schemas in HF dataset_info.json
+    list_schema = {
+        'features': {
+            'image': {'_type': 'Image'},
+            'labels': [{'_type': 'ClassLabel', 'names': ['a', 'b']}],
+        },
+    }
+    assert load_dataset_info(list_schema).label_names() == ['a', 'b']
+    assert load_dataset_info(list_schema, target_key='labels').label_names() == ['a', 'b']
+    nested_list_schema = {
+        'features': {
+            'objects': [{'category': {'_type': 'ClassLabel', 'names': ['c', 'd']}}],
+        },
+    }
+    assert load_dataset_info(nested_list_schema, target_key='objects/category').label_names() == ['c', 'd']
+
+    # 7. Digit-shaped string targets with class_map keep names, while unnamed integer remaps do not fabricate '0'
+    ds_str_remap = SimpleNamespace(
+        reader=SimpleNamespace(
+            class_to_idx={'0': 1, '1': 0},
+            remap_class=True,
+            _source_names={},
+            _has_string_targets=True,
+        ),
+    )
+    assert dataset_info_to_label_config(dataset_info_from_dataset(ds_str_remap, num_classes=2)) == {
+        'label_names': ['1', '0'],
+    }
+    ds_mixed_no_src = SimpleNamespace(
+        reader=SimpleNamespace(class_to_idx={'0': 1, 'cat': 0}, remap_class=True, _source_names={}),
+    )
+    assert dataset_info_to_label_config(dataset_info_from_dataset(ds_mixed_no_src, num_classes=2)) == {
+        'label_names': ['cat'],
+    }
+    ds_mixed_merge = SimpleNamespace(
+        reader=SimpleNamespace(class_to_idx={'0': 0, 'cat': 0}, remap_class=True, _source_names={}),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='timm.data.dataset_info'):
+        assert dataset_info_from_dataset(ds_mixed_merge, num_classes=2) is None
+    assert len(caplog.records) == 1 and 'merges' in caplog.records[0].message
+    # Nameless remapped eval split has no established class names, so split validation returns None
+    from timm.data import validate_split_class_maps
+    assert validate_split_class_maps(
+        SimpleNamespace(reader=SimpleNamespace(
+            class_to_idx={'cat': 1, 'dog': 0}, remap_class=True, _source_names={0: 'cat', 1: 'dog'},
+        )),
+        SimpleNamespace(reader=SimpleNamespace(
+            class_to_idx={'0': 1, '1': 0}, remap_class=True, _source_names={},
+        )),
+    ) is None

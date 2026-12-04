@@ -95,10 +95,11 @@ class ReaderImageFolder(Reader):
     def __getitem__(self, index):
         path, target = self.samples[index]
         if self.columns is not None:
+            filename_val = self._filename(index, basename=self.filename_basename) if self.want_filename else None
             return self._build_sample_dict(
                 input_val=open(path, 'rb') if self.want_input else None,
                 target_val=target,
-                filename_val=self._filename(index, basename=self.filename_basename) if self.want_filename else None,
+                filename_val=filename_val,
             )
         return open(path, 'rb'), target
 

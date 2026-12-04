@@ -22,7 +22,7 @@ case-insensitive; the remainder preserves case for Hugging Face / TFDS names and
 | `hfids/<name>` | `IterableImageDataset` | Hugging Face streaming / prepared dataset | Yes | Yes | `datasets` |
 | `wds/` / `wds/<name>` | `IterableImageDataset` | WebDataset tar shards (`_info.json` or brace expr) | Yes | No | `webdataset` |
 | `tfds/<name>` | `IterableImageDataset` | TensorFlow Datasets | Yes | Yes | `tensorflow`, `tensorflow-datasets` |
-| `torch/<name>` | `torchvision.datasets` | Built-in torchvision datasets | No | No | `torchvision` |
+| `torch/<name>` | `TorchvisionDataset` | Built-in `torchvision.datasets` | No | No | `torchvision` |
 
 ### Map-style vs. iterable datasets
 
@@ -189,9 +189,9 @@ Each non-empty line is a UTF-8 JSON object:
   (values `> 0` count as positive), identical to `hfds` / `tfds` / `wds`.
 - **Nested `/` paths (`--target-key boxes/category`):** traverses nested dicts and lists of dicts (literal keys
   containing `/` take precedence).
-- **Unlabeled rows (`"label": null`, or `target_key=False`):** `"label": null` yields `None` (`-1` in `ImageDataset`);
-  passing `target_key=False` (or `''`) skips target reading, `dataset_info`, `class_map`, and sibling split scans
-  completely (used automatically by `inference.py`).
+- **Unlabeled rows (`"label": null`, or omitting `'target'` from `columns`):** `"label": null` yields `None` (`-1` in
+  `ImageDataset`); omitting `'target'` from `columns` (e.g. `columns=('input', 'filename')`, used automatically by
+  `inference.py`) skips target reading, `dataset_info`, `class_map`, and sibling split scans completely.
 - **Ordering and extra columns:** manifest order is preserved by default (`sort=True` sorts by path with
   `natural_key`); pass `columns=('input', 'filename', 'meta/caption')` for named dict samples (below), or legacy
   `additional_features=['weight', 'meta/caption']` for positional `(img, target, *features)` tuples through
@@ -327,8 +327,8 @@ When `train.py` can derive a 1-to-1 class label mapping from the training datase
 [`dataset_info_from_dataset`](reference/data#timm.data.dataset_info_from_dataset)), the primary rank writes a dataset
 info file at `<output_dir>/label_info.json` next to `args.yaml`. It stores `label_names` (dense list when indices are
 `0..N-1`, or sparse `{"0": ..., "5": ...}` dict when there are gaps) and optional `label_descriptions`, and can be
-loaded back with `load_dataset_info`, `--dataset-info` in `train.py` / `validate.py`, or `--dataset-info` in
-`inference.py` to label local checkpoint predictions before exporting.
+loaded back with `load_dataset_info`, `--dataset-info` for `jsonl` datasets in `train.py` / `validate.py`, or
+`--dataset-info` for any dataset in `inference.py` to label local checkpoint predictions before exporting.
 
 To include those labels in `config.json` when exporting or pushing a trained model to the Hugging Face Hub, pass
 `dataset_info` to `save_config_for_hf`, `save_for_hf`, or `push_to_hf_hub` (accepts any `DatasetInfo`, dict, or file
@@ -416,8 +416,9 @@ as `transformers` expect a dense `label_names` list covering `0..num_classes-1`.
   (`--dataset-download`) to download and prepare automatically. Supports full TFDS split slicing (`train[:10%]`),
   `input_key`, `target_key` (including comma-separated binary fields and nested `/` paths, preferring literal keys such
   as `image/filename`), `target_format`, and `class_map`. Environment variables `TFDS_PREFETCH_SIZE`,
-  `TFDS_SHUFFLE_SIZE`, and `TFDS_MAX_TP_SIZE` tune the underlying `tf.data` pipeline.
-- **`torch/<name>`:** delegates directly to `torchvision.datasets`:
+  `TFDS_SHUFFLE_SIZE`, and `TFDS_TP_SIZE` tune the underlying `tf.data` pipeline.
+- **`torch/<name>`:** wraps `torchvision.datasets` in `TorchvisionDataset` (applying `input_img_mode`, transforms, and
+  optional `columns`):
   - Boolean-train datasets (`cifar10`, `cifar100`, `mnist`, `kmnist`, `fashion_mnist`, `qmnist`) validate `split`
     strictly against train synonyms, eval synonyms, and `test`.
   - `inaturalist` (`inat`) supports `<target_type>/<split>` notation (e.g. `full/train`, `kingdom_phylum/val`),

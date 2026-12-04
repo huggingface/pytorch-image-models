@@ -187,10 +187,12 @@ def _decode(
         target_key=None,
         alt_label='',
         want_input: bool = True,
+        want_target: bool = True,
         want_filename: bool = False,
         filename_key: Optional[str] = None,
         extra_columns: Sequence[str] = (),
         for_filenames: bool = False,
+        class_to_idx: Optional[Dict[Any, Any]] = None,
 ):
     """ Custom sample decode
     * decode and convert PIL Image (when want_input is True)
@@ -222,7 +224,7 @@ def _decode(
                 meta = parsed
         return meta
 
-    if target_key is False or target_key == '':
+    if not want_target:
         target = -1
     elif (json_key := target_key or alt_label):
         # targets are encoded in json metadata, missing sidecar / key is a hard error (see log_and_continue)
@@ -243,11 +245,21 @@ def _decode(
             target = get_field(meta_dict, json_key)
             if isinstance(target, (list, tuple)):
                 target = list(target)  # index list or multi-hot vector, values left for the target transform
+            elif isinstance(target, str) and class_to_idx is not None and target in class_to_idx:
+                pass  # literal string class name mapped via class_to_idx in __iter__
             else:
-                target = int(target)
-                if target < 0:
-                    # skipped labels currently encoded as -1, may change to a null/None value
-                    return None
+                try:
+                    target = int(target)
+                except (ValueError, TypeError) as e:
+                    if not (isinstance(target, str) and class_to_idx is not None):
+                        raise WdsTargetKeyError(
+                            f"ReaderWds: invalid target {target!r} for key '{json_key}' in sample "
+                            f"'{sample.get('__key__')}'."
+                        ) from e
+                else:
+                    if target < 0:
+                        # skipped labels currently encoded as -1, may change to a null/None value
+                        return None
     else:
         target = int(sample['cls'])
 
@@ -432,7 +444,7 @@ class ReaderWds(Reader):
             class_map: Optional[dict] = None,
             input_key: str = 'jpg;png;webp',
             input_img_mode: str = 'RGB',
-            target_key: Optional[Union[str, bool]] = None,
+            target_key: Optional[str] = None,
             target_format: Optional[str] = None,
             target_img_mode: str = '',
             filename_key: Optional[str] = None,
@@ -459,10 +471,12 @@ class ReaderWds(Reader):
         self.sample_shuffle_size = sample_shuffle_size or SAMPLE_SHUFFLE_SIZE
         self.sample_initial_size = sample_initial_size or SAMPLE_INITIAL_SIZE
 
+        if target_key is not None and (not isinstance(target_key, str) or not target_key):
+            raise ValueError("'target_key' must be a non-empty string when specified.")
         self.input_key = input_key
         self.input_img_mode = input_img_mode
-        self.has_targets = self._resolve_has_targets(target_key)
-        self.target_key = target_key if self.has_targets else False  # None reads .cls, str reads .json, False skips
+        self.has_targets = self.want_target
+        self.target_key = target_key if self.has_targets else None
         self.target_keys = parse_target_keys(target_key) if self.has_targets else None
         self.dense_target = (
             check_target_format(target_format, self.target_keys) == 'multihot' if self.has_targets else False
@@ -471,12 +485,12 @@ class ReaderWds(Reader):
 
         self.info = _load_info(self.root)
         self.split_info = _parse_split_info(split, self.info, self.root)
-        if num_samples is not None:
-            self.num_samples = num_samples
-        else:
-            self.num_samples = self.split_info.num_samples
-        if is_training and not self.num_samples:
-            raise RuntimeError(f'Invalid split definition, num_samples not specified in train mode.')
+        raw_num_samples = num_samples if num_samples is not None else self.split_info.num_samples
+        if raw_num_samples is not None and raw_num_samples < 0:
+            raise ValueError(f"'num_samples' must be non-negative, got {raw_num_samples}.")
+        self.num_samples = raw_num_samples or None
+        if is_training and self.num_samples is None:
+            raise RuntimeError('Invalid split definition, num_samples not specified in train mode.')
         self.remap_class = False
         if self.has_targets:
             source_classes = multi_field_class_to_idx(self.target_keys) if self.target_keys else {}
@@ -539,6 +553,19 @@ class ReaderWds(Reader):
 
         # init data pipeline
         abs_shard_filenames = [os.path.join(self.root, f) for f in self.split_info.filenames]
+        num_shards = len(abs_shard_filenames)
+        use_with_epoch = self.is_training or (self.dist_num_replicas > 1 and self.num_samples is not None)
+        if self.global_num_workers > 1 and num_shards < self.global_num_workers:
+            msg = (
+                f'WebDataset split {self.split_info.name or "<stream>"} has {num_shards} shard(s) across '
+                f'{self.global_num_workers} global worker(s), so {self.global_num_workers - num_shards} worker(s) '
+                f'receive no shards.'
+            )
+            if use_with_epoch:
+                raise RuntimeError(
+                    msg + ' Reduce the number of loader workers to at most the shard count or reshard the dataset.'
+                )
+            _logger.warning(msg + ' Those workers will be idle.')
         pipeline = [wds.SimpleShardList(abs_shard_filenames)]
         # at this point we have an iterator over all the shards
         if self.is_training:
@@ -569,12 +596,14 @@ class ReaderWds(Reader):
                     _decode,
                     image_key=self.input_key,
                     image_mode=self.input_img_mode,
-                    target_key=False if not self.has_targets else (self.target_keys or self.target_key),
+                    target_key=self.target_keys or self.target_key,
                     alt_label=self.split_info.alt_label,
                     want_input=self.want_input,
+                    want_target=self.has_targets,
                     want_filename=self.want_filename,
                     filename_key=self.filename_key,
                     extra_columns=self.extra_columns,
+                    class_to_idx=self.class_to_idx if self.remap_class else None,
                 ),
                 handler=log_and_continue,
             ),
@@ -592,7 +621,9 @@ class ReaderWds(Reader):
     def _num_samples_per_worker(self):
         if self.num_samples is None:
             raise TypeError('This WebDataset stream has no known length.')
-        num_worker_samples = self.num_samples / max(self.global_num_workers, self.dist_num_replicas)
+        num_worker_samples = (
+            max(1, self.repeats) * self.num_samples / max(self.global_num_workers, self.dist_num_replicas)
+        )
         if self.is_training or self.dist_num_replicas > 1:
             num_worker_samples = math.ceil(num_worker_samples)
         if self.is_training:
@@ -603,32 +634,40 @@ class ReaderWds(Reader):
         if self.ds is None:
             self._lazy_init()
 
-        if self.is_training or (self.dist_num_replicas > 1 and self.num_samples is not None):
+        use_with_epoch = self.is_training or (self.dist_num_replicas > 1 and self.num_samples is not None)
+        if use_with_epoch:
             # NOTE: doing distributed validation w/ WDS is messy, hard to meet constraints that
             # same # of batches needed across all replicas w/ seeing each sample once.
             # with_epoch() is simple but could miss a shard's worth of samples in some workers,
             # and duplicate in others. Best to keep num DL workers low and a divisor of #val shards.
             ds = self.ds.with_epoch(self._num_samples_per_worker())
+            num_repeats = 1
         else:
             ds = self.ds
+            num_repeats = max(1, self.repeats)
 
-        i = 0
-        # _logger.info(f'start {i}, {self.worker_id}')  # FIXME temporary debug
-        for sample in ds:
-            target = sample['target']
-            if self.has_targets and self.remap_class:
-                target = remap_target(target, self.class_to_idx, self._source_names, dense=self.dense_target)
-            if self.columns is not None:
-                yield self._build_sample_dict(
-                    input_val=sample['image'],
-                    target_val=target,
-                    filename_val=sample.get('resolved_filename'),
-                    extras=sample.get('extras'),
-                )
-            else:
-                yield sample['image'], target
-            i += 1
-        # _logger.info(f'end {i}, {self.worker_id}')  # FIXME temporary debug
+        for _ in range(num_repeats):
+            for sample in ds:
+                target = sample['target']
+                if self.has_targets and self.remap_class:
+                    try:
+                        target = remap_target(target, self.class_to_idx, self._source_names, dense=self.dense_target)
+                    except KeyError as e:
+                        key_desc = self.target_key or self.split_info.alt_label or 'cls'
+                        split_ctx = f" (split='{self.split_info.name}')" if self.split_info.name else ''
+                        raise ValueError(
+                            f"Label {e.args[0]!r} for key '{key_desc}' in WebDataset '{self.root}'{split_ctx} "
+                            f'not found in class_map.'
+                        ) from e
+                if self.columns is not None:
+                    yield self._build_sample_dict(
+                        input_val=sample['image'],
+                        target_val=target,
+                        filename_val=sample.get('resolved_filename'),
+                        extras=sample.get('extras'),
+                    )
+                else:
+                    yield sample['image'], target
 
     def __len__(self):
         num_samples = self._num_samples_per_worker() * self.num_workers
@@ -649,9 +688,8 @@ class ReaderWds(Reader):
                     _decode,
                     image_key=self.input_key,
                     image_mode=self.input_img_mode,
-                    target_key=False if not self.has_targets else (self.target_keys or self.target_key),
-                    alt_label=self.split_info.alt_label,
                     want_input=False,
+                    want_target=False,
                     want_filename=self.filename_key is not None,
                     filename_key=self.filename_key,
                     for_filenames=True,

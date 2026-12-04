@@ -164,3 +164,4 @@ def test_save_config_for_hf_with_dataset_info(tmp_path):
     reloaded = timm.create_model(f'local-dir:{atomic_dir}', pretrained=True)
     torch.testing.assert_close(reloaded.fc.weight, orig_fc_weight)
     assert reloaded.pretrained_cfg['label_names'] == ['cat', 'dog', 'bird']
+    assert timm.models.save_config_for_hf is save_config_for_hf

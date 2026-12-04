@@ -47,8 +47,9 @@ Each non-empty line must be a UTF-8 JSON object. Blank lines are skipped.
   - ``list[int]`` / ``list[str]`` (default ``target_format='indices'``): multi-label positive
     class indices or names (empty ``[]`` allowed).
   - ``list[float|int|bool]`` with ``target_format='multihot'``: dense or soft multi-hot vector.
-  - ``null``: yielded as ``None`` (becomes ``-1`` in ``ImageDataset``) for unlabeled data.
-  - Pass ``target_key=False`` (or ``''``) to skip target reading, ``dataset_info``, and ``class_map`` completely.
+  - ``null``: yielded as ``None`` (becomes ``-1`` in ``ImageDataset``) for unlabeled rows.
+  - Omit ``'target'`` from ``columns`` (e.g. ``columns=('input', 'filename')``) to skip target reading,
+    ``dataset_info``, and ``class_map`` completely.
 * Optional ``split`` (or ``split_key``): non-empty string or integer split identifier.
 * Optional ``additional_features``: extra field name(s) (including nested ``'/'`` paths)
   returned after ``(img, target, *features)`` by ``ImageDataset``.
@@ -326,7 +327,7 @@ class ReaderImageJsonl(Reader):
             class_map: Optional[Union[Dict, str, os.PathLike]] = None,
             dataset_info: Optional[Union[DatasetInfo, Dict[str, Any], str, os.PathLike, bool]] = None,
             input_key: Optional[str] = None,
-            target_key: Optional[Union[str, bool]] = None,
+            target_key: Optional[str] = None,
             target_format: Optional[str] = None,
             split_key: Optional[str] = None,
             additional_features: Optional[Union[str, Sequence[str]]] = None,
@@ -365,9 +366,11 @@ class ReaderImageJsonl(Reader):
             split=self.split,
             search_split=search_split,
         )
+        if target_key is not None and (not isinstance(target_key, str) or not target_key):
+            raise ValueError("'target_key' must be a non-empty string when specified.")
         self._split_resolved = self._split_layout is not None
         self.input_key = input_key or 'file_name'
-        self.has_targets = self._resolve_has_targets(target_key)
+        self.has_targets = self.want_target
 
         self.dataset_info: Optional[DatasetInfo] = None
         self.remap_class = False
@@ -406,10 +409,7 @@ class ReaderImageJsonl(Reader):
                 self.class_to_idx = source_classes
         else:
             if dataset_info not in (None, '', False):
-                raise ValueError(
-                    "Cannot specify 'dataset_info' when targets are disabled "
-                    "(target_key is disabled or 'target' is omitted from columns)."
-                )
+                raise ValueError("Cannot specify 'dataset_info' when 'target' is omitted from columns.")
             self.target_key = ''
             self.target_keys = None
             self.dense_target = False
@@ -444,13 +444,19 @@ class ReaderImageJsonl(Reader):
     ) -> Tuple[str, Any, Optional[Tuple[Any, ...]], Optional[str], Optional[Dict[str, Any]], bool, bool]:
         """Parse ``(img_path, target, features, filename, extras, is_str, is_num)`` from one JSONL record."""
         need_path = self.want_input or (self.want_filename and self.filename_key is None)
-        if rel_parts is None and (need_path or has_field(record, self.input_key)):
-            if not has_field(record, self.input_key):
-                raise ValueError(
-                    f"Input key '{self.input_key}' not found at line {line_no} of {self.metadata_path}, "
-                    f'available keys: {sorted(record)}.'
-                )
-            rel_parts = _validate_rel_path(get_field(record, self.input_key), line_no, self.metadata_path)
+        if rel_parts is None:
+            if need_path:
+                if not has_field(record, self.input_key):
+                    raise ValueError(
+                        f"Input key '{self.input_key}' not found at line {line_no} of {self.metadata_path}, "
+                        f'available keys: {sorted(record)}.'
+                    )
+                rel_parts = _validate_rel_path(get_field(record, self.input_key), line_no, self.metadata_path)
+            elif has_field(record, self.input_key):
+                try:
+                    rel_parts = _validate_rel_path(get_field(record, self.input_key), line_no, self.metadata_path)
+                except ValueError:
+                    rel_parts = None
         img_path = os.path.join(self.root, *rel_parts) if rel_parts is not None else ''
 
         is_str = False
@@ -465,14 +471,6 @@ class ReaderImageJsonl(Reader):
                     f'available keys: {sorted(record)}.'
                 )
             target = multi_field_target(record, self.target_keys)
-            if self.remap_class:
-                try:
-                    target = remap_target(target, self.class_to_idx, self._source_names, dense=False)
-                except KeyError as e:
-                    raise ValueError(
-                        f"Label {e.args[0]!r} for key '{self.target_key}' at line {line_no} of "
-                        f'{self.metadata_path} not found in class_map.'
-                    ) from e
         elif not has_field(record, self.target_key):
             raise ValueError(
                 f"Target key '{self.target_key}' not found at line {line_no} of {self.metadata_path}, "
@@ -491,8 +489,6 @@ class ReaderImageJsonl(Reader):
                         f"Dense (multihot) target for key '{self.target_key}' at line {line_no} of "
                         f'{self.metadata_path} must be a list, got {type(target).__name__}.'
                     )
-                if self.remap_class:
-                    target = remap_target(target, self.class_to_idx, dense=True)
             else:
                 if target is None:
                     if self.remap_class:
@@ -575,14 +571,14 @@ class ReaderImageJsonl(Reader):
                         f'at line {line_no} of {self.metadata_path}.'
                     )
 
-                if self.remap_class and target is not None:
-                    try:
-                        target = remap_target(target, self.class_to_idx, self._source_names, dense=False)
-                    except KeyError as e:
-                        raise ValueError(
-                            f"Label {e.args[0]!r} for key '{self.target_key}' at line {line_no} of "
-                            f'{self.metadata_path} not found in class_map.'
-                        ) from e
+        if self.has_targets and self.remap_class and target is not None:
+            try:
+                target = remap_target(target, self.class_to_idx, self._source_names, dense=self.dense_target)
+            except KeyError as e:
+                raise ValueError(
+                    f"Label {e.args[0]!r} for key '{self.target_key}' at line {line_no} of "
+                    f'{self.metadata_path} not found in class_map.'
+                ) from e
 
         features: Optional[Tuple[Any, ...]] = None
         if self.additional_features is not None:
@@ -599,8 +595,8 @@ class ReaderImageJsonl(Reader):
         if self.filename_key is not None:
             sample_filename = self._resolve_explicit_filename(record, context=loc)
         elif self.want_filename:
-            rel_path = os.path.relpath(img_path, self.root)
-            sample_filename = os.path.basename(rel_path) if self.filename_basename else rel_path
+            assert rel_parts is not None
+            sample_filename = rel_parts[-1] if self.filename_basename else os.path.join(*rel_parts)
 
         extras: Optional[Dict[str, Any]] = None
         if self.extra_columns:
@@ -684,7 +680,15 @@ class ReaderImageJsonl(Reader):
                         )
                     all_have_subdir = False
                 else:
-                    rel_parts = _validate_rel_path(get_field(record, self.input_key), line_no, self.metadata_path)
+                    if need_path:
+                        rel_parts = _validate_rel_path(get_field(record, self.input_key), line_no, self.metadata_path)
+                    else:
+                        try:
+                            rel_parts = _validate_rel_path(
+                                get_field(record, self.input_key), line_no, self.metadata_path,
+                            )
+                        except ValueError:
+                            rel_parts = ()
                     if len(rel_parts) >= 2:
                         top_dirs.add(rel_parts[0])
                     else:

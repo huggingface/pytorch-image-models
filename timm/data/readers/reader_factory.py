@@ -1,7 +1,6 @@
 import os
 from typing import Any, Optional, Tuple
 
-from .reader import normalize_columns
 from .reader_image_folder import ReaderImageFolder
 from .reader_image_in_tar import ReaderImageInTar
 
@@ -31,6 +30,7 @@ def create_reader(
         split: str = 'train',
         **kwargs,
 ):
+    """Create a dataset reader from a ``[<prefix>/]<name>`` dataset specification."""
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     prefix, name = _parse_reader_name(name)
 
@@ -69,12 +69,6 @@ def create_reader(
             **kwargs,
         )
     else:
-        raw_target_key = kwargs.get('target_key')
-        if raw_target_key is False or raw_target_key == '':
-            cols = normalize_columns(kwargs.get('columns'))
-            if cols is not None and 'target' in cols:
-                raise ValueError("Cannot request 'target' in columns when target_key is disabled.")
-            kwargs.pop('target_key', None)
         assert os.path.exists(root)
         # default fallback path (backwards compat), use image tar if root is a .tar file, otherwise image folder
         # FIXME support split here or in reader?

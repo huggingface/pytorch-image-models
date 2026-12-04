@@ -24,7 +24,13 @@ except ImportError as e:
 from .class_map import load_class_map, remap_target
 from .reader import Reader, warn_streaming_filenames
 from .shared_count import SharedCount
-from ._hfds import get_class_labels, hf_has_image_path, project_hf_dataset, remote_code_kwargs
+from ._hfds import (
+    get_class_labels,
+    hf_has_image_path,
+    is_string_target_feature,
+    project_hf_dataset,
+    remote_code_kwargs,
+)
 from .targets import (
     check_target_format,
     get_field,
@@ -54,7 +60,7 @@ class ReaderHfids(Reader):
             class_map: Optional[dict] = None,
             input_key: str = 'image',
             input_img_mode: str = 'RGB',
-            target_key: Optional[Union[str, bool]] = 'label',
+            target_key: str = 'label',
             target_format: Optional[str] = None,
             target_img_mode: str = '',
             shuffle_size: Optional[int] = None,
@@ -82,8 +88,8 @@ class ReaderHfids(Reader):
 
         self.input_key = input_key
         self.input_img_mode = input_img_mode
-        self.has_targets = self._resolve_has_targets(target_key)
-        self.target_key = (target_key or 'label') if self.has_targets else None
+        self.has_targets = self.want_target
+        self.target_key = target_key if self.has_targets else None
         self.target_img_mode = target_img_mode
 
         self.builder = datasets.load_dataset_builder(
@@ -101,18 +107,21 @@ class ReaderHfids(Reader):
         self._validate_schema(features, input_key=input_key, has_source_path=self._has_img_path)
 
         split_info = (self.builder.info.splits or {}).get(split)
+        if num_samples is not None and num_samples < 0:
+            raise ValueError(f"'num_samples' must be non-negative, got {num_samples}.")
         if num_samples:
             self.num_samples = num_samples
         elif isinstance(split_info, SplitInfo) and split_info.num_examples:
             self.num_samples = split_info.num_examples
         elif self.is_training:
             raise ValueError(
-                "Dataset length is unknown. Pass `num_samples` to set the training epoch length."
+                'Dataset length is unknown. Pass `num_samples` to set the training epoch length.'
             )
         else:
             self.num_samples = None
 
         self.remap_class = False
+        self._has_string_targets = False
         if self.has_targets:
             self.target_keys = parse_target_keys(self.target_key)  # comma separated keys select binary fields
             self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
@@ -120,6 +129,8 @@ class ReaderHfids(Reader):
                 source_classes = multi_field_class_to_idx(self.target_keys, self.builder.info.features)
             else:
                 source_classes = get_class_labels(self.builder.info, self.target_key)
+                if not self.dense_target:
+                    self._has_string_targets = is_string_target_feature(self.builder.info, self.target_key)
             self._source_names = {index: name for name, index in source_classes.items()}
             if class_map:
                 self.class_to_idx = load_class_map(class_map)
@@ -199,7 +210,8 @@ class ReaderHfids(Reader):
 
             if need_raw_input:
                 if (
-                        avail_cols
+                        ds_features is not None
+                        and avail_cols
                         and self.input_key in avail_cols
                         and not isinstance(orig_input_feat, datasets.Image)
                         and hasattr(ds, 'cast_column')
@@ -207,7 +219,8 @@ class ReaderHfids(Reader):
                     ds = ds.cast_column(self.input_key, datasets.Image(decode=False))
                 raw_paths = (self.input_key,)
             elif (
-                    avail_cols
+                    ds_features is not None
+                    and avail_cols
                     and self.input_key in avail_cols
                     and orig_input_feat is not None
                     and not (isinstance(orig_input_feat, datasets.Image) and getattr(orig_input_feat, 'decode', True))
@@ -216,7 +229,8 @@ class ReaderHfids(Reader):
                 ds = ds.cast_column(self.input_key, image_decoder)
         elif need_raw_input:
             if (
-                    avail_cols
+                    ds_features is not None
+                    and avail_cols
                     and self.input_key in avail_cols
                     and not isinstance(orig_input_feat, datasets.Image)
                     and hasattr(ds, 'cast_column')
@@ -279,7 +293,7 @@ class ReaderHfids(Reader):
         else:
             self.ds = ds
             self._image_decoder = None
-            self._token_per_repo_id = None
+            self._token_per_repo_id = getattr(ds, '_token_per_repo_id', None) or None
 
         # datasets assigns whole shards to loader workers, a worker without a shard yields nothing. In training
         # mode that would loop forever below, so fail with an explanation instead (eval workers just sit idle).
@@ -335,7 +349,13 @@ class ReaderHfids(Reader):
             if target_data.mode != self.target_img_mode:
                 target_data = target_data.convert(self.target_img_mode)
         elif self.remap_class:
-            target_data = remap_target(target_data, self.class_to_idx, self._source_names, dense=self.dense_target)
+            try:
+                target_data = remap_target(target_data, self.class_to_idx, self._source_names, dense=self.dense_target)
+            except KeyError as e:
+                raise ValueError(
+                    f"Label {e.args[0]!r} for key '{self.target_key}' in HF dataset '{self.name}' "
+                    f"(split='{self.split}') not found in class_map."
+                ) from e
         return target_data
 
     def _extract_tuple_sample(self, sample):
@@ -372,6 +392,8 @@ class ReaderHfids(Reader):
         target_sample_count = self._num_samples_per_worker() if self.is_training else 0
         extract_sample = self._extract_column_sample if self.columns is not None else self._extract_tuple_sample
         sample_count = 0
+        eval_repeats = max(1, self.repeats)
+        passes_done = 0
 
         # Training repeats passes over the (sharded) dataset until this worker's sample count is reached.
         while True:
@@ -382,8 +404,11 @@ class ReaderHfids(Reader):
                 pass_count += 1
                 if self.is_training and sample_count >= target_sample_count:
                     return
+            passes_done += 1
             if not self.is_training:
-                return
+                if not pass_count or passes_done >= eval_repeats:
+                    return
+                continue
             if not pass_count:
                 # an empty pass would repeat forever, e.g. a worker that was assigned no shards
                 raise RuntimeError(

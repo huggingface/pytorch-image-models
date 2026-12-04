@@ -12,7 +12,14 @@ except ImportError as e:
     raise e
 from .class_map import load_class_map, remap_target
 from .reader import Reader
-from ._hfds import get_class_labels, hf_has_image_path, hf_tuple_dataset, project_hf_dataset, remote_code_kwargs
+from ._hfds import (
+    get_class_labels,
+    hf_has_image_path,
+    hf_tuple_dataset,
+    is_string_target_feature,
+    project_hf_dataset,
+    remote_code_kwargs,
+)
 from .targets import (
     check_target_format,
     get_field,
@@ -32,7 +39,7 @@ class ReaderHfds(Reader):
             split: str = 'train',
             class_map: dict = None,
             input_key: str = 'image',
-            target_key: Optional[Union[str, bool]] = 'label',
+            target_key: str = 'label',
             target_format: Optional[str] = None,
             additional_features: Optional[List[str]] = None,
             download: bool = False,
@@ -50,6 +57,7 @@ class ReaderHfds(Reader):
             filename_basename=filename_basename,
             additional_features=additional_features,
         )
+        self.name = name
         self.root = root
         self.split = split
         self.dataset = datasets.load_dataset(
@@ -76,16 +84,19 @@ class ReaderHfds(Reader):
             self.dataset = self.dataset.cast_column(input_key, datasets.Image(decode=False))
 
         self.image_key = input_key
-        self.has_targets = self._resolve_has_targets(target_key)
+        self.has_targets = self.want_target
         self.remap_class = False
+        self._has_string_targets = False
         if self.has_targets:
-            self.label_key = target_key or 'label'
+            self.label_key = target_key
             self.target_keys = parse_target_keys(self.label_key)  # comma separated keys select binary fields
             self.dense_target = check_target_format(target_format, self.target_keys) == 'multihot'
             if self.target_keys:
                 source_classes = multi_field_class_to_idx(self.target_keys, self.dataset.info.features)
             else:
                 source_classes = get_class_labels(self.dataset.info, self.label_key)
+                if not self.dense_target:
+                    self._has_string_targets = is_string_target_feature(self.dataset.info, self.label_key)
             self._source_names = {index: name for name, index in source_classes.items()}
             if class_map:
                 self.class_to_idx = load_class_map(class_map)
@@ -116,7 +127,6 @@ class ReaderHfds(Reader):
                 target_key=self.label_key,
                 target_keys=self.target_keys,
                 source_path_key=self.image_key if self._has_img_path else None,
-                additional_features=self.additional_features,
             )
             self._iter_dataset = project_hf_dataset(
                 self.dataset,
@@ -153,34 +163,46 @@ class ReaderHfds(Reader):
                 raw_img.get('path') if isinstance(raw_img, dict)
                 else (raw_img if isinstance(raw_img, str) else None)
             )
-        image = self._open_image(raw_img, index) if self.want_input else None
-        label = self._get_target(item)
-        return self._build_structured_sample(
+        label = self._get_target(item, index=index)
+        sample = self._build_structured_sample(
             item,
-            input_val=image,
+            input_val=None,
             target_val=label,
             source_path=source_path,
             source_field=self.image_key,
             available_fields=self._available_fields,
         )
+        if self.want_input:
+            sample['input'] = self._open_image(raw_img, index)
+        return sample
 
     def __getitem__(self, index):
         if self.columns is not None:
             return self._getitem_columns(index)
         item = self._iter_dataset[index]
+        label = self._get_target(item, index=index)
+        features = (
+            [get_field(item, feat) for feat in self.additional_features]
+            if self.additional_features is not None else None
+        )
         image = self._open_image(get_field(item, self.image_key), index)
-        label = self._get_target(item)
-        if self.additional_features is not None:
-            features = [get_field(item, feat) for feat in self.additional_features]
+        if features is not None:
             return image, label, *features
         return image, label
 
-    def _get_target(self, item):
+    def _get_target(self, item, index=None):
         if not self.has_targets:
             return None
         label = multi_field_target(item, self.target_keys) if self.target_keys else get_field(item, self.label_key)
         if self.remap_class:
-            label = remap_target(label, self.class_to_idx, self._source_names, dense=self.dense_target)
+            try:
+                label = remap_target(label, self.class_to_idx, self._source_names, dense=self.dense_target)
+            except KeyError as e:
+                loc = f' at index {index}' if index is not None else ''
+                raise ValueError(
+                    f"Label {e.args[0]!r} for key '{self.label_key}'{loc} in HF dataset '{self.name}' "
+                    f"(split='{self.split}') not found in class_map."
+                ) from e
         return label
 
     def iter_targets(self):
@@ -190,8 +212,8 @@ class ReaderHfds(Reader):
                 yield None
             return
         target_paths = self.target_keys or (self.label_key,)
-        for item in project_hf_dataset(self.dataset, target_paths):
-            yield self._get_target(item)
+        for index, item in enumerate(project_hf_dataset(self.dataset, target_paths)):
+            yield self._get_target(item, index=index)
 
     def __len__(self):
         return len(self.dataset)

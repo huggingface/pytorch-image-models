@@ -977,7 +977,7 @@ def main():
             if class_map_warning and utils.is_primary(args):
                 _logger.warning(class_map_warning)
 
-    # Extract before AugMixDataset wrapping hides dataset_train.reader; skip when pure KD ignores train labels.
+    # Skip label info extraction when pure KD ignores train labels.
     train_label_info = (
         dataset_info_from_dataset(dataset_train, num_classes=model.num_classes)
         if utils.is_primary(args) and not pure_kd else None

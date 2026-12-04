@@ -570,10 +570,11 @@ def test_dataset_info_rejected_for_unsupported_datasets(tmp_path):
 def test_validate_split_class_maps(tmp_path):
     from timm.data import validate_split_class_maps
 
-    # Identical or missing / empty maps pass quietly
+    # Identical or missing / empty / unnamed integer-keyed maps pass quietly
     assert validate_split_class_maps({'a': 0, 'b': 1}, {'a': 0, 'b': 1}) is None
     assert validate_split_class_maps({}, {'a': 0}) is None
     assert validate_split_class_maps({'a': 0}, None) is None
+    assert validate_split_class_maps({0: 0}, {0: 1}) is None
     # Identical many-to-one merged class maps pass quietly
     assert validate_split_class_maps({'a': 0, 'b': 0, 'c': 1}, {'a': 0, 'b': 0, 'c': 1}) is None
 
@@ -607,6 +608,20 @@ def test_validate_split_class_maps(tmp_path):
         ds_val = create_dataset(ds_name, root=str(tmp_path), split='val')
         with pytest.raises(ValueError, match='index collisions'):
             validate_split_class_maps(ds_train, ds_val)
+
+    # Flat unlabeled val folder produces a clear unlabeled-root error rather than confusing eval=''
+    flat_val = tmp_path / 'flat_val'
+    flat_val.mkdir()
+    Image.new('RGB', (4, 4)).save(flat_val / '0.png')
+    ds_flat_val = create_dataset('', root=str(flat_val), split='')
+    ds_lbl_train = create_dataset('', root=str(tmp_path), split='train')
+    with pytest.raises(ValueError, match=r"unlabeled flat root.*--val-split ''"):
+        validate_split_class_maps(ds_lbl_train, ds_flat_val)
+    with pytest.raises(ValueError, match='Training split has no class subdirectories'):
+        validate_split_class_maps(ds_flat_val, ds_lbl_train)
+    assert validate_split_class_maps(ds_flat_val, ds_flat_val) is None
+    with pytest.raises(ValueError, match='<unlabeled root>'):
+        validate_split_class_maps({'a': 0, 'b': 1}, {'': 0, 'a': 1, 'b': 2})
 
     # Index-remapped splits with differing source vocabularies must compare final name->idx maps
     def _remapped_ds(c2i, source_names, *, remapped=True, dense=False):
@@ -664,23 +679,46 @@ def test_validate_split_class_maps(tmp_path):
         _remapped_ds({'0': 0, '1': 1}, {0: '0', 1: '1'}, dense=False),
     ) is None
 
-    # One-sided source names on a shared index remap falls back to raw index comparison without false error
+    # Identity-map collision: different known names at index 0 under a shared numeric map raise
+    with pytest.raises(ValueError, match='index collisions'):
+        validate_split_class_maps(
+            _remapped_ds({'0': 0}, {0: 'cat'}),
+            _remapped_ds({'0': 0}, {0: 'kitten'}),
+        )
+
+    # Declared merge (in a split's name-keyed class_map or resolved vocabulary) warns instead of raising
+    merge_map = {'cat': 0, 'kitten': 0, 'dog': 1}
+    for t_ds, e_ds in (
+            (_remapped_ds(merge_map, {0: 'cat', 1: 'dog'}), _remapped_ds(merge_map, {0: 'kitten', 1: 'dog'})),
+            (_remapped_ds({'cat': 0, 'dog': 1}, {0: 'cat', 1: 'dog'}, remapped=False),
+             _remapped_ds(merge_map, {0: 'kitten', 1: 'dog'})),
+            (_remapped_ds(merge_map, {0: 'cat', 1: 'dog'}),
+             _remapped_ds({'kitten': 0, 'dog': 1}, {0: 'kitten', 1: 'dog'}, remapped=False)),
+    ):
+        warn_declared = validate_split_class_maps(t_ds, e_ds)
+        assert warn_declared and 'absent from eval' in warn_declared and 'absent from train' in warn_declared
+    warn_dense_merge = validate_split_class_maps(
+        _remapped_ds({'0': 0, '1': 0, '2': 1}, {0: 'cat', 2: 'dog'}, dense=True),
+        _remapped_ds({'0': 0, '1': 0, '2': 1}, {0: 'cat', 1: 'kitten', 2: 'dog'}, dense=True),
+    )
+    assert warn_dense_merge and 'absent from train' in warn_dense_merge
+
+    # Nameless remapped split (no declared source vocab or string targets) returns None without guessing
     assert validate_split_class_maps(
         _remapped_ds({'0': 1, '1': 0}, {0: 'cat', 1: 'dog'}),
         _remapped_ds({'0': 1, '1': 0}, {}),
     ) is None
-    with pytest.raises(ValueError, match='label index mismatches'):
-        validate_split_class_maps(
-            _remapped_ds({'0': 1, '1': 0}, {0: 'cat', 1: 'dog'}),
-            _remapped_ds({'0': 0, '1': 1}, {}),
-        )
+    assert validate_split_class_maps(
+        _remapped_ds({'0': 1, '1': 0}, {}),
+        _remapped_ds({'0': 0, '1': 1}, {}),
+    ) is None
 
     # Aligned sparse subset under a shared index remap warns on missing train class without raising
     warn_sparse = validate_split_class_maps(
         _remapped_ds({'0': 1, '1': 0}, {0: 'cat', 1: 'dog'}),
         _remapped_ds({'0': 1, '1': 0}, {1: 'dog'}),
     )
-    assert warn_sparse and 'absent from eval' in warn_sparse and 'unresolved' not in warn_sparse
+    assert warn_sparse and 'absent from eval' in warn_sparse
     # Both splits sparse with identical shared remap pass quietly
     assert validate_split_class_maps(
         _remapped_ds({'0': 1, '1': 0}, {1: 'dog'}),
@@ -691,25 +729,13 @@ def test_validate_split_class_maps(tmp_path):
         _remapped_ds({'0': 1, '1': 0}, {1: 'dog'}),
         _remapped_ds({'0': 1, '1': 0}, {0: 'cat', 1: 'dog'}),
     )
-    assert warn_sparse_train and 'absent from train' in warn_sparse_train and 'unresolved' not in warn_sparse_train
+    assert warn_sparse_train and 'absent from train' in warn_sparse_train
     # Sparse subset with a real label conflict still raises
     with pytest.raises(ValueError, match='label index mismatches'):
         validate_split_class_maps(
             _remapped_ds({'0': 1, '1': 0}, {0: 'cat', 1: 'dog'}),
             _remapped_ds({'0': 1, '1': 0}, {0: 'dog'}),
         )
-    # Independently numbered splits where an unnamed remap entry lands on an occupied logit warn rather than raise
-    warn_ambig = validate_split_class_maps(
-        _remapped_ds({'0': 0, '1': 1}, {0: 'cat', 1: 'dog'}),
-        _remapped_ds({'0': 1, '1': 0}, {0: 'dog'}),
-    )
-    assert warn_ambig and 'unresolved eval source index' in warn_ambig
-    # Same unnamed source index mapped to different unoccupied logits warns rather than silently passing
-    warn_unresolved_diff = validate_split_class_maps(
-        _remapped_ds({'0': 0, '1': 1}, {0: 'cat'}),
-        _remapped_ds({'0': 0, '1': 2}, {0: 'cat'}),
-    )
-    assert warn_unresolved_diff and 'unresolved source index' in warn_unresolved_diff
 
     # End-to-end on ReaderImageJsonl sparse val subset + shared index remap
     sparse_root = tmp_path / 'jsonl_sparse_val'
@@ -758,6 +784,7 @@ def test_validate_split_class_maps(tmp_path):
         validate_split_class_maps(ds_tar_train, ds_tar_val)
 
 
+@pytest.mark.usefixtures('isolate_cli_backend_flags')
 def test_columns_corrupt_retry_metadata_only_and_class_map_subset(tmp_path, monkeypatch):
     import tarfile
     from PIL import Image
@@ -873,6 +900,7 @@ def test_columns_corrupt_retry_metadata_only_and_class_map_subset(tmp_path, monk
     assert set(sub_preds.keys()) == {'dog.png', 'fish.png'}
 
 
+@pytest.mark.usefixtures('isolate_cli_backend_flags')
 def test_columns_augmix_scheduled_and_boundaries(tmp_path, monkeypatch):
     from timm.data import AugMixDataset, FastCollateMixup, create_dataset, create_loader
     from timm.data.naflex_dataset import NaFlexCollator
@@ -1043,8 +1071,6 @@ def test_columns_augmix_scheduled_and_boundaries(tmp_path, monkeypatch):
         assert len(json.loads((torch_out / f'{out_stem}.json').read_text(encoding='utf-8'))) == 2
     with pytest.raises(ValueError, match='additional_features'):
         create_dataset('jsonl', root=str(ds_dir), split='', columns=('input',), additional_features='tag')
-    with pytest.raises(ValueError, match='target_key is disabled'):
-        create_dataset('jsonl', root=str(ds_dir), split='', columns=('input', 'target'), target_key=False)
     with pytest.raises(ValueError, match="does not support 'filename_key'"):
         create_dataset('', root=str(ds_dir), split='', filename_key='id')
     with pytest.raises(TypeError, match='FastCollateMixup'):
@@ -1055,6 +1081,7 @@ def test_columns_augmix_scheduled_and_boundaries(tmp_path, monkeypatch):
     # ReaderTfds mocked test (covers TFDS columns, SkipDecoding, bytes/int64 IDs, and schema validation)
     fake_tf = types.ModuleType('tensorflow')
     fake_tf.config = types.SimpleNamespace(set_visible_devices=lambda *a, **kw: None)
+    fake_tf.distribute = types.SimpleNamespace(InputContext=lambda **kw: kw)
     fake_tf.image = types.SimpleNamespace(decode_jpeg=lambda img, **kw: img)
     fake_tf.data = types.SimpleNamespace(
         Options=lambda: types.SimpleNamespace(
@@ -1073,11 +1100,25 @@ def test_columns_augmix_scheduled_and_boundaries(tmp_path, monkeypatch):
     class _FakeTfdsPipeline:
         def __init__(self, samples):
             self._samples = samples
+            self.last_shuffle_buf = None
+            self.last_prefetch_buf = None
 
         def with_options(self, _):
             return self
 
-        def prefetch(self, _):
+        def repeat(self, count=None):
+            if count is None:
+                return _FakeTfdsPipeline(self._samples * 8)
+            return _FakeTfdsPipeline(self._samples * count)
+
+        def shuffle(self, buf_size, seed=None):
+            assert buf_size >= 1
+            self.last_shuffle_buf = buf_size
+            return self
+
+        def prefetch(self, buf_size):
+            assert buf_size >= 1
+            self.last_prefetch_buf = buf_size
             return self
 
     class _FakeFeaturesDict:
@@ -1276,7 +1317,150 @@ def test_columns_augmix_scheduled_and_boundaries(tmp_path, monkeypatch):
     fake_tfds.builder = lambda name, data_dir=None: anon_builder
     with pytest.raises(ValueError, match='ReaderTfds: could not resolve sample filename'):
         create_dataset('tfds/anon', split='validation', columns=('input', 'filename'))
+
+    # Unsized TFDS split (num_examples=0), num_samples override, repeats, and num_samples < num_workers buffer clamp
+    unsized_builder = _FakeTfdsBuilder(
+        {'image': object(), 'label': object()},
+        [{'image': np.zeros((4, 4, 3), dtype=np.uint8), 'label': 0}],
+    )
+    unsized_builder.info.splits['validation'].num_examples = 0
+    fake_tfds.builder = lambda name, data_dir=None: unsized_builder
+    ds_tfds_unsized = create_dataset('tfds/unsized', split='validation')
+    with pytest.raises(TypeError):
+        len(ds_tfds_unsized)
+    assert [t for _, t in ds_tfds_unsized] == [0]
+    with pytest.raises(ValueError, match='no known sample count'):
+        create_dataset('tfds/unsized', split='validation', is_training=True)
+    ds_tfds_override = create_dataset(
+        'tfds/unsized', split='validation', is_training=True, num_samples=1, batch_size=2,
+    )
+    ds_tfds_override.set_loader_cfg(num_workers=4)
+    assert len(ds_tfds_override) == 8
+    assert len(list(ds_tfds_override)) == 2  # single process yields 1 rounded up to batch_size=2
+    ds_tfds_rep = create_dataset('tfds/unsized', split='validation', repeats=2)
+    assert [t for _, t in ds_tfds_rep] == [0, 0]
+
+    # TFDS Text (tf.string -> bytes) targets decode through class_map and preserve digit-shaped string class names
+    from timm.data import dataset_info_from_dataset as _ds_info_from_ds
+    text_feat = types.SimpleNamespace(tf_dtype=types.SimpleNamespace(name='string'))
+    text_builder = _FakeTfdsBuilder(
+        {'image': object(), 'label': text_feat, 'tags': _FakeSequence(text_feat)},
+        [
+            {'image': np.zeros((4, 4, 3), dtype=np.uint8), 'label': b'0', 'tags': np.array([b'cat', b'dog'], object)},
+            {'image': np.ones((4, 4, 3), dtype=np.uint8), 'label': b'1', 'tags': np.array([b'dog'], object)},
+        ],
+    )
+    fake_tfds.builder = lambda name, data_dir=None: text_builder
+    ds_tfds_text = create_dataset('tfds/text', split='validation', class_map={'0': 1, '1': 0})
+    assert [t for _, t in ds_tfds_text] == [1, 0]
+    assert _ds_info_from_ds(ds_tfds_text, num_classes=2).label_names() == ['1', '0']
+    ds_tfds_text_seq = create_dataset(
+        'tfds/text', split='validation', target_key='tags', class_map={'cat': 1, 'dog': 0},
+    )
+    assert [t for _, t in ds_tfds_text_seq] == [[1, 0], [0]]
+
+    # Non-UTF-8 binary byte targets reach custom target_transform intact when remap_class is False,
+    # and dense (multihot) remapping still runs when remap_class is True
+    raw_blob = b'\xff\xd8\x00\xfe'
+    bin_builder = _FakeTfdsBuilder(
+        {'image': object(), 'label': object(), 'mh': object()},
+        [{'image': np.zeros((4, 4, 3), dtype=np.uint8), 'label': raw_blob, 'mh': np.array([1.0, 0.0], np.float32)}],
+    )
+    fake_tfds.builder = lambda name, data_dir=None: bin_builder
+    ds_tfds_bin = create_dataset(
+        'tfds/bin', split='validation', target_transform=lambda raw: (len(raw), raw[0]),
+    )
+    assert [t for _, t in ds_tfds_bin] == [(4, 0xff)]
+    ds_tfds_dense = create_dataset(
+        'tfds/bin', split='validation', target_key='mh', target_format='multihot', class_map={0: 1, 1: 0},
+    )
+    assert [t for _, t in ds_tfds_dense] == [[0.0, 1.0]]
     sys.modules.pop('timm.data.readers.reader_tfds', None)
+
+    # P1/P2/P7b/P8/P9 regression checks: string/bytes has_field, NaFlex dict rejection, Iterable None->-1,
+    # truncated decode retry with input_img_mode='', closed reader handles, and wrapper dataset_info extraction
+    from timm.data import IterableImageDataset, ScheduledTransformDataset, dataset_info_from_dataset
+    from timm.data.naflex_dataset import NaFlexMapDatasetWrapper
+    from timm.data.readers.targets import has_field
+
+    assert not has_field({'caption': 'cat/dog', 'raw': b'abc'}, 'caption/cat')
+    assert not has_field({'caption': 'cat/dog', 'raw': b'abc'}, 'raw/97')
+
+    with pytest.raises(TypeError, match='dict sample columns'):
+        NaFlexMapDatasetWrapper(sched_ds, patch_size=4, seq_lens=[4], max_tokens_per_batch=8)
+
+    class _DictMapDs(torch.utils.data.Dataset):
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, idx):
+            return {'input': Image.new('RGB', (8, 8)), 'target': idx}
+
+    naflex_custom = NaFlexMapDatasetWrapper(_DictMapDs(), patch_size=4, seq_lens=[4], max_tokens_per_batch=8)
+    with pytest.raises(TypeError, match='dict sample columns'):
+        next(iter(naflex_custom))
+
+    class _NoneTargetStream:
+        def __iter__(self):
+            yield Image.new('RGB', (4, 4)), None
+
+    iter_tuple_ds = IterableImageDataset(
+        '', reader=_NoneTargetStream(), target_transform=lambda x: (_ for _ in ()).throw(AssertionError(x)),
+    )
+    assert next(iter(iter_tuple_ds))[1] == -1
+
+    class _NoneTargetDictStream:
+        def __iter__(self):
+            yield {'input': Image.new('RGB', (4, 4)), 'target': None}
+
+    iter_dict_ds = IterableImageDataset(
+        '', reader=_NoneTargetDictStream(), target_transform=lambda x: (_ for _ in ()).throw(AssertionError(x)),
+    )
+    assert next(iter(iter_dict_ds))['target'] == -1
+
+    # ImageDataset with input_img_mode='' retries truncated images and closes reader streams (including load_bytes=True)
+    raw_mode_dir = tmp_path / 'raw_mode'
+    (raw_mode_dir / 'cat').mkdir(parents=True)
+    (raw_mode_dir / 'dog').mkdir()
+    (raw_mode_dir / 'cat' / '0_bad.jpg').write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF')  # truncated JPEG header
+    Image.new('L', (6, 6), color=99).save(raw_mode_dir / 'dog' / '1_ok.png')
+    ds_raw_mode = create_dataset('', root=str(raw_mode_dir), input_img_mode='')
+    img_ok, tgt_ok = ds_raw_mode[0]
+    assert img_ok.mode == 'L' and tgt_ok == 1
+    ds_bytes = create_dataset('', root=str(raw_mode_dir), load_bytes=True)
+    assert isinstance(ds_bytes[1][0], bytes) and len(ds_bytes[1][0]) > 0
+
+    closed_flags = []
+
+    class _TrackingStreamReader:
+        want_input = True
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, idx):
+            buf = io.BytesIO()
+            Image.new('RGB', (4, 4)).save(buf, format='PNG')
+            raw = io.BytesIO(buf.getvalue())
+            orig_close = raw.close
+
+            def _tracked_close():
+                closed_flags.append(True)
+                orig_close()
+
+            raw.close = _tracked_close
+            return raw, 0
+
+    from timm.data import ImageDataset
+    _ = ImageDataset('', reader=_TrackingStreamReader(), input_img_mode='RGB')[0]
+    _ = ImageDataset('', reader=_TrackingStreamReader(), load_bytes=True)[0]
+    assert closed_flags == [True, True]
+
+    # dataset_info_from_dataset unwraps AugMixDataset and ScheduledTransformDataset
+    wrapped_info = dataset_info_from_dataset(
+        ScheduledTransformDataset(AugMixDataset(ds_raw_mode, num_splits=2), transforms=[lambda x: x]),
+    )
+    assert wrapped_info is not None and wrapped_info.label_names() == ['cat', 'dog']
 
 
 def test_tfds_real_features_dict_and_decoders(tmp_path, monkeypatch):
@@ -1358,3 +1542,12 @@ def test_tfds_real_features_dict_and_decoders(tmp_path, monkeypatch):
         filename_key='annotations/id',
     ))
     assert [(r['input'].mode, r['filename']) for r in nested_rows] == [('RGB', 'ann_0'), ('RGB', 'ann_1')]
+
+    # Real TFDS Text target field ('sample_id') decodes bytes through class_map and exports string label_names
+    from timm.data import dataset_info_from_dataset
+    ds_real_text = create_dataset(
+        'tfds/real', root=str(tmp_path), split='validation',
+        input_key='photo', target_key='sample_id', class_map={'s0': 1, 's1': 0}, columns=('target',),
+    )
+    assert [r['target'] for r in ds_real_text] == [1, 0]
+    assert dataset_info_from_dataset(ds_real_text, num_classes=2).label_names() == ['s1', 's0']

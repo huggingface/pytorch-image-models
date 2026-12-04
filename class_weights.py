@@ -6,8 +6,8 @@ sample count) used by train.py `--class-stats`. From the stats train.py derives 
 `--loss-class-weight inv_freq / effective_num` weights (bce, multi-label asl), and the `--loss db` counts.
 `--method` previews the weights a method would produce.
 
-Dataset arguments match train.py. Readers that can enumerate targets without images (hfds, image folder
-and tar) skip image data, streaming readers (hfids, wds, tfds) iterate the whole split.
+Dataset arguments match train.py. All readers request ``columns=('target',)`` (or use metadata-only target
+iterators) so image files and image columns are skipped while enumerating the split.
 
 Example:
   python class_weights.py --dataset hfds/timm/plant-pathology-2021 --split train \\
@@ -22,6 +22,7 @@ import logging
 from itertools import islice
 from numbers import Integral
 
+import numpy as np
 import torch
 
 from timm.data import MultiLabelTarget, create_dataset, dataset_info_from_dataset
@@ -77,16 +78,18 @@ def iter_targets(dataset):
     if reader is not None and hasattr(reader, 'iter_targets'):
         yield from reader.iter_targets()
         return
-    if reader is not None and isinstance(getattr(reader, 'targets', None), (list, tuple)):
+    if reader is not None and isinstance(getattr(reader, 'targets', None), (list, tuple, np.ndarray)):
         yield from reader.targets  # image in tar
         return
-    if reader is not None and isinstance(getattr(reader, 'samples', None), (list, tuple)):
+    if reader is not None and isinstance(getattr(reader, 'samples', None), (list, tuple, np.ndarray)):
         for sample in reader.samples:  # image folder / tar, (path or tarinfo, target)
             yield sample[1]
         return
     if reader is None and getattr(dataset, 'targets', None) is not None:
-        yield from dataset.targets  # torchvision
-        return
+        raw_targets = dataset.targets
+        if getattr(raw_targets, 'ndim', 1) <= 1:
+            yield from raw_targets  # torchvision
+            return
 
     source = reader if reader is not None else dataset
     if isinstance(dataset, torch.utils.data.IterableDataset) or not hasattr(source, '__getitem__'):
@@ -125,6 +128,7 @@ def main():
         target_key=args.target_key,
         target_format=args.target_format,
         trust_remote_code=args.dataset_trust_remote_code,
+        columns=('target',),
     )
     reader = getattr(dataset, 'reader', None)
     class_to_idx = getattr(reader, 'class_to_idx', None) or getattr(dataset, 'class_to_idx', None) or {}

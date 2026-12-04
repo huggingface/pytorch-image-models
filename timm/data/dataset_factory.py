@@ -122,6 +122,7 @@ def create_dataset(
         is_training: Create dataset in train mode, this is different from the split.
             For Iterable / TDFS it enables shuffle, ignored for other datasets. (TFDS, WDS, HFIDS)
         batch_size: Batch size hint for iterable datasets (TFDS, WDS, HFIDS)
+        num_samples: Explicit dataset sample count for iterable datasets (TFDS, WDS, HFIDS)
         seed: Seed for iterable datasets (TFDS, WDS, HFIDS)
         repeats: Dataset repeats per iteration i.e. epoch (TFDS, WDS, HFIDS)
         input_img_mode: Input image color conversion mode e.g. 'RGB', 'L' (All)
@@ -138,10 +139,6 @@ def create_dataset(
     _check_dataset_info_supported(prefix, raw_dataset_info)
     if prefix != 'jsonl' and (raw_dataset_info is False or raw_dataset_info == ''):
         kwargs.pop('dataset_info', None)
-    raw_target_key = kwargs.get('target_key')
-    target_disabled = raw_target_key is False or raw_target_key == ''
-    if prefix == 'torch' and target_disabled:
-        kwargs.pop('target_key', None)
     if prefix == 'torch':
         columns = kwargs.pop('columns', None)
         filename_key = kwargs.pop('filename_key', None)
@@ -151,7 +148,6 @@ def create_dataset(
             columns=columns,
             filename_key=filename_key,
             additional_features=additional_features,
-            target_disabled=target_disabled,
         )
         transform = kwargs.pop('transform', None)
         target_transform = kwargs.pop('target_transform', None)
