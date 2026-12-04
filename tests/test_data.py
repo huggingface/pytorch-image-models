@@ -8,7 +8,7 @@ from PIL import Image
 
 import timm.data.dataset_factory as dataset_factory
 from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
-from timm.data.loader import MultiEpochsDataLoader
+from timm.data.loader import MultiEpochsDataLoader, PrefetchLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
 from timm.data.auto_augment import (
     _HPARAMS_DEFAULT,
@@ -20,7 +20,7 @@ from timm.data.auto_augment import (
     auto_augment_transform,
     rand_augment_transform,
 )
-from timm.data.mixup import rand_bbox_minmax
+from timm.data.mixup import FastCollateMixup, rand_bbox_minmax
 
 
 def test_hfds_sliced_imagefolder_split(tmp_path, monkeypatch):
@@ -220,6 +220,42 @@ def test_multi_epochs_loader_follows_sampler_epoch():
         sampler.set_epoch(epoch)
         expected = list(sampler)
         assert torch.cat([x for x, in loader]).tolist() == expected
+
+
+@pytest.mark.parametrize('multi_epochs, persistent_workers', [(False, True), (True, True), (True, False)])
+def test_prefetch_loader_disables_mixup_between_epochs(multi_epochs, persistent_workers):
+    # A one-batch epoch lets the repeating loader prefetch several epochs ahead of the consumer.
+    labels = torch.arange(4)
+    images = (labels * 64).to(torch.uint8).view(4, 1, 1, 1).expand(4, 3, 8, 8)
+    dataset = torch.utils.data.TensorDataset(images, labels)
+    sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True)
+    sampler.set_epoch(2)
+    loader_cls = MultiEpochsDataLoader if multi_epochs else torch.utils.data.DataLoader
+    loader = PrefetchLoader(
+        loader_cls(
+            dataset,
+            batch_size=2,
+            sampler=sampler,
+            collate_fn=FastCollateMixup(mixup_alpha=1., num_classes=4, label_smoothing=0.),
+            num_workers=2,
+            persistent_workers=persistent_workers,
+            generator=torch.Generator().manual_seed(7),
+        ),
+        device=torch.device('cpu'),
+        mean=(0., 0., 0.),
+        std=(1., 1., 1.),
+    )
+    (_, mixed_targets), = list(loader)
+    assert torch.all((mixed_targets > 0).sum(dim=-1) == 2)
+
+    loader.mixup_enabled = False
+    for epoch in (3, 4):
+        order = list(torch.utils.data.DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=epoch))
+        if not multi_epochs:
+            sampler.set_epoch(epoch)
+        (unmixed_images, targets), = list(loader)
+        torch.testing.assert_close(targets, torch.nn.functional.one_hot(labels[order], num_classes=4).float())
+        torch.testing.assert_close(unmixed_images, images[order].float() / 255.)
 
 
 class _PatchDictDataset(torch.utils.data.Dataset):

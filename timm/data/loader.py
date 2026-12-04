@@ -105,6 +105,8 @@ class PrefetchLoader:
         normalization_shape = (1, channels, 1, 1)
 
         self.loader = loader
+        if getattr(loader, 'persistent_workers', False) and isinstance(loader.collate_fn, FastCollateMixup):
+            loader.collate_fn._share_mixup_enabled()
         self.device = device
         if fp16:
             # fp16 arg is deprecated, but will override dtype arg if set for bwd compat
@@ -199,9 +201,13 @@ class PrefetchLoader:
             return False
 
     @mixup_enabled.setter
-    def mixup_enabled(self, x):
-        if isinstance(self.loader.collate_fn, FastCollateMixup):
-            self.loader.collate_fn.mixup_enabled = x
+    def mixup_enabled(self, enabled: bool) -> None:
+        collate = self.loader.collate_fn
+        if isinstance(collate, FastCollateMixup) and collate.mixup_enabled != enabled:
+            collate.mixup_enabled = enabled
+            if isinstance(self.loader, MultiEpochsDataLoader) and self.loader.num_workers:
+                # The repeating sampler can already have queued batches for the next epoch.
+                self.loader._reset_iterator()
 
 
 def _worker_init(worker_id, worker_seeding='all'):
@@ -492,21 +498,34 @@ class MultiEpochsDataLoader(torch.utils.data.DataLoader):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._DataLoader__initialized = False
+        sampler = self.sampler if self.batch_sampler is None else self.batch_sampler
+        self._repeat_sampler = _RepeatSampler(sampler)
         if self.batch_sampler is None:
-            self.sampler = _RepeatSampler(self.sampler)
+            self.sampler = self._repeat_sampler
         else:
-            self.batch_sampler = _RepeatSampler(self.batch_sampler)
+            self.batch_sampler = self._repeat_sampler
         self._DataLoader__initialized = True
         self.iterator = None  # created on first iter so a sampler set_epoch() before then is used
+        self._next_epoch = None
+
+    def _reset_iterator(self) -> None:
+        if self.iterator is not None:
+            self.iterator = None
+            if self._next_epoch is not None:
+                self._repeat_sampler.epoch_sampler.set_epoch(self._next_epoch)
 
     def __len__(self):
         return len(self.sampler) if self.batch_sampler is None else len(self.batch_sampler.sampler)
 
     def __iter__(self):
         if self.iterator is None:
+            sampler = self._repeat_sampler.epoch_sampler
+            self._next_epoch = getattr(sampler, 'epoch', None) if hasattr(sampler, 'set_epoch') else None
             self.iterator = super().__iter__()
         for i in range(len(self)):
             yield next(self.iterator)
+        if self._next_epoch is not None:
+            self._next_epoch += 1
 
 
 class _RepeatSampler(object):
@@ -518,10 +537,11 @@ class _RepeatSampler(object):
 
     def __init__(self, sampler):
         self.sampler = sampler
+        self.epoch_sampler = getattr(sampler, 'sampler', sampler)  # unwrap batch sampler
 
     def __iter__(self):
         # the next pass is started (prefetched) before the train loop calls set_epoch(), so advance the epoch here
-        sampler = getattr(self.sampler, 'sampler', self.sampler)  # unwrap batch sampler
+        sampler = self.epoch_sampler
         epoch = getattr(sampler, 'epoch', None) if hasattr(sampler, 'set_epoch') else None
         while True:
             if epoch is not None:

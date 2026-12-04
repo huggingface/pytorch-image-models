@@ -10,6 +10,8 @@ CutMix: https://github.com/clovaai/CutMix-PyTorch
 
 Hacked together by / Copyright 2019, Ross Wightman
 """
+from typing import Union
+
 import numpy as np
 import torch
 from torch.utils.data import default_collate
@@ -231,6 +233,23 @@ class FastCollateMixup(Mixup):
 
     A Mixup impl that's performed while collating the batches.
     """
+
+    _mixup_enabled: Union[bool, torch.Tensor] = True
+
+    @property
+    def mixup_enabled(self) -> bool:
+        return bool(self._mixup_enabled)
+
+    @mixup_enabled.setter
+    def mixup_enabled(self, enabled: bool) -> None:
+        if isinstance(self._mixup_enabled, torch.Tensor):
+            self._mixup_enabled.fill_(enabled)
+        else:
+            self._mixup_enabled = enabled
+
+    def _share_mixup_enabled(self) -> None:
+        if not isinstance(self._mixup_enabled, torch.Tensor):
+            self._mixup_enabled = torch.tensor(self._mixup_enabled, device='cpu').share_memory_()
 
     def _mix_elem_collate(self, output, batch, half=False):
         batch_size = len(batch)
