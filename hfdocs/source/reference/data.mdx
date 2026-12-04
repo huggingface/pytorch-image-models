@@ -74,7 +74,8 @@ Dataset creation (`create_dataset`) and target setup:
 - **`--data-dir`** sets the dataset root.
 - **`--train-split`** selects the training split.
 - **`--val-split`** selects the validation split.
-- **`--class-map`** supplies the class mapping.
+- **`--class-map`** supplies the class remapping file.
+- **`--dataset-info`** supplies dataset label names / descriptions (overrides dataset root sidecar).
 - **`--input-img-mode`** sets the image color conversion mode.
 - **`--input-key`** selects the image field.
 - **`--target-key`** selects the label field or fields.
@@ -185,11 +186,13 @@ Transform behavior:
 
 ### Datasets
 
-[`create_dataset`](#timm.data.create_dataset) selects the dataset implementation and reader from a prefix of `name`:
+[`create_dataset`](#timm.data.create_dataset) selects the dataset implementation and reader from a prefix of `name`
+(see [Datasets and Readers](../datasets) for full layouts, JSONL schemas, and dataset info side-loading):
 
 | `name` | Dataset | `root` | Requires |
 |---|---|---|---|
 | `''` or no prefix | [`ImageDataset`](#timm.data.ImageDataset), images in class sub-folders (searched recursively, the leaf folder name is the class), or a single `.tar` file of the same | Dataset folder or `.tar` file | |
+| `jsonl` / `jsonl/<file>` | [`ImageDataset`](#timm.data.ImageDataset) on local images described by `.jsonl` / `.jsonl.gz` manifests (`metadata.jsonl`, `<split>.jsonl`, or explicit manifest) | Dataset folder or manifest file | |
 | `torch/<name>` | torchvision `cifar10`, `cifar100`, `mnist`, `kmnist`, `fashion_mnist`, `qmnist`, `inaturalist` (`inat`), `places365`, `imagenet` or `image_folder` (`folder`) | torchvision dataset root | |
 | `hfds/<name>` | [`ImageDataset`](#timm.data.ImageDataset) on a Hugging Face Hub dataset (or local path) via `datasets.load_dataset` | Cache dir (optional) | `datasets` |
 | `hfids/<name>` | [`IterableImageDataset`](#timm.data.IterableImageDataset), the Hugging Face dataset streamed, or downloaded and prepared first with `download=True` | Cache dir (optional) | `datasets` |
@@ -200,11 +203,17 @@ Dataset options:
 
 - **`split`** selects the dataset split (default `validation`). For WebDataset it can also be a shard pattern with a
   sample count, `'imagenet-train-{0000..1023}.tar|1281167'`.
-- **`search_split=True`** (default) makes folder datasets look for the sub-folder of `root` named `split` or,
-  failing that, a synonym of a train (`train`, `training`) or eval (`val`, `valid`, `validation`, `eval`, `evaluation`)
-  split.
+- **`search_split=True`** (default) makes folder and `jsonl` datasets look for split sub-folders / per-split manifests
+  named `split` or a train (`train`, `training`) or eval (`val`, `valid`, `validation`, `eval`, `evaluation`) synonym
+  (plus `test`, `testing` for `jsonl`).
 - **`add_img_extensions`** adds to the default image extensions (`.png`, `.jpg` and `.jpeg`).
-- **`class_map`** remaps class names to indices with a dict, a `.txt` (one class per line) or a `.pkl` file.
+- **`dataset_info`** supplies source `label_names` / `label_descriptions` (a [`DatasetInfo`](#timm.data.DatasetInfo),
+  dict, `.json`, `.yaml`, or HF `README.md`), overriding side-loaded `_info.json` / `README.md` for `jsonl` datasets.
+- **`class_map`** remaps source classes to target indices with a dict, a `.txt` (one class per line), a `.json` (dict
+  or list), or a `.pkl` file (and filters included class subdirectories/members on folder and tar datasets).
+- **`columns`** opts into named `dict` samples (e.g. `columns=('input', 'filename', 'meta/caption')`) across `timm`
+  readers. Omitting `'target'` skips target extraction; omitting `'input'` skips image open/decode. Pair with optional
+  **`filename_key`** (authoritative field override) and **`filename_basename`** (basename formatting on path fields).
 
 Iterable datasets (`hfids`, `tfds`, `wds`) also take:
 
@@ -216,16 +225,18 @@ Iterable datasets (`hfids`, `tfds`, `wds`) also take:
 
 Call `dataset.set_epoch()` each epoch to reshuffle.
 
-Other keyword arguments pass through to the reader. For the Hugging Face, TFDS and WebDataset readers:
+Other keyword arguments pass through to the reader. For the JSONL, Hugging Face, TFDS and WebDataset readers:
 
-- **`input_key`** selects the image field (`image` by default, for `wds` a `jpg`, `png` or `webp` image).
+- **`input_key`** selects the image field (`file_name` for `jsonl`, `image` for `hfds`/`hfids`/`tfds`, `jpg;png;webp`
+  for `wds`).
 - **`target_key`** selects the label field (`label` by default, for `wds` the `.cls` file or a `.json` sidecar field
-  named by `target_key`). A comma separated value reads one binary field per class.
+  named by `target_key`). A comma separated value reads one binary field per class; `/` traverses nested fields. Omit
+  `'target'` from `columns` (e.g. `columns=('input', 'filename')`) when reading unlabeled data.
 - **`target_format='multihot'`** reads dense multi-hot vectors instead of lists of class indices for multi-label data.
 - **`target_transform=MultiLabelTarget(num_classes)`** encodes targets as float multi-hot tensors.
   Pass `dense=True` to [`MultiLabelTarget`](#timm.data.MultiLabelTarget) for multi-hot fields.
 
-The folder and tar readers yield single class indices. See
+The plain folder and tar readers yield single class indices. See [Datasets and Readers](../datasets) and
 [multi-label classification](../training_script#multi-label-classification) for details.
 
 ### Loaders
@@ -242,7 +253,8 @@ assigns it to `dataset.transform` (replacing any existing transform) and returns
   number of samples, which can slightly alter validation results. Iterable datasets shard themselves across
   processes and workers.
 - **Collate.** `collate_fn` replaces the default (`fast_collate` w/ the prefetcher, `default_collate` without), e.g.
-  with a [`FastCollateMixup`](#timm.data.FastCollateMixup).
+  with a [`FastCollateMixup`](#timm.data.FastCollateMixup). When `columns=` is set on the dataset, both loader modes
+  return `dict` batches with `'filename'` and extra fields collected as per-sample host lists.
 - **Augmentation splits.** For AugMix w/ the JSD loss (`--aug-splits`), wrap the dataset in
   [`AugMixDataset`](#timm.data.AugMixDataset)`(dataset, num_splits=n)` and pass `num_aug_splits=n`. Each batch holds
   a clean split and `n - 1` augmented splits, concatenated along the batch dimension by the prefetcher.
@@ -342,7 +354,16 @@ The `train.py` options are:
 [[autodoc]] timm.data.ImageDataset
 [[autodoc]] timm.data.IterableImageDataset
 [[autodoc]] timm.data.AugMixDataset
+[[autodoc]] timm.data.TorchvisionDataset
 [[autodoc]] timm.data.MultiLabelTarget
+[[autodoc]] timm.data.DatasetInfo
+[[autodoc]] timm.data.CustomDatasetInfo
+[[autodoc]] timm.data.DatasetInfoLabelMapper
+[[autodoc]] timm.data.load_dataset_info
+[[autodoc]] timm.data.dataset_info_from_dataset
+[[autodoc]] timm.data.dataset_info_to_label_config
+[[autodoc]] timm.data.validate_split_class_maps
+[[autodoc]] timm.data.create_reader
 
 ### Loaders
 
