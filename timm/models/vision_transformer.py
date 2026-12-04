@@ -82,9 +82,12 @@ from timm.data import (
 from timm.layers import (
     get_device_dtype,
     Attention,
+    AttentionFlex,
     DiffAttention,
     AttentionPoolLatent,
     AttentionPoolPrr,
+    get_self_attn,
+    resolve_attn_backend,
     PatchEmbed,
     Mlp,
     SwiGLUPacked,
@@ -123,12 +126,13 @@ _logger = logging.getLogger(__name__)
 ATTN_LAYERS = {
     '': Attention,
     'attn': Attention,
+    'flex': AttentionFlex,
     'diff': DiffAttention,
 }
 
 
 def _create_attn(
-        attn_layer: LayerType,
+        attn_layer: Optional[LayerType],
         dim: int,
         num_heads: int,
         qkv_bias: bool = False,
@@ -139,17 +143,16 @@ def _create_attn(
         proj_drop: float = 0.,
         norm_layer: Optional[Type[nn.Module]] = None,
         depth: int = 0,
+        attn_backend: Optional[str] = None,
         **kwargs,
 ) -> nn.Module:
-    if isinstance(attn_layer, str):
-        attn_layer = ATTN_LAYERS.get(attn_layer, None)
-        assert attn_layer is not None, f'Unknown attn_layer: {attn_layer}'
+    attn_cls = get_self_attn(attn_layer=attn_layer, attn_backend=attn_backend)
 
     # Only pass depth to attention layers that use it
-    if issubclass(attn_layer, DiffAttention):
+    if isinstance(attn_cls, type) and issubclass(attn_cls, DiffAttention):
         kwargs['depth'] = depth
 
-    return attn_layer(
+    return attn_cls(
         dim,
         num_heads=num_heads,
         qkv_bias=qkv_bias,
@@ -183,7 +186,8 @@ class Block(nn.Module):
             act_layer: Type[nn.Module] = nn.GELU,
             norm_layer: Type[nn.Module] = LayerNorm,
             mlp_layer: Type[nn.Module] = Mlp,
-            attn_layer: LayerType = Attention,
+            attn_layer: Optional[LayerType] = None,
+            attn_backend: Optional[str] = None,
             depth: int = 0,
             device=None,
             dtype=None,
@@ -223,6 +227,7 @@ class Block(nn.Module):
             proj_drop=proj_drop,
             norm_layer=norm_layer,
             depth=depth,
+            attn_backend=attn_backend,
             **dd,
         )
         self.ls1 = LayerScale(dim, init_values=init_values, **dd) if init_values else nn.Identity()
@@ -270,7 +275,8 @@ class ResPostBlock(nn.Module):
             act_layer: Type[nn.Module] = nn.GELU,
             norm_layer: Type[nn.Module] = LayerNorm,
             mlp_layer: Type[nn.Module] = Mlp,
-            attn_layer: LayerType = Attention,
+            attn_layer: Optional[LayerType] = None,
+            attn_backend: Optional[str] = None,
             depth: int = 0,
             device=None,
             dtype=None,
@@ -291,6 +297,7 @@ class ResPostBlock(nn.Module):
             proj_drop=proj_drop,
             norm_layer=norm_layer,
             depth=depth,
+            attn_backend=attn_backend,
             **dd,
         )
         self.norm1 = norm_layer(dim, **dd)
@@ -655,7 +662,8 @@ class ParallelThingsBlock(nn.Module):
             act_layer: Type[nn.Module] = nn.GELU,
             norm_layer: Type[nn.Module] = LayerNorm,
             mlp_layer: Type[nn.Module] = Mlp,
-            attn_layer: LayerType = Attention,
+            attn_layer: Optional[LayerType] = None,
+            attn_backend: Optional[str] = None,
             depth: int = 0,
             device=None,
             dtype=None,
@@ -680,6 +688,7 @@ class ParallelThingsBlock(nn.Module):
                     proj_drop=proj_drop,
                     norm_layer=norm_layer,
                     depth=depth,
+                    attn_backend=attn_backend,
                     **dd,
                 )),
                 ('ls', LayerScale(dim, init_values=init_values, **dd) if init_values else nn.Identity()),
@@ -795,7 +804,8 @@ class VisionTransformer(nn.Module):
             act_layer: Optional[LayerType] = None,
             block_fn: Type[nn.Module] = Block,
             mlp_layer: Type[nn.Module] = Mlp,
-            attn_layer: LayerType = Attention,
+            attn_layer: Optional[LayerType] = None,
+            attn_backend: Optional[str] = None,
             device=None,
             dtype=None,
     ) -> None:
@@ -829,6 +839,10 @@ class VisionTransformer(nn.Module):
             norm_layer: Normalization layer.
             act_layer: MLP activation layer.
             block_fn: Transformer block layer.
+            mlp_layer: MLP layer.
+            attn_layer: Attention layer implementation (None/'attn', 'flex', 'diff', or a class).
+            attn_backend: Attention backend ('auto'/None, 'eager', 'sdpa', 'flex'). Setting a backend
+                selects `AttentionFlex` unless an incompatible `attn_layer` is specified.
         """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -890,6 +904,12 @@ class VisionTransformer(nn.Module):
             self.patch_drop = nn.Identity()
         self.norm_pre = norm_layer(embed_dim, **dd) if pre_norm else nn.Identity()
 
+        if attn_backend is not None:
+            attn_backend = resolve_attn_backend(attn_backend)
+            if attn_backend == 'varlen':
+                raise ValueError("attn_backend='varlen' is not supported by VisionTransformer (requires NaFlexVit).")
+        resolved_attn_layer = get_self_attn(attn_layer=attn_layer, attn_backend=attn_backend)
+
         dpr = calculate_drop_path_rates(drop_path_rate, depth)  # stochastic depth decay rule
         self.blocks = nn.Sequential(*[
             block_fn(
@@ -908,11 +928,20 @@ class VisionTransformer(nn.Module):
                 norm_layer=norm_layer,
                 act_layer=act_layer,
                 mlp_layer=mlp_layer,
-                attn_layer=attn_layer,
+                attn_layer=resolved_attn_layer,
                 depth=i,
                 **dd,
             )
             for i in range(depth)])
+        if attn_backend == 'flex':
+            if not any(hasattr(m, 'attn_backend') for m in self.blocks.modules()):
+                raise ValueError(
+                    f"attn_backend='flex' requires AttentionFlex blocks (unsupported by block_fn={block_fn!r})."
+                )
+        elif attn_backend in ('eager', 'sdpa'):
+            for m in self.blocks.modules():
+                if not hasattr(m, 'attn_backend') and hasattr(m, 'fused_attn'):
+                    m.fused_attn = attn_backend != 'eager'
         self.feature_info = [
             dict(module=f'blocks.{i}', num_chs=embed_dim, reduction=reduction) for i in range(depth)]
         self.norm = norm_layer(embed_dim, **dd) if final_norm and not use_fc_norm else nn.Identity()
@@ -938,6 +967,8 @@ class VisionTransformer(nn.Module):
             self.pool_include_prefix = True
         else:
             self.attn_pool = None
+        if attn_backend in ('eager', 'sdpa') and self.attn_pool is not None and hasattr(self.attn_pool, 'fused_attn'):
+            self.attn_pool.fused_attn = attn_backend != 'eager'
         self.fc_norm = norm_layer(embed_dim, **dd) if final_norm and use_fc_norm else nn.Identity()
         self.head_drop = nn.Dropout(drop_rate)
         self.head = nn.Linear(self.embed_dim, num_classes, **dd) if num_classes > 0 else nn.Identity()
@@ -1027,6 +1058,22 @@ class VisionTransformer(nn.Module):
         self.grad_checkpointing = enable
         if hasattr(self.patch_embed, 'set_grad_checkpointing'):
             self.patch_embed.set_grad_checkpointing(enable)
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch attention backend on transformer blocks (and attention pool if present)."""
+        backend = resolve_attn_backend(backend)
+        if backend == 'varlen':
+            raise ValueError("attn_backend='varlen' is not supported by VisionTransformer (requires NaFlexVit).")
+        if backend == 'flex' and not any(hasattr(m, 'set_attn_backend') for m in self.blocks.modules()):
+            raise ValueError("attn_backend='flex' requires AttentionFlex blocks.")
+        for m in self.blocks.modules():
+            if hasattr(m, 'set_attn_backend'):
+                m.set_attn_backend(backend)
+            elif hasattr(m, 'fused_attn'):
+                m.fused_attn = backend != 'eager'
+        if self.attn_pool is not None and hasattr(self.attn_pool, 'fused_attn'):
+            self.attn_pool.fused_attn = backend != 'eager'
 
     @torch.jit.ignore
     def get_classifier(self) -> nn.Module:
