@@ -229,8 +229,22 @@ class Mixup:
 class FastCollateMixup(Mixup):
     """ Fast Collate w/ Mixup/Cutmix that applies different params to each element or whole batch
 
-    A Mixup impl that's performed while collating the batches.
+    A Mixup impl that's performed while collating the batches. ``mixup_enabled`` is stored in shared
+    memory so updates propagate to persistent DataLoader workers (with ``MultiEpochsDataLoader``,
+    batches already prefetched across the epoch boundary before toggling may still use the previous value).
     """
+
+    @property
+    def mixup_enabled(self) -> bool:
+        return bool(self._mixup_enabled)
+
+    @mixup_enabled.setter
+    def mixup_enabled(self, enabled: bool) -> None:
+        if not hasattr(self, '_mixup_enabled'):
+            # Share across DataLoader worker processes so epoch toggles propagate to persistent workers.
+            self._mixup_enabled = torch.tensor(bool(enabled), dtype=torch.bool, device='cpu').share_memory_()
+        else:
+            self._mixup_enabled.fill_(bool(enabled))
 
     def _mix_elem_collate(self, output, batch, half=False):
         batch_size = len(batch)

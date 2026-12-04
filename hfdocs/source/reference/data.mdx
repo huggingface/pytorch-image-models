@@ -292,8 +292,9 @@ Mixup and CutMix controls:
 - **`prob`** sets the probability of mixing at all.
 - **`mode`** draws the parameters once per `batch`, per `pair` of elements or per `elem` (element).
 - **`multi_label=True`** mixes dense multi-label targets, smoothing each label towards 0.5.
-- **`mixup_enabled = False`** turns mixing off, e.g. for the final epochs (`--mixup-off-epoch`). For `FastCollateMixup`
-  it is read in the worker processes, persistent workers keep the value they started with.
+- **`mixup_enabled = False`** turns mixing off, e.g. for the final epochs (`--mixup-off-epoch`). `FastCollateMixup`
+  stores this flag in shared memory so updates propagate to persistent worker processes (with
+  `MultiEpochsDataLoader`, batches already prefetched for the next epoch before toggling may still be mixed).
 
 ### NaFlex variable resolution
 
