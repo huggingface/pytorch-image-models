@@ -195,3 +195,21 @@ def test_load_config_converts_numeric_strings(monkeypatch, tmp_path):
     # YAML 1.1 reads 3e-4 as a string, the config loader converts it like the command line would
     args = _parse_with_config(monkeypatch, tmp_path, dict(lr='3e-4', epochs='10', mean=['0.5', 0.4, '0.3']))
     assert args.lr == 3e-4 and args.epochs == 10 and args.mean == [0.5, 0.4, 0.3]
+
+
+@pytest.mark.usefixtures('isolate_cli_backend_flags')
+def test_naflex_loader_asks_the_transform_backend(monkeypatch, tmp_path, image_folder):
+    from timm.data.transform_backends import TorchvisionBackend
+
+    calls = []
+
+    def check_supported(self, **options):
+        calls.append(options)
+        if options.get('naflex'):
+            raise NotImplementedError('backend without NaFlex')
+
+    # whether NaFlex is supported is the backend's decision, not the training script's
+    monkeypatch.setattr(TorchvisionBackend, 'check_supported', check_supported)
+    with pytest.raises(NotImplementedError, match='backend without NaFlex'):
+        _run_train(monkeypatch, _train_args(image_folder, tmp_path, experiment='naflex', epochs=1, naflex_loader=True))
+    assert {'naflex': True} in calls
