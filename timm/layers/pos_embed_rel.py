@@ -127,31 +127,24 @@ def resize_rel_pos_bias_table_levit(
         new_size,
         interpolation: str = 'bicubic',
         antialias: bool = True,
+        old_grid_size: Optional[Tuple[int, int]] = None,
+        new_grid_size: Optional[Tuple[int, int]] = None,
 ):
-    """
-    Resample relative position bias table suggested in LeVit
+    """Resample a LeViT-style bias table, assuming square grids unless specified.
+
     Adapted from: https://github.com/microsoft/Cream/blob/main/TinyViT/utils.py
     """
-    L1, nH1 = position_bias_table.size()
-    L2, nH2 = new_size
-    assert nH1 == nH2
-    if L1 != L2:
-        orig_dtype = position_bias_table.dtype
-        position_bias_table = position_bias_table.float()
-        # bicubic interpolate relative_position_bias_table if not match
-        S1 = int(L1 ** 0.5)
-        S2 = int(L2 ** 0.5)
-        relative_position_bias_table_resized = F.interpolate(
-            position_bias_table.permute(1, 0).view(1, nH1, S1, S1),
-            size=(S2, S2),
-            mode=interpolation,
-            antialias=antialias,
-        )
-        relative_position_bias_table_resized = relative_position_bias_table_resized.view(nH2, L2).permute(1, 0)
-        relative_position_bias_table_resized = relative_position_bias_table_resized.to(orig_dtype)
-        return relative_position_bias_table_resized
-    else:
+    num_positions, num_heads = position_bias_table.shape
+    new_positions, new_heads = new_size
+    assert num_heads == new_heads
+    if num_positions == new_positions and old_grid_size == new_grid_size:
         return position_bias_table
+
+    old_grid_size = old_grid_size or (math.isqrt(num_positions),) * 2
+    new_grid_size = new_grid_size or (math.isqrt(new_positions),) * 2
+    bias = position_bias_table.T.reshape(1, num_heads, *old_grid_size)
+    bias = F.interpolate(bias.float(), size=new_grid_size, mode=interpolation, antialias=antialias)
+    return bias.reshape(num_heads, new_positions).T.to(position_bias_table.dtype)
 
 
 def resize_rel_pos_bias_table(
