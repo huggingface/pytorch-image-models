@@ -748,7 +748,7 @@ def main():
             from timm.data import NaFlexMixup
             mixup_args.pop('mode')  # not supported
             mixup_args.pop('cutmix_minmax')  # not supported
-            naflex_mixup_fn = NaFlexMixup(**mixup_args)
+            naflex_mixup_fn = NaFlexMixup(**mixup_args, mixup_off_epoch=args.mixup_off_epoch)
 
         # Check if we have model's patch size for NaFlex mode
         if model_patch_size is None:
@@ -952,8 +952,9 @@ def main():
     results = []
     try:
         for epoch in range(start_epoch, num_epochs):
-            if hasattr(dataset_train, 'set_epoch'):
-                dataset_train.set_epoch(epoch)
+            # loader dataset, not dataset_train, so the NaFlex loader's batching wrapper gets the epoch
+            if hasattr(loader_train.dataset, 'set_epoch'):
+                loader_train.dataset.set_epoch(epoch)
             elif args.distributed and hasattr(loader_train.sampler, 'set_epoch'):
                 loader_train.sampler.set_epoch(epoch)
 
@@ -1095,7 +1096,7 @@ def train_one_epoch(
         naflex_mode=False,
 ):
     if args.mixup_off_epoch and epoch >= args.mixup_off_epoch:
-        if args.prefetcher and loader.mixup_enabled:
+        if args.prefetcher and getattr(loader, 'mixup_enabled', False):
             loader.mixup_enabled = False
         elif mixup_fn is not None:
             mixup_fn.mixup_enabled = False
