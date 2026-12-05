@@ -9,7 +9,7 @@ on:
 
 jobs:
    build:
-    uses: huggingface/doc-builder/.github/workflows/build_main_documentation.yml@911ed7872ad44fe0e1e6f03c232fbf4ab42c5957  # main
+    uses: huggingface/doc-builder/.github/workflows/build_main_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main
     with:
       commit_sha: ${{ github.sha }}
       package: pytorch-image-models
