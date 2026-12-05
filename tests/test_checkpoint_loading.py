@@ -1,5 +1,6 @@
 import argparse
 import inspect
+import math
 
 import numpy as np
 import pytest
@@ -437,6 +438,80 @@ def test_nest_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
         assert src_state_dict[f'levels.{i}.pos_embed'].shape[2] == 14 * 14
     assert torch.equal(dst_model.patch_embed.proj.weight, src_model.patch_embed.proj.weight)
     assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+
+@pytest.mark.parametrize('img_size', [(224, 224), (240, 320), (480, 480)])
+def test_efficientformerv2_checkpoint_resolution_transfer(tmp_path, img_size):
+    import timm
+
+    name = 'efficientformerv2_s0'
+    source = timm.create_model(name).eval()
+    # The bias tables are zero-initialized, which would hide a skipped or transposed interpolation.
+    with torch.no_grad():
+        for key, param in source.named_parameters():
+            if key.endswith('.attention_biases'):
+                param.normal_()
+    state = source.state_dict()
+    path = tmp_path / 'efficientformerv2.pth'
+    torch.save(state, path)
+    load_kwargs = dict(pretrained=True, img_size=img_size, pretrained_cfg_overlay=dict(file=str(path)))
+    loaded = timm.create_model(name, **load_kwargs).eval()
+
+    expected = source
+    if img_size != (224, 224):
+        expected = timm.create_model(name, img_size=img_size).eval()
+        for key, value in state.items():
+            if key.endswith('.attention_biases'):
+                # Tables index absolute offsets on the key grid, including in strided query attention.
+                side = math.isqrt(value.shape[1])
+                stride = 224 // side
+                grid_size = tuple(math.ceil(dim / stride) for dim in img_size)
+                state[key] = torch.nn.functional.interpolate(
+                    value.reshape(1, -1, side, side),
+                    size=grid_size,
+                    mode='bicubic',
+                    align_corners=False,
+                    antialias=True,
+                ).flatten(2).squeeze(0)
+        expected.load_state_dict(state, strict=True)
+    torch.testing.assert_close(loaded.state_dict(), state, atol=0, rtol=0)
+
+    with torch.no_grad():
+        x = torch.randn(1, 3, *img_size)
+        features = expected.stem(x)
+        ref_stages = []
+        for stage in expected.stages:
+            features = stage(features)
+            ref_stages.append(features)
+        stages = loaded.forward_intermediates(x, intermediates_only=True)
+        assert [s.shape[-2:] for s in stages] == [
+            (math.ceil(img_size[0] / r), math.ceil(img_size[1] / r)) for r in (4, 8, 16, 32)
+        ]
+        torch.testing.assert_close(stages, ref_stages, rtol=0, atol=0)
+        torch.testing.assert_close(loaded(x), expected.forward_head(expected.norm(features)), rtol=0, atol=0)
+        if img_size[0] != img_size[1]:
+            backbone = timm.create_model(name, features_only=True, **load_kwargs).eval()
+            torch.testing.assert_close(backbone(x), ref_stages, rtol=0, atol=0)
+
+
+def test_efficientformerv2_bare_rectangular_checkpoint():
+    import timm
+
+    # A flattened 4 x 9 table has the same length as a 6 x 6 table.
+    name = 'efficientformerv2_s0'
+    source = timm.create_model(name, img_size=(128, 288))
+    with torch.no_grad():
+        source.stages[-1].blocks[-1].token_mixer.attention_biases.normal_()
+    cfg = dict(state_dict=source.state_dict())
+    loaded = timm.create_model(name, pretrained=True, img_size=(128, 288), pretrained_cfg_overlay=cfg)
+    torch.testing.assert_close(loaded.state_dict(), cfg['state_dict'], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match='checkpoint input size'):
+        timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=cfg)
+    cfg['input_size'] = (3, 128, 288)
+    loaded = timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=cfg)
+    source.set_input_size(320)
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
 
 
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):

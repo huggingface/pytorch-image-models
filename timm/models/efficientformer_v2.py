@@ -19,7 +19,7 @@ Modifications and timm support by / Copyright 2023, Ross Wightman
 """
 import math
 from functools import partial
-from typing import Dict, List, Optional, Tuple, Type, Union
+from typing import Dict, Iterator, List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -39,9 +39,11 @@ from timm.layers import (
     to_2tuple,
     to_ntuple,
     ndgrid,
+    resize_rel_pos_bias_table_levit,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import _spatial_size, update_model_input_size
 from ._manipulate import checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -68,6 +70,23 @@ EfficientFormer_expansion_ratios = {
     'S1': (4, 4, (4, 4, 3, 3, 3, 3, 4, 4, 4), (4, 4, 3, 3, 4, 4)),
     'S0': (4, 4, (4, 3, 3, 3, 4, 4), (4, 3, 3, 4)),
 }
+
+
+def _strided_size(size: Tuple[int, int], stride: int) -> Tuple[int, int]:
+    return (size[0] + stride - 1) // stride, (size[1] + stride - 1) // stride
+
+
+def _resize_attention_bias(
+        bias: torch.Tensor,
+        old_grid: Tuple[int, int],
+        new_grid: Tuple[int, int],
+) -> torch.Tensor:
+    return resize_rel_pos_bias_table_levit(
+        bias.T,
+        (math.prod(new_grid), bias.shape[0]),
+        old_grid_size=old_grid,
+        new_grid_size=new_grid,
+    ).T.contiguous()
 
 
 class ConvNorm(nn.Module):
@@ -131,9 +150,10 @@ class Attention2d(torch.nn.Module):
 
         resolution = to_2tuple(resolution)
         if stride is not None:
-            resolution = tuple([math.ceil(r / stride) for r in resolution])
             self.stride_conv = ConvNorm(dim, dim, kernel_size=3, stride=stride, groups=dim, **dd)
-            self.upsample = nn.Upsample(scale_factor=stride, mode='bilinear')
+            # Restore the residual grid exactly, including when a strided dimension rounded up.
+            self.upsample = nn.Upsample(size=resolution, mode='bilinear')
+            resolution = _strided_size(resolution, stride)
         else:
             self.stride_conv = None
             self.upsample = None
@@ -284,7 +304,7 @@ class Attention2dDownsample(torch.nn.Module):
         self.scale = key_dim ** -0.5
         self.key_dim = key_dim
         self.resolution = to_2tuple(resolution)
-        self.resolution2 = tuple([math.ceil(r / 2) for r in self.resolution])
+        self.resolution2 = _strided_size(self.resolution, 2)
         self.N = self.resolution[0] * self.resolution[1]
         self.N2 = self.resolution2[0] * self.resolution2[1]
 
@@ -621,7 +641,7 @@ class EfficientFormerV2Stage(nn.Module):
                 **dd,
             )
             dim = dim_out
-            resolution = tuple([math.ceil(r / 2) for r in resolution])
+            resolution = _strided_size(resolution, 2)
         else:
             assert dim == dim_out
             self.downsample = nn.Identity()
@@ -698,7 +718,7 @@ class EfficientFormerV2(nn.Module):
         mlp_ratios = to_ntuple(num_stages)(mlp_ratios)
         stages = []
         for i in range(num_stages):
-            curr_resolution = tuple([math.ceil(s / stride) for s in img_size])
+            curr_resolution = _strided_size(img_size, stride)
             stage = EfficientFormerV2Stage(
                 prev_dim,
                 embed_dims[i],
@@ -750,6 +770,54 @@ class EfficientFormerV2(nn.Module):
 
     def init_weights(self, needs_reset: bool = True):
         self.apply(partial(self._init_weights, needs_reset=needs_reset))
+
+    def _attention_grids(
+            self,
+            img_size: Tuple[int, int],
+    ) -> Iterator[Tuple[str, Union[Attention2d, Attention2dDownsample], Tuple[int, int], Tuple[int, int]]]:
+        """Yield each attention module with its input grid and relative-offset grid."""
+        size = _strided_size(img_size, self.stem.stride)
+        for i, stage in enumerate(self.stages):
+            if isinstance(stage.downsample, Downsample):
+                if stage.downsample.attn is not None:
+                    yield f'stages.{i}.downsample.attn', stage.downsample.attn, size, size
+                size = _strided_size(size, 2)
+            for j, block in enumerate(stage.blocks):
+                attn = block.token_mixer
+                if attn is not None:
+                    stride = attn.stride_conv.conv.stride[0] if attn.stride_conv is not None else 1
+                    yield f'stages.{i}.blocks.{j}.token_mixer', attn, size, _strided_size(size, stride)
+
+    @torch.jit.ignore
+    @torch.no_grad()
+    def set_input_size(self, img_size: Optional[Union[int, Tuple[int, int]]] = None) -> None:
+        """Resize the model to a fixed input resolution before fine-tuning or inference.
+
+        Resizing replaces the learned attention bias parameters. Call before creating the optimizer.
+
+        Args:
+            img_size: New image height and width, or a single size for square inputs.
+        """
+        if img_size is None:
+            return
+        img_size = _spatial_size(img_size)
+        for _, attn, input_grid, bias_grid in self._attention_grids(img_size):
+            if isinstance(attn, Attention2d) and attn.upsample is not None:
+                attn.upsample.size = input_grid
+            if attn.resolution == bias_grid:
+                continue
+            attn.attention_biases = nn.Parameter(
+                _resize_attention_bias(attn.attention_biases, attn.resolution, bias_grid),
+                requires_grad=attn.attention_biases.requires_grad,
+            )
+            attn.resolution = bias_grid
+            attn.N = math.prod(bias_grid)
+            if isinstance(attn, Attention2dDownsample):
+                attn.resolution2 = _strided_size(bias_grid, 2)
+                attn.N2 = math.prod(attn.resolution2)
+            attn.attention_bias_idxs = attn._compute_attention_bias_idxs(device=attn.attention_bias_idxs.device)
+            attn.attention_bias_cache.clear()
+        update_model_input_size(self, img_size)
 
     @torch.jit.ignore
     def no_weight_decay(self):
@@ -915,10 +983,33 @@ default_cfgs = generate_default_cfgs({
 })
 
 
+def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: EfficientFormerV2) -> Dict[str, torch.Tensor]:
+    """Resize each head's table of absolute spatial offsets using the source checkpoint geometry."""
+    source_size = model.pretrained_model_args.get('img_size', model.pretrained_cfg['input_size'][-2:])
+    out = dict(state_dict)
+    for name, attn, _, source_grid in model._attention_grids(to_2tuple(source_size)):
+        key = f'{name}.attention_biases'
+        if key not in out:
+            continue
+        bias = out[key]
+        if math.prod(source_grid) != bias.shape[1]:
+            # A bare checkpoint can lack size metadata. Keep directly loadable weights intact.
+            if bias.shape == attn.attention_biases.shape:
+                continue
+            raise ValueError(
+                f'{key} has {bias.shape[1]} offsets, but checkpoint input size {source_size} gives grid '
+                f'{source_grid}. Set pretrained_cfg_overlay["input_size"] to the source (C, H, W).'
+            )
+        if source_grid != attn.resolution:
+            out[key] = _resize_attention_bias(bias, source_grid, attn.resolution)
+    return out
+
+
 def _create_efficientformerv2(variant, pretrained=False, **kwargs):
     out_indices = kwargs.pop('out_indices', (0, 1, 2, 3))
     model = build_model_with_cfg(
         EfficientFormerV2, variant, pretrained,
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(flatten_sequential=True, out_indices=out_indices),
         **kwargs)
     return model
