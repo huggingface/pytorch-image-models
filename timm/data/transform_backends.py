@@ -8,6 +8,7 @@ pipeline with any registered backend, it only talks to the :class:`BaseTransform
 :func:`get_backend`.
 """
 import enum
+import functools
 from abc import ABC, abstractmethod
 from typing import (
     Any,
@@ -23,10 +24,12 @@ from typing import (
     Union,
 )
 
-from torch.utils.data import DataLoader, Dataset
+import torch
+from torch.utils.data import DataLoader, Dataset, default_collate
 
 __all__ = [
     'BaseTransformsBackend',
+    'DaliTorchvisionBackend',
     'LoaderAdapter',
     'TorchvisionBackend',
     'TransformBackend',
@@ -39,6 +42,7 @@ __all__ = [
 class TransformBackendKind(str, enum.Enum):
     """The transform backends known to ``create_transform``, a string is accepted wherever a kind is."""
     TORCHVISION = 'torchvision'
+    DALI_TORCHVISION = 'dali_torchvision'
 
 
 class _LoaderProtocol(Iterable[Any], Sized, Protocol):
@@ -123,6 +127,7 @@ class BaseTransformsBackend(ABC):
             transform: Any,
             batch_size: int,
             collate_fn: Optional[Callable],
+            device: torch.device,
     ) -> Optional[LoaderAdapter]:
         """Return what the backend changes in ``create_loader``, None if the loader works as is.
 
@@ -135,6 +140,8 @@ class BaseTransformsBackend(ABC):
             transform: Transform ``create_transform`` built for the dataset.
             batch_size: Batch size of the loader.
             collate_fn: Collate function requested by the caller, None for the default.
+            device: Device the loader delivers the batches to, a backend running on a GPU uses it (the current one
+                of its type if it has no index).
         """
 
 
@@ -164,12 +171,104 @@ class TorchvisionBackend(BaseTransformsBackend):
             transform: Any,
             batch_size: int,
             collate_fn: Optional[Callable],
+            device: torch.device,
     ) -> Optional[LoaderAdapter]:
         return None  # the loader works as is
 
 
+class DaliTorchvisionBackend(BaseTransformsBackend):
+    """NVIDIA DALI transforms, built on ``nvidia.dali.experimental.torchvision``, DALI is imported when it is created.
+
+    Standalone transforms (``create_transform``) run one image at a time. In ``create_loader`` DALI Proxy runs the
+    transforms batched in the main process: the DataLoader workers only read the encoded image bytes, DALI decodes
+    them to RGB and applies the transforms to the batch, on the GPU of the loader's ``device`` by default (a loader
+    on another device needs ``transform_device='cpu'``). The loader needs a folder or tar dataset created with
+    ``load_bytes=True`` (``create_dataset`` ignores it for the other datasets). It doesn't
+    support ``auto_augment``, AugMix splits, scheduled batch sizes, NaFlex, inputs that aren't 3-channel RGB or a
+    custom ``collate_fn``, such as the mixup / CutMix one of the prefetcher (mixup / CutMix work with
+    ``use_prefetcher=False``).
+
+    Args:
+        backend_kwargs: Config dict, see ``timm.data.transforms_dali.resolve_backend_kwargs``.
+    """
+
+    @classmethod
+    def name(cls) -> TransformBackendKind:
+        return TransformBackendKind.DALI_TORCHVISION
+
+    def __init__(self, backend_kwargs: Optional[dict] = None) -> None:
+        from timm.data import transforms_dali
+        self._resolved = transforms_dali.resolve_backend_kwargs(backend_kwargs)
+        super().__init__(transforms_dali, transforms_dali.transforms)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = super().__getattr__(name)
+        if isinstance(attr, type) and issubclass(attr, self.ops.Operator):
+            return functools.partial(attr, device=self._resolved['transform_device'])
+        if name == 'Compose':
+            compose_kwargs = dict(num_threads=self._resolved['num_threads'] or 1)
+            if self._resolved['seed'] is not None:
+                compose_kwargs['seed'] = self._resolved['seed']
+            return functools.partial(attr, **compose_kwargs)
+        return attr
+
+    @property
+    def loads_bytes(self) -> bool:
+        return True
+
+    def check_supported(self, **options: Any) -> None:
+        unsupported = [name for name, enabled in options.items() if enabled]
+        if unsupported:
+            hint = ''
+            if 'collate_fn' in unsupported:
+                hint = ' The prefetcher applies mixup / CutMix with a collate_fn, they work with use_prefetcher=False.'
+            raise NotImplementedError(
+                "The DALI transform backend does not support these options: "
+                f"{', '.join(unsupported)}. Use backend='torchvision' or disable the unsupported options.{hint}"
+            )
+
+    def create_loader_adapter(
+            self,
+            transform: Any,
+            batch_size: int,
+            collate_fn: Optional[Callable],
+            device: torch.device,
+    ) -> Optional[LoaderAdapter]:
+        # a custom collate_fn is refused by check_supported, DALI Proxy collates with the default one
+        self.ops.check_proxy_transform(transform)  # fail now, the pipeline is built by the first iteration
+        resolved = self._resolved
+        device = torch.device(device)
+        if resolved['transform_device'] == 'gpu' and device.type != 'cuda':
+            raise ValueError(
+                f"backend='dali_torchvision' runs the loader pipeline on the GPU, the loader device is {str(device)!r}. "
+                "Pass backend_kwargs={'transform_device': 'cpu'} (--transform-backend-kwargs transform_device=cpu) "
+                "to run it on the CPU."
+            )
+        proxy_transform = self.ops.DALIProxyTransform()
+        create_server = functools.partial(
+            self.ops.create_proxy_server,
+            transform,
+            batch_size,
+            device=device,
+            transform_device=resolved['transform_device'],
+            decode_device=resolved['decode_device'],
+            num_threads=resolved['num_threads'] or self.ops.default_loader_num_threads(),
+            seed=resolved['seed'],
+        )
+        return LoaderAdapter(
+            transform=proxy_transform,
+            collate_fn=default_collate,
+            wrap_loader=functools.partial(
+                self.ops.DALIProxyLoader,
+                create_server=create_server,
+                transform=proxy_transform,
+            ),
+        )
+
+
 _BACKENDS: Dict[TransformBackendKind, Type[BaseTransformsBackend]] = {
     TorchvisionBackend.name(): TorchvisionBackend,
+    DaliTorchvisionBackend.name(): DaliTorchvisionBackend,
 }
 
 # Backend argument type of the transform and loader factories: a kind, its name or a created backend.

@@ -477,7 +477,8 @@ group.add_argument('--no-prefetcher', action='store_true', default=False,
 group.add_argument('--transform-backend', default='torchvision', type=str, choices=list_backends(),
                    help='Image transform backend (default: "torchvision")')
 group.add_argument('--transform-backend-kwargs', nargs='*', default={}, action=utils.ParseKwargs,
-                   help='Transform backend config as key=value pairs, see the backend class (default: none)')
+                   help='Transform backend config as key=value pairs, e.g. "transform_device=cpu" for '
+                        'dali_torchvision (GPU by default; also decode_device, num_threads, seed) (default: none)')
 group.add_argument('--output', default='', type=str, metavar='PATH',
                    help='path to output folder (default: none, current dir)')
 group.add_argument('--experiment', default='', type=str, metavar='NAME',

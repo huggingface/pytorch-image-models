@@ -411,8 +411,8 @@ def test_create_loader_applies_the_backend_loader_adapter():
     from timm.data.transform_backends import LoaderAdapter, TorchvisionBackend
 
     class Backend(TorchvisionBackend):
-        def create_loader_adapter(self, transform, batch_size, collate_fn):
-            calls.append(('create_loader_adapter', batch_size))
+        def create_loader_adapter(self, transform, batch_size, collate_fn, device):
+            calls.append(('create_loader_adapter', batch_size, device))
             return LoaderAdapter(
                 transform=lambda x: (transform(x), 'adapted'),
                 collate_fn=lambda batch: [sample[0] for sample in batch],
@@ -430,11 +430,12 @@ def test_create_loader_applies_the_backend_loader_adapter():
         batch_size=2,
         use_prefetcher=False,
         num_workers=0,
+        device=torch.device('cpu'),
         backend=backend,
     )
 
     assert tag == 'wrapped'
-    assert calls == [('create_loader_adapter', 2)]
+    assert calls == [('create_loader_adapter', 2, torch.device('cpu'))]
     assert dataset.transform(Image.new('RGB', (8, 8)))[1] == 'adapted'
     assert loader.collate_fn is not None and loader.batch_size == 2
 
@@ -449,11 +450,23 @@ def test_create_transform_with_a_backend_instance_matches_the_name():
 
 
 def _backend_names():
-    from timm.data.transform_backends import list_backends
+    """Names of the registered backends, the ones that can't run here (library or CUDA missing) are skipped."""
+    from timm.data.transform_backends import TransformBackendKind, get_backend, list_backends
 
-    return list_backends()
+    names = []
+    for name in list_backends():
+        skip_reason = None
+        try:
+            get_backend(name)
+        except ImportError as e:
+            skip_reason = f'backend {name!r} needs {e.name}'
+        if name == TransformBackendKind.DALI_TORCHVISION.value and not torch.cuda.is_available():
+            skip_reason = f'backend {name!r} runs on the GPU by default'
+        names.append(name if skip_reason is None else pytest.param(name, marks=pytest.mark.skip(reason=skip_reason)))
+    return names
 
 
+@pytest.mark.usefixtures('collect_dali_pipelines')
 @pytest.mark.parametrize('backend', _backend_names())
 @pytest.mark.parametrize('is_training', [False, True])
 @pytest.mark.parametrize('use_prefetcher', [False, True])
@@ -470,6 +483,7 @@ def test_create_transform_builds_pipelines_for_each_backend(backend, is_training
     assert out.dtype == (torch.uint8 if use_prefetcher else torch.float32)
 
 
+@pytest.mark.usefixtures('collect_dali_pipelines')
 @pytest.mark.parametrize('backend', _backend_names())
 @pytest.mark.parametrize(
     'kwargs',
@@ -488,25 +502,35 @@ def test_create_transform_builds_pipelines_for_each_backend(backend, is_training
 )
 def test_create_transform_pipeline_variants_for_each_backend(backend, kwargs):
     kwargs = dict(dict(input_size=(3, 16, 16)), **kwargs)
-    transform = create_transform(backend=backend, **kwargs)
+    try:
+        transform = create_transform(backend=backend, **kwargs)
+    except NotImplementedError:
+        # a backend may refuse options it can't do, here auto_augment
+        assert kwargs.get('auto_augment')
+        return
     out = transform(Image.new('RGB', (48, 32), color=(10, 20, 30)))
     assert out.shape == kwargs['input_size']
 
 
+@pytest.mark.usefixtures('collect_dali_pipelines')
 @pytest.mark.parametrize('backend', _backend_names())
 def test_create_transform_separate_returns_three_stages_for_each_backend(backend):
-    primary, secondary, final = create_transform(
-        input_size=(3, 16, 16),
-        is_training=True,
-        auto_augment='rand-m9-mstd0.5',
-        separate=True,
-        backend=backend,
-    )
+    try:
+        primary, secondary, final = create_transform(
+            input_size=(3, 16, 16),
+            is_training=True,
+            auto_augment='rand-m9-mstd0.5',
+            separate=True,
+            backend=backend,
+        )
+    except NotImplementedError:
+        return  # the backend refuses auto_augment
     img = primary(Image.new('RGB', (48, 32)))
     assert img.size == (16, 16)
     assert final(secondary(img)).shape == (3, 16, 16)
 
 
+@pytest.mark.usefixtures('collect_dali_pipelines')
 @pytest.mark.parametrize('backend', _backend_names())
 @pytest.mark.parametrize('is_training', [False, True])
 def test_create_transform_naflex_for_each_backend(backend, is_training):

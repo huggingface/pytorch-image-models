@@ -133,7 +133,8 @@ parser.add_argument('--pin-mem', action='store_true', default=False,
 parser.add_argument('--transform-backend', default='torchvision', type=str, choices=list_backends(),
                     help='Image transform backend (default: "torchvision")')
 parser.add_argument('--transform-backend-kwargs', nargs='*', default={}, action=ParseKwargs,
-                    help='Transform backend config as key=value pairs, see the backend class (default: none)')
+                    help='Transform backend config as key=value pairs, e.g. "transform_device=cpu" for '
+                         'dali_torchvision (GPU by default; also decode_device, num_threads, seed) (default: none)')
 parser.add_argument('--channels-last', action='store_true', default=False,
                     help='Use channels_last memory layout')
 parser.add_argument('--device', default='cuda', type=str,

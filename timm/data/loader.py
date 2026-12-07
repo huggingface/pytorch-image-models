@@ -382,6 +382,8 @@ def create_loader(
     backend.check_supported(
         aug_splits=num_aug_splits > 0,
         scheduled_batching=scheduled_batching,
+        collate_fn=collate_fn is not None,
+        non_rgb_input=channels != 3,
     )
     if scheduled_batching:
         if not is_training:
@@ -429,6 +431,7 @@ def create_loader(
         transforms if scheduled_batching else dataset.transform,
         batch_size,
         collate_fn,
+        device,
     )
     if loader_adapter is not None:
         dataset.transform = loader_adapter.transform

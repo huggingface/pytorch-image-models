@@ -189,6 +189,17 @@ Transform backends:
   (default `'torchvision'`) or a [`BaseTransformsBackend`](#timm.data.BaseTransformsBackend) subclass,
   and `backend_kwargs` with backend-specific config.
 - A backend raises `NotImplementedError` for an enabled option it doesn't support, e.g. `auto_augment` or NaFlex.
+- `'dali_torchvision'` runs the transforms with [NVIDIA DALI](https://github.com/NVIDIA/DALI) (installed separately,
+  developed with DALI 2.4), batched in `create_loader` on the GPU of its `device` (a loader on another device needs
+  `transform_device='cpu'`). DALI decodes the images, so the dataset must be a folder or tar dataset created with
+  `load_bytes=True` (`train.py` and `validate.py` do this), the `torch/`, `hfds/`, `hfids/`, `tfds/` and `wds/`
+  datasets don't support it. Its `backend_kwargs` are `transform_device` (`'gpu'` default or `'cpu'`),
+  `decode_device`, `num_threads` (CPU threads of the loader pipeline, its main throughput setting, by default the CPUs
+  available to the process shared by the local ranks, at most 8) and `seed`. It decodes to RGB and doesn't support
+  `auto_augment`, AugMix, scheduled batch sizes, NaFlex or a custom `collate_fn`: mixup / CutMix work with
+  `use_prefetcher=False` (`--no-prefetcher`), not with the collate function the prefetcher uses for them. The
+  DataLoader workers are started with `fork` whatever the default start method, DALI Proxy can't be passed to
+  `spawn` or `forkserver` workers.
 - `train.py` and `validate.py` select it with `--transform-backend` and `--transform-backend-kwargs key=value ...`.
 
 ### Datasets
