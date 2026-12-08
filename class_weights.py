@@ -6,8 +6,8 @@ sample count) used by train.py `--class-stats`. From the stats train.py derives 
 `--loss-class-weight inv_freq / effective_num` weights (bce, multi-label asl), and the `--loss db` counts.
 `--method` previews the weights a method would produce.
 
-Dataset arguments match train.py. Readers that can enumerate targets without images (hfds, image folder
-and tar) skip image data, streaming readers (hfids, wds, tfds) iterate the whole split.
+Dataset arguments match train.py. All readers request ``columns=('target',)`` (or use metadata-only target
+iterators) so image files and image columns are skipped while enumerating the split.
 
 Example:
   python class_weights.py --dataset hfds/timm/plant-pathology-2021 --split train \\
@@ -20,10 +20,12 @@ import argparse
 import json
 import logging
 from itertools import islice
+from numbers import Integral
 
+import numpy as np
 import torch
 
-from timm.data import MultiLabelTarget, create_dataset
+from timm.data import MultiLabelTarget, create_dataset, dataset_info_from_dataset
 from timm.loss import CLASS_WEIGHT_METHOD_KINDS, CLASS_WEIGHT_METHODS, compute_class_weights
 from timm.utils import setup_default_logging
 
@@ -42,6 +44,9 @@ parser.add_argument('--num-classes', type=int, default=None, metavar='N',
                     help='Number of classes, required for multilabel, else inferred from the dataset')
 parser.add_argument('--class-map', default='', type=str, metavar='FILENAME',
                     help='path to class to idx mapping file (default: "")')
+parser.add_argument('--dataset-info', default=None, type=str, metavar='FILENAME',
+                    help='path to dataset info file (.json, .yaml, or HF README.md) specifying label names '
+                         'and descriptions (jsonl datasets; overrides dataset root sidecar, default: None)')
 parser.add_argument('--input-key', default=None, type=str,
                     help='Dataset key for input images.')
 parser.add_argument('--target-key', default=None, type=str,
@@ -73,16 +78,18 @@ def iter_targets(dataset):
     if reader is not None and hasattr(reader, 'iter_targets'):
         yield from reader.iter_targets()
         return
-    if reader is not None and isinstance(getattr(reader, 'targets', None), (list, tuple)):
+    if reader is not None and isinstance(getattr(reader, 'targets', None), (list, tuple, np.ndarray)):
         yield from reader.targets  # image in tar
         return
-    if reader is not None and isinstance(getattr(reader, 'samples', None), (list, tuple)):
+    if reader is not None and isinstance(getattr(reader, 'samples', None), (list, tuple, np.ndarray)):
         for sample in reader.samples:  # image folder / tar, (path or tarinfo, target)
             yield sample[1]
         return
     if reader is None and getattr(dataset, 'targets', None) is not None:
-        yield from dataset.targets  # torchvision
-        return
+        raw_targets = dataset.targets
+        if getattr(raw_targets, 'ndim', 1) <= 1:
+            yield from raw_targets  # torchvision
+            return
 
     source = reader if reader is not None else dataset
     if isinstance(dataset, torch.utils.data.IterableDataset) or not hasattr(source, '__getitem__'):
@@ -90,9 +97,13 @@ def iter_targets(dataset):
     else:
         items = (source[i] for i in range(len(source)))
     for item in items:
-        if hasattr(item[0], 'close'):
-            item[0].close()
-        yield item[1]
+        if isinstance(item, dict):
+            image, target = item.get('input'), item['target']
+        else:
+            image, target = item[:2]
+        if hasattr(image, 'close'):
+            image.close()
+        yield target
 
 
 def main():
@@ -101,6 +112,8 @@ def main():
     multi_label = args.task == 'multilabel'
     if multi_label and (args.num_classes is None or args.num_classes <= 0):
         parser.error('--task multilabel requires a positive --num-classes.')
+    if args.num_classes is not None and args.num_classes <= 0:
+        parser.error('--num-classes must be positive.')
     if not multi_label and args.target_format == 'multihot':
         parser.error('--target-format multihot requires --task multilabel.')
 
@@ -109,15 +122,24 @@ def main():
         root=args.data_dir,
         split=args.split,
         class_map=args.class_map,
+        dataset_info=args.dataset_info or None,
         download=args.dataset_download,
         input_key=args.input_key,
         target_key=args.target_key,
         target_format=args.target_format,
         trust_remote_code=args.dataset_trust_remote_code,
+        columns=('target',),
     )
     reader = getattr(dataset, 'reader', None)
     class_to_idx = getattr(reader, 'class_to_idx', None) or getattr(dataset, 'class_to_idx', None) or {}
-    num_classes = args.num_classes or len(class_to_idx)
+    if args.num_classes is not None:
+        num_classes = args.num_classes
+    else:
+        mapped_indices = [
+            int(i) for i in class_to_idx.values()
+            if isinstance(i, Integral) and not isinstance(i, bool) and i >= 0
+        ]
+        num_classes = max(mapped_indices) + 1 if mapped_indices else 0
     if not num_classes:
         parser.error('Could not infer the number of classes from the dataset, pass --num-classes.')
 
@@ -137,9 +159,11 @@ def main():
         raise RuntimeError('No samples found in the dataset split.')
 
     names = [None] * num_classes
-    for name, index in class_to_idx.items():
-        if isinstance(index, int) and 0 <= index < num_classes:
-            names[index] = name
+    label_info = dataset_info_from_dataset(dataset, num_classes=None)
+    if label_info is not None:
+        for index in label_info.label_indices():
+            if 0 <= index < num_classes:
+                names[index] = label_info.index_to_label_name(index)
     zero = [names[i] if names[i] is not None else i for i in range(num_classes) if counts[i] == 0]
     _logger.info(
         f'Counted {num_samples} samples, {num_classes} classes, '
