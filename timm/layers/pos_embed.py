@@ -74,16 +74,17 @@ def resample_abs_pos_embed_nhwc(
         antialias: bool = True,
         verbose: bool = False,
 ):
-    if not is_exporting() and new_size[0] == posemb.shape[-3] and new_size[1] == posemb.shape[-2]:
+    old_size = posemb.shape[-3:-1]
+    if not is_exporting() and new_size[0] == old_size[0] and new_size[1] == old_size[1]:
         return posemb
 
     orig_dtype = posemb.dtype
     posemb = posemb.float()
-    posemb = posemb.reshape(1, posemb.shape[-3], posemb.shape[-2], posemb.shape[-1]).permute(0, 3, 1, 2)
+    posemb = posemb.reshape(1, old_size[0], old_size[1], posemb.shape[-1]).permute(0, 3, 1, 2)
     posemb = F.interpolate(posemb, size=new_size, mode=interpolation, antialias=antialias)
     posemb = posemb.permute(0, 2, 3, 1).to(orig_dtype)
 
     if not torch.jit.is_scripting() and verbose:
-        _logger.info(f'Resized position embedding: {posemb.shape[-3:-1]} to {new_size}.')
+        _logger.info(f'Resized position embedding: {old_size} to {new_size}.')
 
     return posemb
