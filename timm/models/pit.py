@@ -20,7 +20,13 @@ import torch
 from torch import nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import trunc_normal_, to_2tuple, calculate_drop_path_rates, get_device_dtype
+from timm.layers import (
+    trunc_normal_,
+    to_2tuple,
+    calculate_drop_path_rates,
+    get_device_dtype,
+    resample_abs_pos_embed_nhwc,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._registry import register_model, generate_default_cfgs
@@ -400,10 +406,14 @@ def checkpoint_filter_fn(state_dict, model):
     out_dict = {}
     p_blocks = re.compile(r'pools\.(\d)\.')
     for k, v in state_dict.items():
-        # FIXME need to update resize for PiT impl
-        # if k == 'pos_embed' and v.shape != model.pos_embed.shape:
-        #     # To resize pos embedding when using model at different size from pretrained weights
-        #     v = resize_pos_embed(v, model.pos_embed)
+        if k == 'pos_embed' and v.shape != model.pos_embed.shape:
+            # To resize pos embedding when using model at different size from pretrained weights.
+            # PiT keeps it as an NCHW grid, the resample helper works on NHWC.
+            v = resample_abs_pos_embed_nhwc(
+                v.permute(0, 2, 3, 1),
+                new_size=model.pos_embed.shape[-2:],
+                verbose=True,
+            ).permute(0, 3, 1, 2)
         k = p_blocks.sub(lambda exp: f'transformers.{int(exp.group(1)) + 1}.pool.', k)
         out_dict[k] = v
     return out_dict
