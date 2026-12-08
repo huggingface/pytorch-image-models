@@ -439,6 +439,27 @@ def test_nest_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
     assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
 
 
+def test_pit_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
+    # fine-tuning at a higher resolution resamples the NCHW position embedding grid
+    import timm
+
+    src_model = timm.create_model('pit_ti_224', pretrained=False)
+    checkpoint_path = tmp_path / 'pit.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    dst_model = timm.create_model(
+        'pit_ti_224',
+        pretrained=True,
+        img_size=288,
+        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
+    )
+
+    assert src_model.pos_embed.shape[-2:] == (27, 27)
+    assert dst_model.pos_embed.shape[-2:] == (35, 35)
+    assert torch.equal(dst_model.patch_embed.conv.weight, src_model.patch_embed.conv.weight)
+    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
