@@ -12,6 +12,31 @@
 
 ## What's New
 
+## December 8, 2026
+
+* Security fixes:
+  * Strip reserved factory/loader keys from `config.json: model_args` on load and export, and ignore foreign weight-source fields in model
+  configs (GHSA-567q-5wh7-frpr, GHSA-2r6j-43q4-r5hx).
+  * Validate `input_size` / `img_size` across model and data configs and harden `exp_name` path construction in training scripts
+  (GHSA-xx6r-cmx3-4j8x).
+  * Remove silent `weights_only=False` fallback when loading URL pretrained weights by unifying on `download_cached_file()` + `_torch_load(...,
+  weights_only=True)`.
+  * Validate shard filenames read from WebDataset `_info.json` metadata (reject absolute/drive paths, traversal, URL schemes, and unsafe
+  characters on remote/`pipe:` roots).
+* Add EMO / EMOv2 and TinyNeXt models with native timm Hub weights. Thanks [Ryan Hou](https://github.com/brianhou0208).
+* Model & layer fixes:
+  * Fix `count_include_pad=False` in `avg_pool2d_same` / `AvgPool2dSame`, HGNetV2 B0–B3 stem max-pool padding (`-inf`), and eval-mode autograd
+  with cached attention biases (EfficientFormer/v2, EfficientViT-MSRA, LeViT, TinyViT).
+  * Resize position embeddings on checkpoint load for NesT and PiT, and skip unused queries in `AttentionPool2d` / `RotAttentionPool2d` token
+  pooling.
+* Data & training fixes:
+  * `ModelEmaV3` resolves device placement per update and creates stochastic rounding generators lazily per device.
+  * Share `FastCollateMixup.mixup_enabled` across persistent DataLoader workers, fix Pillow 13 `posterize` crash at 0 bits, validate splits for
+  boolean-train torchvision and folder datasets, and use loader mean/std for distillation teachers.
+  * Add `--input-img-mode` and grayscale decoding to `inference.py`, pass `--seed` to NaFlex loaders, fix NaFlex epoch/mixup-off in
+  `legacy_train.py`, and use `time.perf_counter()` for script interval timing.
+* Release 1.0.32.
+
 ## November 3, 2026
 
 * `reset_classifier()` and checkpoint reconstruction: fixes across ViT, EVA, BEiT, NaFlexViT, RepViT and iFormer
