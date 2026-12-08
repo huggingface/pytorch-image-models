@@ -11,22 +11,18 @@ Modifications for timm by / Copyright 2020 Ross Wightman
 # Copyright 2021-present NAVER Corp.
 # Apache License v2.0
 
+import logging
 import math
 import re
 from functools import partial
 from typing import List, Optional, Sequence, Tuple, Union, Type, Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import (
-    trunc_normal_,
-    to_2tuple,
-    calculate_drop_path_rates,
-    get_device_dtype,
-    resample_abs_pos_embed_nhwc,
-)
+from timm.layers import trunc_normal_, to_2tuple, calculate_drop_path_rates, get_device_dtype
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._registry import register_model, generate_default_cfgs
@@ -34,6 +30,8 @@ from .vision_transformer import Block
 
 
 __all__ = ['PoolingVisionTransformer']  # model_registry will add each entrypoint fn to this
+
+_logger = logging.getLogger(__name__)
 
 
 class SequentialTuple(nn.Sequential):
@@ -406,14 +404,17 @@ def checkpoint_filter_fn(state_dict, model):
     out_dict = {}
     p_blocks = re.compile(r'pools\.(\d)\.')
     for k, v in state_dict.items():
-        if k == 'pos_embed' and v.shape != model.pos_embed.shape:
-            # To resize pos embedding when using model at different size from pretrained weights.
-            # PiT keeps it as an NCHW grid, the resample helper works on NHWC.
-            v = resample_abs_pos_embed_nhwc(
-                v.permute(0, 2, 3, 1),
-                new_size=model.pos_embed.shape[-2:],
-                verbose=True,
-            ).permute(0, 3, 1, 2)
+        if k == 'pos_embed' and v.shape[-2:] != model.pos_embed.shape[-2:]:
+            # To resize pos embedding when using model at different size from pretrained weights
+            old_size = tuple(v.shape[-2:])
+            new_size = tuple(model.pos_embed.shape[-2:])
+            v = F.interpolate(
+                v.float(),
+                size=new_size,
+                mode='bicubic',
+                antialias=True,
+            ).to(v.dtype)
+            _logger.info(f'Resized position embedding: {old_size} to {new_size}.')
         k = p_blocks.sub(lambda exp: f'transformers.{int(exp.group(1)) + 1}.pool.', k)
         out_dict[k] = v
     return out_dict
