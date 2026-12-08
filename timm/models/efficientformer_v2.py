@@ -149,6 +149,7 @@ class Attention2d(torch.nn.Module):
         self.key_dim = key_dim
 
         resolution = to_2tuple(resolution)
+        self.stride = stride
         if stride is not None:
             self.stride_conv = ConvNorm(dim, dim, kernel_size=3, stride=stride, groups=dim, **dd)
             # Restore the residual grid exactly, including when a strided dimension rounded up.
@@ -221,6 +222,27 @@ class Attention2d(torch.nn.Module):
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
         self._init_buffers()
+
+    @torch.no_grad()
+    def set_resolution(self, resolution: Tuple[int, int]) -> None:
+        """Resize the attention biases and regenerate the bias index for a new input resolution.
+
+        Args:
+            resolution: New input feature resolution.
+        """
+        if self.stride is not None:
+            self.upsample.size = resolution
+            resolution = _strided_size(resolution, self.stride)
+        if resolution == self.resolution:
+            return
+        self.attention_biases = nn.Parameter(
+            _resize_attention_bias(self.attention_biases, self.resolution, resolution),
+            requires_grad=self.attention_biases.requires_grad,
+        )
+        self.resolution = resolution
+        self.N = self.resolution[0] * self.resolution[1]
+        self.attention_bias_idxs = self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
+        self.attention_bias_cache = {}
 
     def get_attention_biases(self, device: torch.device) -> torch.Tensor:
         if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
@@ -372,6 +394,26 @@ class Attention2dDownsample(torch.nn.Module):
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
         self._init_buffers()
+
+    @torch.no_grad()
+    def set_resolution(self, resolution: Tuple[int, int]) -> None:
+        """Resize the attention biases and regenerate the bias index for a new input resolution.
+
+        Args:
+            resolution: New input feature resolution.
+        """
+        if resolution == self.resolution:
+            return
+        self.attention_biases = nn.Parameter(
+            _resize_attention_bias(self.attention_biases, self.resolution, resolution),
+            requires_grad=self.attention_biases.requires_grad,
+        )
+        self.resolution = resolution
+        self.resolution2 = _strided_size(self.resolution, 2)
+        self.N = self.resolution[0] * self.resolution[1]
+        self.N2 = self.resolution2[0] * self.resolution2[1]
+        self.attention_bias_idxs = self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
+        self.attention_bias_cache = {}
 
     def get_attention_biases(self, device: torch.device) -> torch.Tensor:
         if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
@@ -785,11 +827,9 @@ class EfficientFormerV2(nn.Module):
             for j, block in enumerate(stage.blocks):
                 attn = block.token_mixer
                 if attn is not None:
-                    stride = attn.stride_conv.conv.stride[0] if attn.stride_conv is not None else 1
-                    yield f'stages.{i}.blocks.{j}.token_mixer', attn, size, _strided_size(size, stride)
+                    yield f'stages.{i}.blocks.{j}.token_mixer', attn, size, _strided_size(size, attn.stride or 1)
 
     @torch.jit.ignore
-    @torch.no_grad()
     def set_input_size(self, img_size: Optional[Union[int, Tuple[int, int]]] = None) -> None:
         """Resize the model to a fixed input resolution before fine-tuning or inference.
 
@@ -801,22 +841,8 @@ class EfficientFormerV2(nn.Module):
         if img_size is None:
             return
         img_size = _spatial_size(img_size)
-        for _, attn, input_grid, bias_grid in self._attention_grids(img_size):
-            if isinstance(attn, Attention2d) and attn.upsample is not None:
-                attn.upsample.size = input_grid
-            if attn.resolution == bias_grid:
-                continue
-            attn.attention_biases = nn.Parameter(
-                _resize_attention_bias(attn.attention_biases, attn.resolution, bias_grid),
-                requires_grad=attn.attention_biases.requires_grad,
-            )
-            attn.resolution = bias_grid
-            attn.N = math.prod(bias_grid)
-            if isinstance(attn, Attention2dDownsample):
-                attn.resolution2 = _strided_size(bias_grid, 2)
-                attn.N2 = math.prod(attn.resolution2)
-            attn.attention_bias_idxs = attn._compute_attention_bias_idxs(device=attn.attention_bias_idxs.device)
-            attn.attention_bias_cache.clear()
+        for _, attn, input_grid, _ in self._attention_grids(img_size):
+            attn.set_resolution(input_grid)
         update_model_input_size(self, img_size)
 
     @torch.jit.ignore
@@ -985,23 +1011,29 @@ default_cfgs = generate_default_cfgs({
 
 def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: EfficientFormerV2) -> Dict[str, torch.Tensor]:
     """Resize each head's table of absolute spatial offsets using the source checkpoint geometry."""
-    source_size = model.pretrained_model_args.get('img_size', model.pretrained_cfg['input_size'][-2:])
-    out = dict(state_dict)
-    for name, attn, _, source_grid in model._attention_grids(to_2tuple(source_size)):
-        key = f'{name}.attention_biases'
-        if key not in out:
-            continue
-        bias = out[key]
-        if math.prod(source_grid) != bias.shape[1]:
-            # A bare checkpoint can lack size metadata. Keep directly loadable weights intact.
-            if bias.shape == attn.attention_biases.shape:
-                continue
-            raise ValueError(
-                f'{key} has {bias.shape[1]} offsets, but checkpoint input size {source_size} gives grid '
-                f'{source_grid}. Set pretrained_cfg_overlay["input_size"] to the source (C, H, W).'
-            )
-        if source_grid != attn.resolution:
-            out[key] = _resize_attention_bias(bias, source_grid, attn.resolution)
+    out = {k: v for k, v in state_dict.items() if not k.endswith('.attention_bias_idxs')}
+    # A directly constructed model carries no source metadata, assume the default training size.
+    source_size = getattr(model, 'pretrained_model_args', {}).get('img_size')
+    if source_size is None:
+        source_size = getattr(model, 'pretrained_cfg', {}).get('input_size', (3, 224, 224))[-2:]
+    entries = [
+        (f'{name}.attention_biases', attn, source_grid, out[f'{name}.attention_biases'])
+        for name, attn, _, source_grid in model._attention_grids(to_2tuple(source_size))
+        if f'{name}.attention_biases' in out
+    ]
+    # Flattened table lengths can coincide across grids (7 x 28 vs 14 x 14), so the source size must account
+    # for every table before any is resampled. Otherwise only a directly loadable checkpoint is accepted.
+    if all(math.prod(source_grid) == bias.shape[1] for _, _, source_grid, bias in entries):
+        for key, attn, source_grid, bias in entries:
+            if source_grid != attn.resolution:
+                out[key] = _resize_attention_bias(bias, source_grid, attn.resolution)
+    elif not all(bias.shape == attn.attention_biases.shape for _, attn, _, bias in entries):
+        key, _, source_grid, bias = next(e for e in entries if math.prod(e[2]) != e[3].shape[1])
+        raise ValueError(
+            f'{key} has {bias.shape[1]} offsets, but checkpoint input size {tuple(source_size)} gives grid '
+            f'{source_grid}. Set the source (C, H, W) with pretrained_cfg_overlay["input_size"], or with '
+            f'model.pretrained_cfg["input_size"] for a directly constructed model.'
+        )
     return out
 
 

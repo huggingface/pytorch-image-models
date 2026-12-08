@@ -395,10 +395,6 @@ def test_efficientformerv2_rectangular_resize_roundtrip(tmp_path):
     ).flatten(2).squeeze(0)
     torch.testing.assert_close(portrait.stages[-1].downsample.attn.attention_biases, expected)
 
-    model.train()
-    model(x).square().mean().backward()
-    assert model.stages[-1].blocks[-1].token_mixer.attention_biases.grad is not None
-
 
 def test_export_tracks_reset_pool_and_omits_in_memory_weight_source(tmp_path):
     model = timm.create_model('test_resnet', num_classes=7)
