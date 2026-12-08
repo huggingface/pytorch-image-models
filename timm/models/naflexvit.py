@@ -335,13 +335,22 @@ def get_block_fn(
     )
 
     if use_eva_features:
-        # EvaBlock only supports 'eva' (zero k_bias) and 'rope' (standard QKV bias); promote 'standard' -> 'rope'
-        attn_type = 'rope' if cfg.attn_type == 'standard' else cfg.attn_type
-
         num_prefix_tokens = (1 if cfg.class_token else 0) + cfg.reg_tokens
         num_kv_heads = cfg.num_kv_heads
-        if num_kv_heads is not None and not isinstance(num_kv_heads, int):
-            num_kv_heads = num_kv_heads[block_idx]
+        has_gqa = False
+        if num_kv_heads is not None:
+            kv_heads_all = (num_kv_heads,) if isinstance(num_kv_heads, int) else num_kv_heads
+            has_gqa = any(h < cfg.num_heads for h in kv_heads_all)
+            if not isinstance(num_kv_heads, int):
+                num_kv_heads = num_kv_heads[block_idx]
+
+        # Historical EvaBlock checkpoint compatibility: without RoPE, EvaBlock fell through to
+        # EvaAttention (separate q_bias / v_bias, zero k_bias) for attn_type='standard' (including
+        # full-head num_kv_heads == num_heads). Promote to 'rope' when RoPE is enabled or when any
+        # block uses GQA (num_kv_heads < num_heads, keeping the bias layout uniform across blocks).
+        attn_type = cfg.attn_type
+        if attn_type == 'standard':
+            attn_type = 'rope' if (cfg.rope_type not in ('', 'none') or has_gqa) else 'eva'
         attn_layer = get_self_attn(
             attn_type=attn_type,
             attn_layer=cfg.attn_layer,
@@ -1252,7 +1261,9 @@ class NaFlexVit(nn.Module):
         if cfg.rope_type == 'mixed' and cfg.num_kv_heads is not None:
             kv_heads_list = (cfg.num_kv_heads,) if isinstance(cfg.num_kv_heads, int) else cfg.num_kv_heads
             if any(h < cfg.num_heads for h in kv_heads_list):
-                raise ValueError("rope_type='mixed' does not support grouped-query attention (num_kv_heads < num_heads).")
+                raise ValueError(
+                    "rope_type='mixed' does not support grouped-query attention (num_kv_heads < num_heads)."
+                )
 
         # Resolve layer implementations
         norm_layer = get_norm_layer(cfg.norm_layer) or LayerNorm
@@ -1445,7 +1456,11 @@ class NaFlexVit(nn.Module):
                 act_layer=act_layer,
                 **dd,
             )
-            if cfg.attn_backend is not None and self.attn_backend in ('eager', 'sdpa') and hasattr(self.attn_pool, 'fused_attn'):
+            if (
+                cfg.attn_backend is not None
+                and self.attn_backend in ('eager', 'sdpa')
+                and hasattr(self.attn_pool, 'fused_attn')
+            ):
                 self.attn_pool.fused_attn = self.attn_backend != 'eager'
         else:
             self.attn_pool = None
@@ -2291,8 +2306,8 @@ def checkpoint_filter_fn(state_dict: Dict[str, Any], model: NaFlexVit) -> Dict[s
         # Convert patch_embed.X to embeds.patch_embed.X
         elif k.startswith('patch_embed.'):
             suffix = k[12:]
-            if suffix == 'proj.weight':
-                v = v.permute(0, 2, 3, 1).flatten(1)
+            if suffix == 'proj.weight' and v.ndim == 4 and model.embeds.is_linear:
+                v = v.permute(0, 2, 3, 1).flatten(1) if model.embeds.channels_last else v.flatten(1)
             new_key = 'embeds.' + suffix
             out_dict[new_key] = v
         else:

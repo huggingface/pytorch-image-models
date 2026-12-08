@@ -1581,7 +1581,9 @@ def test_naflexvit_attn_backends_match_sdpa(cfg_name, backend):
         pytest.skip('torch varlen attention not available')
     if backend == 'flex' and not has_flex:
         pytest.skip('torch flex attention not available')
-    base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='', **_NAFLEX_ATTN_BACKEND_CFGS[cfg_name])
+    base = dict(
+        patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='', **_NAFLEX_ATTN_BACKEND_CFGS[cfg_name]
+    )
     torch.manual_seed(0)
     ref_model = NaFlexVit(cfg=NaFlexVitCfg(**base), num_classes=0).cuda().eval()
     model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend=backend), num_classes=0).cuda().eval()
@@ -1602,7 +1604,12 @@ def test_naflexvit_attn_backends_match_sdpa(cfg_name, backend):
     for a, e in zip(actual_int['image_intermediates'], expected_int['image_intermediates']):
         pv = inputs['patch_valid']
         torch.testing.assert_close(a.float()[pv], e[pv], atol=atol, rtol=0)
-    torch.testing.assert_close(actual_int['image_features'].float()[valid], expected_int['image_features'][valid], atol=atol, rtol=0)
+    torch.testing.assert_close(
+        actual_int['image_features'].float()[valid],
+        expected_int['image_features'][valid],
+        atol=atol,
+        rtol=0,
+    )
 
 
 @pytest.mark.base
@@ -1668,7 +1675,10 @@ def test_naflexvit_attn_layer_toggle_and_validation():
     x = torch.randn(2, 3, 64, 64)
     for extra, legacy_cls in [
         (dict(), Attention),
-        (dict(swiglu_mlp=True), AttentionRope),
+        (dict(swiglu_mlp=True), EvaAttention),
+        (dict(num_kv_heads=4), EvaAttention),
+        (dict(num_kv_heads=(4, 4)), EvaAttention),
+        (dict(qkv_fused=False, num_kv_heads=(4, 2)), AttentionRope),
         (dict(rope_type='axial', pos_embed='none', qkv_fused=False, num_kv_heads=2), AttentionRope),
         (dict(attn_type='eva', qkv_fused=True), EvaAttention),
     ]:
@@ -1678,7 +1688,12 @@ def test_naflexvit_attn_layer_toggle_and_validation():
         m_legacy = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_layer='legacy'), num_classes=0).eval()
         assert isinstance(m_flex.blocks[0].attn, AttentionFlex)
         assert isinstance(m_legacy.blocks[0].attn, legacy_cls)
+        if legacy_cls is EvaAttention:
+            assert 'blocks.0.attn.q_bias' in m_flex.state_dict()
+            assert 'blocks.0.attn.v_bias' in m_flex.state_dict()
+            assert 'blocks.0.attn.qkv.bias' not in m_flex.state_dict()
         m_legacy.load_state_dict(m_flex.state_dict(), strict=True)
+        m_flex.load_state_dict(m_legacy.state_dict(), strict=True)
         with torch.no_grad():
             y_flex = m_flex.forward_features(x)
             y_legacy = m_legacy.forward_features(x)

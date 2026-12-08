@@ -4,7 +4,7 @@ Covers standard MHA, RoPE, EVA (zero k_bias), GQA, and MQA with explicit backend
  * 'eager'  - softmax(q @ k^T * scale) @ v, works on PyTorch 1.13+ and for attention map extraction (hooks / FX)
  * 'sdpa'   - F.scaled_dot_product_attention w/ optional dense mask (and native enable_gqa on PyTorch >= 2.5)
  * 'varlen' - packed (unpadded) tokens w/ torch.nn.attention.varlen.varlen_attn (attn_mask is VarlenMeta)
- * 'flex'   - torch.nn.attention.flex_attention (attn_mask is BlockMask)
+ * 'flex'   - torch.nn.attention.flex_attention (attn_mask is BlockMask, PyTorch >= 2.6)
 
 For 'varlen' and 'flex', unmasked (None) or dense Tensor masks fall through to SDPA (e.g. standard 2D image inputs
 or CPU / fp32 eval fallback). Passing a mismatched structured mask raises TypeError.
@@ -65,8 +65,9 @@ if has_sdpa:
 
 try:
     from torch.nn.attention.varlen import varlen_attn
-    has_varlen = True
-    has_varlen_gqa = 'enable_gqa' in inspect.signature(varlen_attn).parameters
+    _varlen_params = inspect.signature(varlen_attn).parameters
+    has_varlen = 'scale' in _varlen_params and 'window_size' in _varlen_params
+    has_varlen_gqa = has_varlen and 'enable_gqa' in _varlen_params
 except ImportError:
     varlen_attn = None
     has_varlen = False
@@ -142,7 +143,8 @@ def build_flex_padding_mask(
     Leading prefix tokens are handled via index offset inside `mask_mod` rather than `torch.cat` / `F.pad`,
     which avoids an Inductor lowering failure (`BLOCK_N != XBLOCK`) when `torch.compile` inlines a computed
     `cat` buffer into the `flex_attention` template.
-    NOTE: If `valid` itself comes from a compiled upstream op such as `patch_drop`'s `gather`, verify
+    NOTE: Requires PyTorch >= 2.6 (2.5.x rounds sequence lengths up to BLOCK_SIZE before invoking `mask_mod`).
+    If `valid` itself comes from a compiled upstream op such as `patch_drop`'s `gather`, verify
     `torch.compile` compatibility across PyTorch versions (currently tested clean on PyTorch 2.15).
     """
     assert has_flex
@@ -208,9 +210,12 @@ def resolve_attn_backend(backend: Optional[str] = None) -> str:
     if backend == 'sdpa' and not has_sdpa:
         raise RuntimeError("attn_backend='sdpa' requires PyTorch >= 2.0 (F.scaled_dot_product_attention).")
     if backend == 'varlen' and not has_varlen:
-        raise RuntimeError("attn_backend='varlen' requires torch.nn.attention.varlen (a newer PyTorch).")
+        raise RuntimeError(
+            "attn_backend='varlen' requires torch.nn.attention.varlen.varlen_attn with "
+            "'scale' and 'window_size' support (PyTorch >= 2.11)."
+        )
     if backend == 'flex' and not has_flex:
-        raise RuntimeError("attn_backend='flex' requires torch.nn.attention.flex_attention (PyTorch >= 2.5).")
+        raise RuntimeError("attn_backend='flex' requires torch.nn.attention.flex_attention (PyTorch >= 2.6).")
     return backend
 
 
