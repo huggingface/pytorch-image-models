@@ -1,0 +1,427 @@
+# Datasets and Readers
+
+`timm` separates **dataset wrappers** (`ImageDataset` for map-style random access, `IterableImageDataset` for streaming)
+from **readers** that know how to locate images and decode targets from folders, tar archives, JSONL manifests,
+Hugging Face Datasets, WebDataset shards, or TensorFlow Datasets. All of them are instantiated through
+[`create_dataset`](reference/data#timm.data.create_dataset) (or `--dataset` in `train.py`, `validate.py`,
+`class_weights.py`, and `inference.py`).
+
+For transforms, loaders, Mixup / CutMix, and NaFlex variable-resolution batching, see the
+[data reference](reference/data).
+
+## Overview
+
+`create_dataset(name, root=..., split=...)` dispatches on the prefix of `name`. Only the prefix (before `/`) is
+case-insensitive; the remainder preserves case for Hugging Face / TFDS names and local paths (except `torch/`).
+
+| `name` | Dataset class | Storage / Source | Multi-label | Split slicing | Extra dependency |
+|---|---|---|---|---|---|
+| `''` (empty) | `ImageDataset` | Class subfolders or `.tar` archive | No | No | — |
+| `jsonl` / `jsonl/<file>` | `ImageDataset` | Local images + `.jsonl` / `.jsonl.gz` manifest | Yes | No | — |
+| `hfds/<name>` | `ImageDataset` | Hugging Face Hub dataset or local folder | Yes | Yes | `datasets` |
+| `hfids/<name>` | `IterableImageDataset` | Hugging Face streaming / prepared dataset | Yes | Yes | `datasets` |
+| `wds/` / `wds/<name>` | `IterableImageDataset` | WebDataset tar shards (`_info.json` or brace expr) | Yes | No | `webdataset` |
+| `tfds/<name>` | `IterableImageDataset` | TensorFlow Datasets | Yes | Yes | `tensorflow`, `tensorflow-datasets` |
+| `torch/<name>` | `TorchvisionDataset` | Built-in `torchvision.datasets` | No | No | `torchvision` |
+
+### Map-style vs. iterable datasets
+
+- **Map-style (`ImageDataset`)**: supports `__len__` and random indexing (`__getitem__`), works with PyTorch
+  `DistributedSampler`, repeated augmentation (`--aug-repeats`), and `--naflex-loader`. Decode errors (`IOError` /
+  `OSError`) retry up to `TIMM_DATASET_MAX_RETRIES` (default `10`) consecutive samples with a warning before raising.
+- **Iterable (`IterableImageDataset`)**: streams shards across distributed ranks and loader workers. Pass
+  `is_training`, `batch_size`, `seed`, `repeats`, and (when the reader cannot infer length) `num_samples`. Call
+  `dataset.set_epoch(epoch)` every epoch to reshuffle deterministically across workers, and `dataset.set_loader_cfg(num_workers=...)`
+  before iterating when constructing loaders manually (`create_loader` does this automatically).
+
+### Split names and synonyms
+
+Local readers (`''`, `jsonl`, `torch/image_folder`) recognize standard synonyms when resolving split directories or
+files:
+
+- **Train:** `train`, `training`
+- **Eval:** `val`, `valid`, `validation`, `eval`, `evaluation`
+- **Test** (`jsonl`): `test`, `testing`
+
+Slice/join split notation (`train[:10%]`, `train[:5000]`, `train+val`) is supported by `hfds` and `tfds` (and `hfids`
+only with `download=True` and explicit `num_samples`, not in streaming mode). Passing a slice or join expression to a
+folder, `jsonl`, or boolean-train `torch/` dataset raises a `ValueError` unless a literal directory or manifest with
+that exact name exists.
+
+---
+
+## Local Folder and Tar Readers (`''`)
+
+Leaving `name=''` (the default for `--dataset`) selects `ReaderImageFolder` for directories and `ReaderImageInTar`
+when `root` is a `.tar` file.
+
+### Folder layout (`ReaderImageFolder`)
+
+```text
+/data/imagenet/
+├── train/
+│   ├── n01440764/
+│   │   └── n01440764_10026.JPEG
+│   └── n01443537/
+│       └── ...
+└── val/
+    ├── n01440764/
+    └── ...
+```
+
+- With `search_split=True` (default), `create_dataset('', root='/data/imagenet', split='validation')` descends into
+  `validation/` (or synonym `val/`, `valid/`, `eval/`, `evaluation/`) if present; otherwise it scans `root` directly.
+- Folders are walked recursively (`followlinks=True`) and the **leaf folder name** is used as the class name, sorted
+  with `natural_key` (`class1`, `class2`, `class10`).
+- Default image extensions are `.png`, `.jpg`, `.jpeg` (case-insensitive). Extend them globally with
+  `timm.data.add_img_extensions(['.webp', '.tif'])` or per reader with `input_key='.jpg;.png'`.
+- **Nuance with `class_map`:** unlike `hfds`, `wds`, and `jsonl`, `ReaderImageFolder` and `ReaderImageInTar` **filter**
+  the dataset to classes present in `class_map` — images whose folder name is absent from `class_map` are dropped
+  rather than raising `KeyError`.
+
+### Tar archives (`ReaderImageInTar`)
+
+Passing a `.tar` file as `root` selects `ReaderImageInTar` automatically. Instantiated directly, `ReaderImageInTar`
+also supports a directory of per-class `.tar` files or a tar-of-tars (up to two levels).
+
+- For archives larger than 10 GB (`cache_tarinfo=None`), tar index metadata is cached next to the archive as
+  `_<name>_tarinfos.pickle` and loaded through a restricted unpickler that only allows `tarfile.TarInfo`.
+- Both folder and tar readers yield single integer class indices only; use `jsonl`, `hfds`, or `wds` for multi-label
+  or soft targets.
+
+---
+
+## JSONL Metadata Reader (`jsonl`)
+
+`ReaderImageJsonl` reads local images paired with a JSON Lines manifest (`.jsonl` or gzip-compressed `.jsonl.gz`). It
+is compatible with Hugging Face ImageFolder `metadata.jsonl` files without requiring `datasets` or rebuilding an Arrow
+cache — making it well-suited for flat validation folders, local multi-label datasets, k-fold splits over a shared
+image pool, and iterative pseudo-labeling.
+
+```bash
+# Train & validate using <data-dir>/train/metadata.jsonl + <data-dir>/val/metadata.jsonl
+# (or train.jsonl + val.jsonl, or a single metadata.jsonl with a "split" field)
+python train.py --dataset jsonl --data-dir /data/my_dataset --model resnet50 --pretrained
+
+# Multi-label with a specific manifest file and target column
+python train.py --dataset jsonl/pseudo_r2.jsonl.gz --data-dir /data/my_dataset \
+  --task multilabel --target-key labels --num-classes 6 --model resnet50 --pretrained
+```
+
+### Supported layouts and resolution order
+
+Invoked as `jsonl`, `jsonl/`, or `jsonl/<manifest>` (case-insensitive prefix; `<manifest>` preserves case):
+
+1. **Per-split subdirectories (HF ImageFolder layout):**
+   `<root>/<split>/metadata.jsonl(.gz)` (or `<root>/<split>/<manifest>`).
+   `file_name` paths are **relative to the split directory** (the directory containing the manifest).
+   ```text
+   /data/my_dataset/
+   ├── train/
+   │   ├── metadata.jsonl
+   │   └── 0001.jpg
+   └── val/
+       ├── metadata.jsonl
+       └── 0002.jpg
+   ```
+
+2. **Per-split manifests in root (shared image pool / k-fold):**
+   `<root>/<split>.jsonl(.gz)` (checked with train/eval/test synonyms).
+   `file_name` paths are **relative to `<root>`**, and images can live directly in `<root>` or in arbitrary
+   subdirectories (`images/0001.jpg`, `batch_a/0002.jpg`).
+   ```text
+   /data/my_dataset/
+   ├── train.jsonl
+   ├── val.jsonl
+   └── images/
+       ├── 0001.jpg
+       └── 0002.jpg
+   ```
+
+3. **Single manifest in root (or direct file path as `root`, or external absolute manifest `jsonl//abs/path.jsonl`):**
+   `<root>/metadata.jsonl(.gz)` or `<root>/<manifest>`.
+   `file_name` paths are **relative to `<root>`** (or the manifest's directory when `root` is a file path or `None`).
+   Splits are resolved in order:
+   - **Explicit `split_key`** (e.g. `split_key='fold'` in Python): filters rows by that field (string or int, supports
+     nested `/` paths).
+   - **In-record `"split"` field**: if records contain `"split"`, filters to the requested split (exact match first,
+     then synonyms — so `--val-split validation` matches `"val"`, while a dataset having both `"val"` and `"eval"`
+     keeps them separate). Non-selected splits are skipped without validating their target/feature fields, so unlabeled
+     `"test"` rows in the same file won't break training.
+   - **Leading `file_name` split directory**: if records have no `"split"` field, every `file_name` has a subdirectory,
+     and all top-level directory names are known split names (`train`, `val`, `validation`, `eval`, `test`, etc.),
+     rows are filtered by that leading directory (matching HF root-level `metadata.jsonl`). Class folders such as
+     `train/`, `bus/`, `car/` will not trigger this because `bus` and `car` are not split names.
+   - **Standalone single-split folder**: otherwise all rows are loaded. Passing `split=''` also loads all rows without
+     filtering.
+
+### Record schema
+
+Each non-empty line is a UTF-8 JSON object:
+
+```jsonl
+{"file_name": "images/0001.jpg", "label": 42, "split": "train"}
+{"file_name": "images/0002.jpg", "label": "cat", "split": "train"}
+{"file_name": "images/0003.jpg", "labels": [0, 5], "split": "val"}
+{"file_name": "images/0004.jpg", "labels": ["scab", "complex"], "split": "val"}
+{"file_name": "images/0005.jpg", "soft": [0.1, 0.85, 0.05], "split": "train"}
+{"file_name": "images/0006.jpg", "person": 1, "dark": false, "output": {"pollen": 1.0}}
+{"file_name": "images/0007.jpg", "boxes": [{"category": 2}, {"category": 0}]}
+{"file_name": "images/0008.jpg", "label": null, "weight": 0.75}
+```
+
+- **Image path (`input_key='file_name'`, supports nested `/` paths):** validated as a safe relative path under the
+  image root (absolute paths, drive letters, `..` traversal, and NUL bytes are rejected; Windows `\` separators are
+  normalized).
+- **Integer targets (`42` or `[0, 5]`):** used **directly as class indices** without re-indexing, so sparse / holed
+  indices (e.g. pseudo-labels missing some ImageNet classes) work directly as long as `--num-classes` covers the max
+  index.
+- **String targets (`"cat"` or `["scab", "complex"]`):** mapped through `dataset_info` if present, else `class_map`,
+  else auto-enumerated deterministically with `(natural_key(s), s)`. For a single combined manifest, enumeration scans
+  the full manifest vocabulary; for per-split `<split>/metadata.jsonl(.gz)` or `<split>.jsonl(.gz)` layouts, it also
+  scans known sibling split manifests (`train`/`val`/`test` and synonyms) so splits stay aligned even when a split is
+  missing a class. When no sibling manifests are found (or an explicit `jsonl/<file>` manifest is named), a warning is
+  logged recommending `_info.json` / `--dataset-info` / `--class-map` — which is also best practice whenever class
+  indices need to stay fixed independently of which split files exist.
+- **Dense / soft vectors (`--target-format multihot`):** lists of bool/int/float values in `[0, 1]` passed through to
+  `MultiLabelTarget(num_classes, dense=True)`.
+- **Multi-field binary keys (`--target-key person,dark` or `output/pollen,person`):** comma-separated field names
+  (values `> 0` count as positive), identical to `hfds` / `tfds` / `wds`.
+- **Nested `/` paths (`--target-key boxes/category`):** traverses nested dicts and lists of dicts (literal keys
+  containing `/` take precedence).
+- **Unlabeled rows (`"label": null`, or omitting `'target'` from `columns`):** `"label": null` yields `None` (`-1` in
+  `ImageDataset`); omitting `'target'` from `columns` (e.g. `columns=('input', 'filename')`, used automatically by
+  `inference.py`) skips target reading, `dataset_info`, `class_map`, and sibling split scans completely.
+- **Ordering and extra columns:** manifest order is preserved by default (`sort=True` sorts by path with
+  `natural_key`); pass `columns=('input', 'filename', 'meta/caption')` for named dict samples (below), or legacy
+  `additional_features=['weight', 'meta/caption']` for positional `(img, target, *features)` tuples through
+  `ImageDataset`; `iter_targets()` enumerates targets without opening images (used by `class_weights.py`).
+
+---
+
+## Named Sample Output (`columns=`)
+
+All `timm` readers (`folder`, `tar`, `jsonl`, `hfds`, `hfids`, `tfds`, `wds`) accept `columns=` on `create_dataset` /
+`create_reader` to yield named `dict` samples instead of positional `(input, target)` tuples (`torch/*` datasets support
+`'input'` and `'target'` columns via `TorchvisionDataset`, and raise `ValueError` if `'filename'` or extra columns are
+requested):
+
+- **Reserved keys:** `'input'` (image), `'target'` (label), and `'filename'` (sample path or ID). Any additional entry
+  (e.g. `'meta/caption'`) is extracted from the source record via `/`-aware lookup and returned under that literal key.
+- **Selective materialization:** omitting `'target'` skips target extraction and label remapping (while preserving
+  `class_map` directory/member filtering on folder and tar datasets); omitting `'input'` (e.g. `columns=('filename',)`)
+  skips opening or decoding image bytes in timm readers. For torchvision datasets, `columns=('target',)` reads
+  indexed labels directly for standard ImageFolder, CIFAR, and MNIST sample layouts. Datasets with custom target
+  construction or joint transforms use their native sample lookup, which may load the image.
+- **Sample filename resolution (`'filename'`):**
+  1. Explicit `filename_key='meta/sample_id'` (`--filename-key` in `inference.py`) is authoritative and returned
+     verbatim; missing or empty values raise `ValueError`. In `wds/`, `.json` sidecar fields take precedence over direct
+     tar members when both exist.
+  2. Otherwise each reader uses its native name: relative path (folder / `jsonl`), tar member name (`tar`), `__key__`
+     (`wds`), or for `hfds` / `hfids` / `tfds` the first non-empty of `file_name` / `filename`, the image source path,
+     or `sample_id` / `sample_name` / `image_id` / `id`.
+  3. If no path or ID resolves, requesting `'filename'` raises `ValueError` (use `columns=('input',)` or
+     `inference.py --no-filename` for anonymous streams). `filename_basename=True` strips directory components only on
+     known paths, preserving `/` in IDs such as `camera-7/0042` and explicit `filename_key` values.
+  4. Calling `.filenames()` on streaming datasets (`hfids`, `tfds`, `wds`) is deprecated in favor of iterating with
+     `columns=`.
+- **Loader batching:** `create_loader` (`use_prefetcher=True` and `use_prefetcher=False`) batches `'input'` and
+  `'target'` as tensors and collects `'filename'` and extra keys as per-sample host lists. With `AugMixDataset`,
+  `use_prefetcher=True` flattens `K` views in view-major order (`[A0, B0, A1, B1]`) and repeats
+  `'target'` and host-list metadata `K` times (`[A, B, A, B]`), whereas `use_prefetcher=False` returns a list of `K`
+  `(B, C, H, W)` view tensors with length-`B` targets and metadata (`[A, B]`).
+
+---
+
+## Dataset Info vs. Class Map (`--dataset-info` vs. `--class-map`)
+
+`timm` separates a dataset's **source vocabulary** from **target remapping**:
+
+- **Dataset info (`dataset_info` / `--dataset-info`)** declares the dataset's own canonical `index -> name` vocabulary
+  (and optional `label_descriptions`), matching [`CustomDatasetInfo`](reference/data#timm.data.CustomDatasetInfo) and
+  Hugging Face's `dataset_info` YAML.
+- **Class map (`class_map` / `--class-map`)** remaps from the dataset's source classes into a *different* target model
+  index space (`source -> target_idx`), e.g. evaluating an ImageNet-1k model on a subset or reordered dataset.
+
+### Side-loading and `--dataset-info`
+
+For `jsonl` datasets, `ReaderImageJsonl` automatically searches the split, manifest, and dataset root directories for
+`_info.json`, `info.json`, `dataset_info.json`, or a Hugging Face `README.md` with YAML frontmatter. Pass
+`--dataset-info PATH` (in `train.py`, `validate.py`, `class_weights.py`) or `dataset_info=<path|dict|DatasetInfo>` in
+Python to override the root sidecar, or `dataset_info=False` in Python to disable auto-discovery. In `inference.py`,
+`--dataset-info PATH` (e.g. `<output_dir>/label_info.json` written by `train.py`, `_info.json`, or a Hugging Face
+`README.md`) works with any input folder or dataset to map predicted class indices to human-readable names or
+descriptions (taking priority over `pretrained_cfg['label_names']` and ImageNet subset inference).
+
+Accepted formats (all support both single-label and multi-label targets):
+
+**`timm` JSON / YAML (`_info.json`, `info.json`, `dataset_info.json`, `*.yaml`)** — dense list or sparse index dict
+(preserving holes):
+
+```json
+{
+  "label_names": {"0": "tench", "5": "electric_ray", "12": "house_finch"},
+  "label_descriptions": {
+    "tench": "Tinca tinca",
+    "electric_ray": "Torpedo",
+    "house_finch": "Carpodacus mexicanus"
+  }
+}
+```
+
+Per-column `features` are also supported (including Hugging Face `dataset_info.json` `ClassLabel` / `Sequence` / `List`
+schemas), selecting the feature matching `--target-key`.
+
+**Hugging Face `README.md` YAML frontmatter** (or standalone `.yaml`):
+
+```yaml
+---
+dataset_info:
+  features:
+    - name: label
+      dtype:
+        class_label:
+          names:
+            '0': cat
+            '1': dog
+    - name: labels
+      sequence:
+        class_label:
+          names: [complex, healthy, scab]
+---
+```
+
+When `dataset_info` is active:
+- String labels (single or multi-label lists) map directly to their declared indices — skipping alphabetical
+  enumeration, preserving sparse indices, keeping separate `train.jsonl` and `val.jsonl` aligned, and failing fast on
+  unknown label names.
+- Integer labels and dense `multihot` targets keep their values while populating `reader.dataset_info`,
+  `reader.class_to_idx`, and `reader._source_names` — so `class_weights.py` records `class_names` automatically and
+  **name-keyed `--class-map` remapping works on integer-labeled JSONL** (same as `hfds`).
+
+### Class map formats (`--class-map`)
+
+`load_class_map` accepts an in-memory `dict` or a file path:
+
+- **`.txt`**: one class name per line (line number = target index).
+- **`.json`**: a `{source_name_or_idx: target_idx}` object, or a `["class_0", "class_1", ...]` list (equivalent to
+  `.txt`). Because JSON object keys are strings, `remap_labels` and `remap_dense_target` accept stringified integer
+  keys (e.g. `{"0": 2, "1": 0}`) for integer and dense `multihot` targets.
+- **`.pkl`**: a plain `{class_name: idx}` dict loaded via a restricted unpickler (no arbitrary globals).
+
+### Train / validation class mapping check
+
+In `train.py`, [`validate_split_class_maps`](reference/data#timm.data.validate_split_class_maps) compares
+`dataset_train` and `dataset_eval` class mappings in both directions (`name -> index` and `index -> name`) across all
+dataset types (folder, `torch/image_folder`, `jsonl`, etc.):
+
+- Raises a `ValueError` if a class name maps to different indices across splits, or if a class absent from train
+  occupies a training class index (preventing silent mis-scoring, e.g. a subset validation folder without
+  `--class-map`).
+- Logs a warning when there are no index conflicts but one split is a strict subset of the other (or eval includes
+  extra classes at unused indices).
+
+### Saving training labels & pushing to the Hub
+
+When `train.py` can derive a 1-to-1 class label mapping from the training dataset (via
+[`dataset_info_from_dataset`](reference/data#timm.data.dataset_info_from_dataset)), the primary rank writes a dataset
+info file at `<output_dir>/label_info.json` next to `args.yaml`. It stores `label_names` (dense list when indices are
+`0..N-1`, or sparse `{"0": ..., "5": ...}` dict when there are gaps) and optional `label_descriptions`, and can be
+loaded back with `load_dataset_info`, `--dataset-info` for `jsonl` datasets in `train.py` / `validate.py`, or
+`--dataset-info` for any dataset in `inference.py` to label local checkpoint predictions before exporting.
+
+To include those labels in `config.json` when exporting or pushing a trained model to the Hugging Face Hub, pass
+`dataset_info` to `save_config_for_hf`, `save_for_hf`, or `push_to_hf_hub` (accepts any `DatasetInfo`, dict, or file
+supported by `load_dataset_info`, including `label_info.json`, HF `dataset_info.json`, or `README.md`):
+
+```python
+import timm
+
+model = timm.create_model(
+    'resnet50',
+    num_classes=12,
+    checkpoint_path='output/train/my_run/model_best.pth.tar',
+)
+timm.models.push_to_hf_hub(
+    model,
+    'username/resnet50-my-dataset',
+    dataset_info='output/train/my_run/label_info.json',
+)
+
+# Reload with pretrained=True (or 'local-dir:/path/to/export' after save_for_hf) to restore weights and labels:
+reloaded = timm.create_model('hf-hub:username/resnet50-my-dataset', pretrained=True)
+print(reloaded.pretrained_cfg['label_names'])
+```
+
+Explicit `model_config['label_names']` / `model_config['label_descriptions']` take precedence over `dataset_info`.
+Sparse/partial dict `label_names` (such as `{"1": "cat"}`) round-trip in native `timm`, while downstream loaders such
+as `transformers` expect a dense `label_names` list covering `0..num_classes-1`.
+
+---
+
+## Hugging Face Datasets (`hfds/` and `hfids/`)
+
+- **`hfds/<name>`** wraps `datasets.load_dataset(name, split=split, cache_dir=root)` in a map-style `ImageDataset`.
+  `name` can be a Hub repo (`hfds/timm/plant-pathology-2021`) or a local directory (`hfds//path/to/local_folder`, note
+  the double slash for an absolute path). Images are cast with `Image(decode=False)` so decoding happens inside loader
+  workers, and `iter_targets()` drops the image column for fast target counting. Supports `input_key`, `target_key`
+  (single, comma-separated binary fields, or `/` nested paths), `target_format`, `class_map`, and
+  `additional_features`.
+- **`hfids/<name>`** wraps `datasets.load_dataset_builder(name, cache_dir=root)` in an `IterableImageDataset` for
+  streaming (or prepared local Arrow shards with `download=True`).
+  - If the builder has no sample count, inference and evaluation read to the end of the stream and omit batch
+    progress. For training, pass `num_samples` (`--train-num-samples`) to set the epoch length.
+  - Shards are split across ranks and workers; during training (`is_training=True`), having more total workers than
+    shards raises a `RuntimeError` rather than stalling on an empty worker (in eval, extra workers idle with a warning).
+  - Buffer shuffle size defaults to `HFIDS_SHUFFLE_SIZE` (`4096`).
+- **`trust_remote_code=True`** (`--dataset-trust-remote-code`) only applies to `datasets<4.0`; `datasets>=4.0` removed
+  loading scripts and raises a clear error if requested.
+
+---
+
+## WebDataset (`wds/`)
+
+`wds/` streams tar shards via `IterableImageDataset` and supports local directories, HTTP/S3 URLs, and `pipe:` roots.
+
+- **Split specification:** by default, `ReaderWds` reads `_info.json` (or `info.json`) at `root`:
+  ```json
+  {
+    "splits": {
+      "train": {
+        "name": "train",
+        "num_samples": 1281167,
+        "filenames": ["imagenet-train-000000.tar", "imagenet-train-000001.tar"],
+        "shard_lengths": [1000, 1000]
+      }
+    }
+  }
+  ```
+  Alternatively, `split` can be a WebDataset brace-expansion pattern with an optional sample count:
+  `--train-split 'imagenet-train-{0000..1023}.tar|1281167'`.
+- **Inputs and targets:** `input_key` defaults to `'jpg;png;webp'`. Without `target_key`, targets are read as ints from
+  each sample's `.cls` file (or from the split's `alt_label` field in `.json`, where negative ints skip the sample).
+  Setting `target_key` reads from each sample's `.json` sidecar (supporting single targets, multi-label index lists,
+  dense `multihot`, comma-separated binary fields, and nested `/` paths). Missing sidecars or target keys raise
+  `WdsTargetKeyError` rather than being swallowed by `log_and_continue`.
+- **Shard filename safety:** shard filenames in `_info.json` must be relative paths without URL schemes or `..`
+  traversal; for remote or `pipe:` roots, filenames are further restricted to safe characters (`A-Za-z0-9._+@/-`).
+- **Shuffling:** sample shuffle buffer sizes can be tuned via `sample_shuffle_size` / `WDS_SHUFFLE_SIZE` (default
+  `8192`) and `sample_initial_size` / `WDS_INITIAL_SIZE` (default `2048`).
+
+---
+
+## TensorFlow Datasets (`tfds/`) and Torchvision (`torch/`)
+
+- **`tfds/<name>`:** wraps `tfds.builder(name, data_dir=root)` in an `IterableImageDataset`. Pass `download=True`
+  (`--dataset-download`) to download and prepare automatically. Supports full TFDS split slicing (`train[:10%]`),
+  `input_key`, `target_key` (including comma-separated binary fields and nested `/` paths, preferring literal keys such
+  as `image/filename`), `target_format`, and `class_map`. Environment variables `TFDS_PREFETCH_SIZE`,
+  `TFDS_SHUFFLE_SIZE`, and `TFDS_TP_SIZE` tune the underlying `tf.data` pipeline.
+- **`torch/<name>`:** wraps `torchvision.datasets` in `TorchvisionDataset` (applying `input_img_mode`, transforms, and
+  optional `columns`):
+  - Boolean-train datasets (`cifar10`, `cifar100`, `mnist`, `kmnist`, `fashion_mnist`, `qmnist`) validate `split`
+    strictly against train synonyms, eval synonyms, and `test`.
+  - `inaturalist` (`inat`) supports `<target_type>/<split>` notation (e.g. `full/train`, `kingdom_phylum/val`),
+    defaulting `train` / `val` to `2021_train` / `2021_valid`.
+  - `places365` maps train / eval synonyms to `train-standard` / `val`; `imagenet` maps eval synonyms to `val`.
+  - `image_folder` (`folder`) wraps `torchvision.datasets.ImageFolder` with `search_split`.
