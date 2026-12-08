@@ -623,7 +623,11 @@ def test_attention_flex_parity_fx_and_validation():
     assert eva_partial_attn.q_bias is not None and eva_partial_attn.qkv_bias_separate
     assert eva_partial_attn.attn_backend == 'eager'
     if has_flex:
-        flex_partial = get_self_attn('eva', attn_layer=partial(AttentionFlex, qkv_bias_separate=True), attn_backend='flex')
+        flex_partial = get_self_attn(
+            'eva',
+            attn_layer=partial(AttentionFlex, qkv_bias_separate=True),
+            attn_backend='flex',
+        )
         assert flex_partial(64, num_heads=4).attn_backend == 'flex'
 
     # Mismatched structured masks & flex + is_causal
@@ -642,4 +646,34 @@ def test_attention_flex_parity_fx_and_validation():
                 mv(xc, attn_mask=bmask)
             with pytest.raises(AssertionError, match='is_causal'):
                 mf(xc, attn_mask=bmask, is_causal=True)
+
+
+@pytest.mark.parametrize('symmetric', [False, True])
+@pytest.mark.parametrize('num_prefix_tokens', [0, 1, 4])
+def test_flex_padding_mask_semantics(symmetric, num_prefix_tokens):
+    from timm.layers import build_flex_padding_mask
+    from timm.layers.attention_flex import has_flex
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+
+    # Non-block-aligned sequence length (196 patches) and multi-prefix negative-offset handling
+    B, P = 2, 196
+    N = P + num_prefix_tokens
+    valid = torch.ones(B, P, dtype=torch.bool)
+    valid[1, 150:] = False
+    bm = build_flex_padding_mask(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
+
+    idx = torch.arange(N)
+    b = torch.arange(B)[:, None, None]
+    h = torch.zeros(1, dtype=torch.long)
+    out = bm.mask_mod(b, h, idx[None, :, None], idx[None, None, :]).expand(B, N, N)
+    full_valid = (
+        torch.cat([valid.new_ones(B, num_prefix_tokens), valid], dim=1) if num_prefix_tokens else valid
+    )
+    if symmetric:
+        eye = torch.eye(N, dtype=torch.bool).unsqueeze(0)
+        expected = (full_valid[:, :, None] & full_valid[:, None, :]) | eye
+    else:
+        expected = full_valid[:, None, :].expand(B, N, N)
+    assert torch.equal(out, expected)
 

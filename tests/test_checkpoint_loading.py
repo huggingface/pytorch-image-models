@@ -404,6 +404,42 @@ def test_naflexvit_factory_remaps_classic_vit_checkpoint(tmp_path):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize('patchify_channels_last', [True, False])
+def test_naflexvit_classic_vit_checkpoint_grayscale_both_layouts(tmp_path, patchify_channels_last):
+    import timm
+    from timm.models.naflexvit import NaFlexVit
+
+    model_kwargs = dict(
+        img_size=4,
+        patch_size=2,
+        embed_dim=4,
+        depth=1,
+        num_heads=1,
+        mlp_ratio=2.0,
+        num_classes=3,
+    )
+    src_model = timm.create_model('vit_tiny_patch16_224', pretrained=False, **model_kwargs)
+    checkpoint_path = tmp_path / 'classic_vit_rgb.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    dst_model = timm.create_model(
+        'vit_tiny_patch16_224',
+        pretrained=True,
+        use_naflex=True,
+        in_chans=1,
+        patchify_channels_last=patchify_channels_last,
+        pretrained_cfg_overlay={
+            'file': str(checkpoint_path),
+            'num_classes': model_kwargs['num_classes'],
+        },
+        **model_kwargs,
+    )
+
+    assert isinstance(dst_model, NaFlexVit)
+    expected_weight = src_model.patch_embed.proj.weight.sum(1).flatten(1)
+    torch.testing.assert_close(dst_model.embeds.proj.weight, expected_weight)
+
+
 _CUSTOM_LOAD_MODEL_KWARGS = {
     # default pretrained tags of these models are original JAX .npz weights (custom_load=True)
     'vit_tiny_patch16_224': dict(img_size=8, patch_size=4, embed_dim=8, depth=1, num_heads=2),
