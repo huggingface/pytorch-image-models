@@ -3,7 +3,7 @@ from .auto_augment import RandAugment, AutoAugment, rand_augment_ops, auto_augme
 from .config import resolve_data_config, resolve_model_data_config
 from .model_config import resolve_input_data_config
 from .constants import *
-from .dataset import ImageDataset, IterableImageDataset, AugMixDataset
+from .dataset import ImageDataset, IterableImageDataset, AugMixDataset, TorchvisionDataset
 from .dataset_factory import create_dataset
 from .dataset_info import (
     CustomDatasetInfo,

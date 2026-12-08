@@ -352,6 +352,8 @@ class FastCollateMixup(Mixup):
         return lam
 
     def __call__(self, batch, _=None):
+        if isinstance(batch[0], dict):
+            raise TypeError('FastCollateMixup does not support dict sample columns.')
         batch_size = len(batch)
         assert batch_size % 2 == 0, 'Batch size should be even when using this'
         half = 'half' in self.mode
