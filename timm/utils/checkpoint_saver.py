@@ -9,6 +9,7 @@ import glob
 import logging
 import operator
 import os
+import re
 import shutil
 
 import torch
@@ -140,16 +141,18 @@ class CheckpointSaver:
         History entries whose files no longer exist are dropped. The checkpoint the state was captured from is added
         to the history if it was retained on disk, so a resumed run keeps evicting and ranking exactly as before.
         """
+        # only restore names this saver generates, state from an untrusted checkpoint must not reach any other file
+        valid_name = re.compile(re.escape(self.save_prefix) + r'-(?:0|[1-9][0-9]*)' + re.escape(self.extension))
         self.checkpoint_files = [
             (os.path.join(self.checkpoint_dir, f), m) for f, m in state_dict.get('checkpoint_files', [])
-            if os.path.exists(os.path.join(self.checkpoint_dir, f))
+            if isinstance(f, str) and valid_name.fullmatch(f) and os.path.isfile(os.path.join(self.checkpoint_dir, f))
         ]
         self.best_epoch = state_dict.get('best_epoch')
         self.best_metric = state_dict.get('best_metric')
         epoch, metric = state_dict.get('pending', (None, None))
-        if epoch is not None:
+        if type(epoch) is int and epoch >= 0:
             save_path = self._checkpoint_path(epoch)
-            if os.path.exists(save_path) and save_path not in [f for f, _ in self.checkpoint_files]:
+            if os.path.isfile(save_path) and save_path not in [f for f, _ in self.checkpoint_files]:
                 self._track_checkpoint(save_path, epoch, metric, update_best_file=False)
         _logger.info(f'Restored checkpoint history ({len(self.checkpoint_files)} files), best metric '
                      f'{self.best_metric} (epoch {self.best_epoch}).')
