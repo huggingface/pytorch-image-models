@@ -48,6 +48,7 @@ from timm.layers import (
     to_2tuple,
     init_weight_vit,
     init_weight_jax,
+    resample_abs_pos_embed,
 )
 
 from ._registry import generate_default_cfgs, register_model
@@ -977,15 +978,18 @@ def checkpoint_filter_fn(state_dict, model=None):
     state_dict = state_dict.get('model_state', state_dict)
     output = {}
     for k, v in state_dict.items():
-        # if k == 'pos_embed' and  v.shape[1] != model.pos_embed.shape[1]:
-        #     # To resize pos embedding when using model at different size from pretrained weights
-        #     from timm.layers import resample_abs_pos_embed
-        #     v = resample_abs_pos_embed(
-        #         v,
-        #         new_size=(64, 64),
-        #         num_prefix_tokens=0,
-        #         verbose=True,
-        #     )
+        # Resize the token position embedding when loading at a different img_size than the pretrained
+        # weights. The abs-win variants keep a fixed-size NCHW pos_embed that is interpolated in
+        # forward, so only the (1, N, C) token form needs resampling here.
+        if k in ('pos_embed', 'pos_embed_abs') and model is not None and v.ndim == 3 and \
+                getattr(model, 'pos_embed', None) is not None and model.pos_embed.ndim == 3 and \
+                v.shape != model.pos_embed.shape:
+            v = resample_abs_pos_embed(
+                v,
+                new_size=tuple(model.tokens_spatial_shape),
+                num_prefix_tokens=0,
+                verbose=True,
+            )
         if 'head.projection.' in k:
             k = k.replace('head.projection.', 'head.fc.')
         if k.startswith('encoder_norm.'):

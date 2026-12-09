@@ -16,7 +16,9 @@ import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import PatchEmbed, Mlp, DropPath, trunc_normal_, use_fused_attn, get_device_dtype
+from timm.layers import (
+    PatchEmbed, Mlp, DropPath, trunc_normal_, use_fused_attn, get_device_dtype, resample_abs_pos_embed,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._manipulate import checkpoint, checkpoint_seq
@@ -498,6 +500,15 @@ def checkpoint_filter_fn(state_dict, model=None):
     checkpoint_no_module = {}
     for k, v in state_dict.items():
         checkpoint_no_module[k.replace('module.', '')] = v
+    # Resize the position embedding when loading at a different img_size than the pretrained weights.
+    if model is not None and 'pos_embed' in checkpoint_no_module and \
+            checkpoint_no_module['pos_embed'].shape != model.pos_embed.shape:
+        checkpoint_no_module['pos_embed'] = resample_abs_pos_embed(
+            checkpoint_no_module['pos_embed'],
+            new_size=model.patch_embed.grid_size,
+            num_prefix_tokens=0,
+            verbose=True,
+        )
     return checkpoint_no_module
 
 

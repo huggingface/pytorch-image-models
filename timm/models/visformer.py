@@ -11,9 +11,13 @@ Modifications and additions for timm hacked together by / Copyright 2021, Ross W
 from typing import Any, List, Optional, Tuple, Type, Union
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import to_2tuple, trunc_normal_, DropPath, calculate_drop_path_rates, PatchEmbed, LayerNorm2d, create_classifier, use_fused_attn, get_device_dtype
+from timm.layers import (
+    to_2tuple, trunc_normal_, DropPath, calculate_drop_path_rates, PatchEmbed, LayerNorm2d, create_classifier,
+    use_fused_attn, get_device_dtype,
+)
 
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -590,12 +594,31 @@ class Visformer(nn.Module):
         return x
 
 
+def checkpoint_filter_fn(state_dict, model):
+    """Resize the per-stage position embeddings when loading at a different img_size than the pretrained weights.
+
+    The pos_embed1/2/3 parameters are NCHW grids, one per stage, so each is resampled to the
+    spatial size of the corresponding parameter in the model being loaded into.
+    """
+    for key in ('pos_embed1', 'pos_embed2', 'pos_embed3'):
+        target = getattr(model, key, None)
+        if key in state_dict and target is not None and state_dict[key].shape != target.shape:
+            state_dict[key] = F.interpolate(
+                state_dict[key].float(),
+                size=tuple(target.shape[-2:]),
+                mode='bicubic',
+                antialias=True,
+            ).to(state_dict[key].dtype)
+    return state_dict
+
+
 def _create_visformer(variant, pretrained=False, default_cfg=None, **kwargs):
     out_indices = kwargs.pop('out_indices', (0, 1, 2))
     model = build_model_with_cfg(
         Visformer,
         variant,
         pretrained,
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(out_indices=out_indices, feature_cls='getter'),
         **kwargs,
     )

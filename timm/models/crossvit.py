@@ -29,7 +29,9 @@ import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import DropPath, calculate_drop_path_rates, to_2tuple, trunc_normal_, _assert, get_device_dtype
+from timm.layers import (
+    DropPath, calculate_drop_path_rates, to_2tuple, trunc_normal_, _assert, get_device_dtype, resample_abs_pos_embed,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
@@ -288,7 +290,7 @@ class MultiScaleBlock(nn.Module):
 
 
 def _compute_num_patches(img_size, patches):
-    return [i[0] // p * i[1] // p for i, p in zip(img_size, patches)]
+    return [(i[0] // p) * (i[1] // p) for i, p in zip(img_size, patches)]
 
 
 @register_notrace_function
@@ -602,7 +604,7 @@ def _create_crossvit(variant, pretrained=False, **kwargs):
     num_blocks = len(kwargs.get('depth', ((1, 3, 1),) * 3))
     out_indices = kwargs.pop('out_indices', (num_blocks - 1, 2 * num_blocks - 1))
 
-    def pretrained_filter_fn(state_dict):
+    def pretrained_filter_fn(state_dict, model=None):
         new_state_dict = {}
         for key in state_dict.keys():
             if 'pos_embed' in key or 'cls_token' in key:
@@ -610,6 +612,23 @@ def _create_crossvit(variant, pretrained=False, **kwargs):
             else:
                 new_key = key
             new_state_dict[new_key] = state_dict[key]
+        # Resize each branch position embedding when loading at a different img_size than the pretrained
+        # weights. Each pos_embed_i holds a class token followed by the branch patch tokens.
+        if model is not None:
+            for i in range(model.num_branches):
+                key = f'pos_embed_{i}'
+                target = getattr(model, key)
+                if key in new_state_dict and new_state_dict[key].shape != target.shape:
+                    patch_embed = model.patch_embed[i]
+                    grid_size = tuple(
+                        s // p for s, p in zip(patch_embed.img_size, patch_embed.patch_size))
+                    if grid_size[0] * grid_size[1] + 1 == target.shape[1]:
+                        new_state_dict[key] = resample_abs_pos_embed(
+                            new_state_dict[key],
+                            new_size=grid_size,
+                            num_prefix_tokens=1,
+                            verbose=True,
+                        )
         return new_state_dict
 
     return build_model_with_cfg(

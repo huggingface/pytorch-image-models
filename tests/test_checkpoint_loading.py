@@ -460,6 +460,40 @@ def test_pit_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
     assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
 
 
+@pytest.mark.parametrize('model_name', [
+    'convit_tiny',
+    'crossvit_9_240',
+    'visformer_tiny',
+    'volo_d1_224',
+    'cait_xxs24_224',
+    'hiera_tiny_224',
+])
+def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
+    # fine-tuning at a higher resolution resamples the position embeddings of these families,
+    # which previously failed to load with a pos_embed size mismatch
+    import timm
+
+    src_model = timm.create_model(model_name, pretrained=False)
+    checkpoint_path = tmp_path / 'model.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    dst_model = timm.create_model(
+        model_name,
+        pretrained=True,
+        img_size=288,
+        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
+    )
+
+    src_state_dict = src_model.state_dict()
+    dst_state_dict = dst_model.state_dict()
+    resized = [k for k in src_state_dict if 'pos_embed' in k and src_state_dict[k].shape != dst_state_dict[k].shape]
+    assert resized, 'expected at least one position embedding to be resized'
+    for key, value in src_state_dict.items():
+        if key not in resized:
+            assert torch.equal(dst_state_dict[key], value), key
+    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
