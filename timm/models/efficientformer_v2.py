@@ -43,7 +43,7 @@ from timm.layers import (
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
-from ._input import _spatial_size, update_model_input_size
+from ._input import _spatial_size, get_pretrained_input_size, update_model_input_size
 from ._manipulate import checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -1013,12 +1013,10 @@ def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: EfficientFo
     """Resize each head's table of absolute spatial offsets using the source checkpoint geometry."""
     out = {k: v for k, v in state_dict.items() if not k.endswith('.attention_bias_idxs')}
     # A directly constructed model carries no source metadata, assume the default training size.
-    source_size = getattr(model, 'pretrained_model_args', {}).get('img_size')
-    if source_size is None:
-        source_size = getattr(model, 'pretrained_cfg', {}).get('input_size', (3, 224, 224))[-2:]
+    source_size = get_pretrained_input_size(model)
     entries = [
         (f'{name}.attention_biases', attn, source_grid, out[f'{name}.attention_biases'])
-        for name, attn, _, source_grid in model._attention_grids(to_2tuple(source_size))
+        for name, attn, _, source_grid in model._attention_grids(source_size)
         if f'{name}.attention_biases' in out
     ]
     # Flattened table lengths can coincide across grids (7 x 28 vs 14 x 14), so the source size must account
