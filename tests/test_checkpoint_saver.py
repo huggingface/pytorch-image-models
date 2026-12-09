@@ -145,3 +145,50 @@ def test_load_state_dict_from_checkpoint_without_history(tmp_path: Path):
     torch.save({'epoch': 3, 'state_dict': {}}, tmp_path / 'last.pth.tar')
     assert not saver.load_state_dict_from_checkpoint(str(tmp_path / 'last.pth.tar'))
     assert saver.checkpoint_files == [] and saver.best_metric is None
+
+
+def test_load_state_dict_ignores_invalid_paths_and_pending_epoch(tmp_path: Path):
+    ckpt_dir = tmp_path / 'run'
+    ckpt_dir.mkdir()
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('keep')
+    nested_dir = ckpt_dir / 'sub'
+    nested_dir.mkdir()
+    nested = nested_dir / 'nested.pth.tar'
+    nested.write_text('keep')
+    valid = ckpt_dir / 'checkpoint-0.pth.tar'
+    valid.write_text('valid')
+    pending_file = ckpt_dir / 'checkpoint-3.pth.tar'
+    pending_file.write_text('keep')
+    protected = [ckpt_dir / n for n in ('model_best.pth.tar', 'milestone-3.pth.tar', 'recovery-3-0.pth.tar')]
+    for f in protected:
+        f.write_text('keep')
+
+    saver = _create_saver(ckpt_dir, max_history=1)
+    saver.load_state_dict({
+        'checkpoint_files': [
+            (str(outside), 0.1),
+            ('../outside.txt', 0.2),
+            ('sub/nested.pth.tar', 0.3),
+            ('', 0.4),
+            ('.', 0.5),
+            ('..', 0.6),
+            (123, 0.7),
+            ('model_best.pth.tar', 0.71),
+            ('milestone-3.pth.tar', 0.72),
+            ('recovery-3-0.pth.tar', 0.73),
+            ('checkpoint-0.pth.tar', 0.8),
+        ],
+        'best_epoch': 0,
+        'best_metric': 0.8,
+        'pending': ('3', 0.9),
+    })
+
+    assert [Path(p).name for p, _ in saver.checkpoint_files] == ['checkpoint-0.pth.tar']
+
+    saver.save_checkpoint(1, metric=0.95)
+    assert outside.exists()
+    assert nested.exists()
+    assert pending_file.exists()
+    assert all(f.exists() for f in protected)
+    assert not valid.exists()
