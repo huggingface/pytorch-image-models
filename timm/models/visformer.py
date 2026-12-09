@@ -11,12 +11,11 @@ Modifications and additions for timm hacked together by / Copyright 2021, Ross W
 from typing import Any, List, Optional, Tuple, Type, Union
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import (
     to_2tuple, trunc_normal_, DropPath, calculate_drop_path_rates, PatchEmbed, LayerNorm2d, create_classifier,
-    use_fused_attn, get_device_dtype,
+    use_fused_attn, get_device_dtype, resample_abs_pos_embed_nchw,
 )
 
 from ._builder import build_model_with_cfg
@@ -602,13 +601,12 @@ def checkpoint_filter_fn(state_dict, model):
     """
     for key in ('pos_embed1', 'pos_embed2', 'pos_embed3'):
         target = getattr(model, key, None)
-        if key in state_dict and target is not None and state_dict[key].shape != target.shape:
-            state_dict[key] = F.interpolate(
-                state_dict[key].float(),
-                size=tuple(target.shape[-2:]),
-                mode='bicubic',
-                antialias=True,
-            ).to(state_dict[key].dtype)
+        if key in state_dict and target is not None and state_dict[key].shape[-2:] != target.shape[-2:]:
+            state_dict[key] = resample_abs_pos_embed_nchw(
+                state_dict[key],
+                new_size=target.shape[-2:],
+                verbose=True,
+            )
     return state_dict
 
 

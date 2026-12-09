@@ -463,6 +463,7 @@ def test_pit_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
 @pytest.mark.parametrize('model_name', [
     'convit_tiny',
     'crossvit_9_240',
+    'crossvit_9_dagger_240',
     'visformer_tiny',
     'volo_d1_224',
     'cait_xxs24_224',

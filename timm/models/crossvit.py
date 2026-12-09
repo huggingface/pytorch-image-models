@@ -351,7 +351,10 @@ class CrossVit(nn.Module):
         self.global_pool = global_pool
         self.img_size = to_2tuple(img_size)
         img_scale = to_2tuple(img_scale)
-        self.img_size_scaled = [tuple([int(sj * si) for sj in self.img_size]) for si in img_scale]
+        self.img_size_scaled = [
+            tuple(max(p, int(round(sj * si / p)) * p) for sj in self.img_size)
+            for si, p in zip(img_scale, patch_size)
+        ]
         self.crop_scale = crop_scale  # crop instead of interpolate for scale
         num_patches = _compute_num_patches(self.img_size_scaled, patch_size)
         self.num_branches = len(patch_size)
