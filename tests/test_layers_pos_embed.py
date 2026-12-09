@@ -1335,3 +1335,73 @@ def test_eva_rope_fx(rope_type, dynamic):
         with torch.no_grad():
             expected = model(x)
             _assert_model_close(traced(x), expected)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Absolute position embedding NCHW and polyphase resampling
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_resample_abs_pos_embed_nchw_and_polyphase():
+    from timm.layers import (
+        resample_abs_pos_embed,
+        resample_abs_pos_embed_nchw,
+        resample_abs_pos_embed_polyphase,
+    )
+
+    torch.manual_seed(0)
+
+    # Pure periodic pattern of period (sh, sw) must be preserved exactly at any target size
+    for old_hw, new_hw, stride in [
+        ((14, 14), (18, 18), 2),        # divisible fast path (square)
+        ((27, 27), (35, 35), 2),        # odd-grid general loop path (PiT)
+        ((56, 56), (72, 72), 8),        # mask-unit fast path (Hiera)
+        ((12, 15), (18, 22), (2, 3)),   # rectangular + asymmetric stride
+    ]:
+        sh, sw = (stride, stride) if isinstance(stride, int) else stride
+        tile = torch.randn(1, 8, sh, sw)
+        pe_old = tile.repeat(1, 1, (old_hw[0] + sh - 1) // sh, (old_hw[1] + sw - 1) // sw)[:, :, :old_hw[0], :old_hw[1]]
+        pe_expected = tile.repeat(
+            1, 1, (new_hw[0] + sh - 1) // sh, (new_hw[1] + sw - 1) // sw,
+        )[:, :, :new_hw[0], :new_hw[1]]
+
+        out_nchw = resample_abs_pos_embed_nchw(pe_old, new_hw, polyphase_stride=stride)
+        torch.testing.assert_close(out_nchw, pe_expected, atol=1e-5, rtol=1e-5)
+
+        # NLC polyphase helper with and without prefix tokens
+        for num_prefix in (0, 1):
+            pe_nlc = pe_old.permute(0, 2, 3, 1).reshape(1, old_hw[0] * old_hw[1], 8)
+            prefix = torch.randn(1, num_prefix, 8) if num_prefix else None
+            inp = torch.cat([prefix, pe_nlc], dim=1) if num_prefix else pe_nlc
+            out_nlc = resample_abs_pos_embed_polyphase(
+                inp, new_hw, stride=stride, old_size=old_hw, num_prefix_tokens=num_prefix,
+            )
+            if num_prefix:
+                assert torch.equal(out_nlc[:, :num_prefix], prefix)
+            out_grid = out_nlc[:, num_prefix:].reshape(1, new_hw[0], new_hw[1], 8).permute(0, 3, 1, 2)
+            torch.testing.assert_close(out_grid, out_nchw, atol=1e-5, rtol=1e-5)
+
+    # Vectorized divisible fast path matches per-phase reference loop on arbitrary random tensors
+    rand_pe = torch.randn(1, 12, 16, 24)
+    fast_out = resample_abs_pos_embed_nchw(rand_pe, (24, 32), polyphase_stride=4)
+    for r in range(4):
+        for col in range(4):
+            ref = torch.nn.functional.interpolate(
+                rand_pe[:, :, r::4, col::4], size=(6, 8), mode='bicubic', antialias=True,
+            )
+            torch.testing.assert_close(fast_out[:, :, r::4, col::4], ref, atol=1e-5, rtol=1e-5)
+
+    # stride=1 matches standard resample_abs_pos_embed
+    nlc = torch.randn(1, 1 + 14 * 14, 16)
+    torch.testing.assert_close(
+        resample_abs_pos_embed_polyphase(nlc, (18, 18), stride=1, num_prefix_tokens=1),
+        resample_abs_pos_embed(nlc, [18, 18], num_prefix_tokens=1),
+    )
+
+    # Dtype preservation, same-size no-op, small-grid fallback, and invalid stride check
+    pe_bf16 = torch.randn(1, 8, 10, 10, dtype=torch.bfloat16)
+    assert resample_abs_pos_embed_nchw(pe_bf16, (10, 10), polyphase_stride=2) is pe_bf16
+    assert resample_abs_pos_embed_nchw(pe_bf16, (14, 14), polyphase_stride=2).dtype == torch.bfloat16
+    small = torch.randn(1, 8, 2, 2)
+    assert resample_abs_pos_embed_nchw(small, (6, 6), polyphase_stride=4).shape == (1, 8, 6, 6)
+    with pytest.raises(ValueError, match='polyphase_stride'):
+        resample_abs_pos_embed_nchw(small, (4, 4), polyphase_stride=0)
