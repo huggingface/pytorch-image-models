@@ -585,6 +585,63 @@ def test_crossvit_preserves_non_divisible_branch_geometry_and_dagger_intermediat
         assert feats[-1].shape[-2:] == dagger.patch_embed[1].grid_size
 
 
+def test_efficientformerv2_checkpoint_resolution_transfer(tmp_path):
+    import timm
+
+    name = 'efficientformerv2_s0'
+    path = tmp_path / 'efficientformerv2.pth'
+    torch.save(timm.create_model(name).state_dict(), path)
+    # 240 x 320 has an odd 15 x 20 grid that the strided attention must restore after its 8 x 10 bottleneck.
+    backbone = timm.create_model(
+        name,
+        pretrained=True,
+        img_size=(240, 320),
+        features_only=True,
+        pretrained_cfg_overlay=dict(file=str(path)),
+    ).eval()
+    with torch.no_grad():
+        features = backbone(torch.randn(1, 3, 240, 320))
+    assert [f.shape[-2:] for f in features] == [(60, 80), (30, 40), (15, 20), (8, 10)]
+
+
+def test_efficientformerv2_bare_rectangular_checkpoint():
+    import timm
+    from timm.models.efficientformer_v2 import EfficientFormerV2, checkpoint_filter_fn
+
+    # A flattened 4 x 9 table has the same length as a 6 x 6 table.
+    name = 'efficientformerv2_s0'
+    source = timm.create_model(name, img_size=(128, 288))
+    with torch.no_grad():
+        source.stages[-1].blocks[-1].token_mixer.attention_biases.normal_()
+    cfg = dict(state_dict=source.state_dict())
+    loaded = timm.create_model(name, pretrained=True, img_size=(128, 288), pretrained_cfg_overlay=cfg)
+    torch.testing.assert_close(loaded.state_dict(), cfg['state_dict'], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match='checkpoint input size'):
+        timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=cfg)
+    cfg['input_size'] = (3, 128, 288)
+    loaded = timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=cfg)
+    source.set_input_size(320)
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+
+    # At 112 x 448 the 7 x 28 tables are as long as the default 14 x 14, but the 4 x 14 tables are not 7 x 7.
+    # A partial match must not resample some tables of a checkpoint that already fits the model.
+    source = timm.create_model(name, img_size=(112, 448))
+    with torch.no_grad():
+        for key, param in source.named_parameters():
+            if key.endswith('.attention_biases'):
+                param.normal_()
+    state = source.state_dict()
+    loaded = timm.create_model(
+        name, pretrained=True, img_size=(112, 448), pretrained_cfg_overlay=dict(state_dict=state))
+    torch.testing.assert_close(loaded.state_dict(), state, rtol=0, atol=0)
+
+    # The filter also serves a directly constructed model, which has no pretrained metadata.
+    bare = EfficientFormerV2(depths=(1, 1, 2, 2), embed_dims=(16, 32, 48, 64), num_vit=2, img_size=(112, 448))
+    state = bare.state_dict()
+    torch.testing.assert_close(checkpoint_filter_fn(state, bare), state, rtol=0, atol=0)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
