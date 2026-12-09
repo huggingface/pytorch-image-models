@@ -1345,10 +1345,27 @@ def test_resample_abs_pos_embed_nchw_and_polyphase():
     from timm.layers import (
         resample_abs_pos_embed,
         resample_abs_pos_embed_nchw,
+        resample_abs_pos_embed_nhwc,
         resample_abs_pos_embed_polyphase,
+        resample_abs_pos_embed_polyphase_nchw,
     )
 
     torch.manual_seed(0)
+
+    # resample_abs_pos_embed_nchw matches resample_abs_pos_embed_nhwc and supports FX tracing
+    from timm.layers import pos_embed
+    nchw = torch.randn(1, 12, 14, 16)
+    out_nchw = resample_abs_pos_embed_nchw(nchw, [18, 20])
+    out_nhwc = resample_abs_pos_embed_nhwc(nchw.permute(0, 2, 3, 1), [18, 20]).permute(0, 3, 1, 2)
+    torch.testing.assert_close(out_nchw, out_nhwc)
+    assert resample_abs_pos_embed_nchw(nchw, [14, 16]) is nchw
+
+    class _NchwResampleModule(torch.nn.Module):
+        def forward(self, x):
+            return pos_embed.resample_abs_pos_embed_nchw(x, [18, 20])
+
+    traced = torch.fx.symbolic_trace(_NchwResampleModule())
+    torch.testing.assert_close(traced(nchw), out_nchw)
 
     # Pure periodic pattern of period (sh, sw) must be preserved exactly at any target size
     for old_hw, new_hw, stride in [
@@ -1364,8 +1381,8 @@ def test_resample_abs_pos_embed_nchw_and_polyphase():
             1, 1, (new_hw[0] + sh - 1) // sh, (new_hw[1] + sw - 1) // sw,
         )[:, :, :new_hw[0], :new_hw[1]]
 
-        out_nchw = resample_abs_pos_embed_nchw(pe_old, new_hw, polyphase_stride=stride)
-        torch.testing.assert_close(out_nchw, pe_expected, atol=1e-5, rtol=1e-5)
+        out_poly_nchw = resample_abs_pos_embed_polyphase_nchw(pe_old, new_hw, stride=stride)
+        torch.testing.assert_close(out_poly_nchw, pe_expected, atol=1e-5, rtol=1e-5)
 
         # NLC polyphase helper with and without prefix tokens
         for num_prefix in (0, 1):
@@ -1378,11 +1395,11 @@ def test_resample_abs_pos_embed_nchw_and_polyphase():
             if num_prefix:
                 assert torch.equal(out_nlc[:, :num_prefix], prefix)
             out_grid = out_nlc[:, num_prefix:].reshape(1, new_hw[0], new_hw[1], 8).permute(0, 3, 1, 2)
-            torch.testing.assert_close(out_grid, out_nchw, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(out_grid, out_poly_nchw, atol=1e-5, rtol=1e-5)
 
     # Vectorized divisible fast path matches per-phase reference loop on arbitrary random tensors
     rand_pe = torch.randn(1, 12, 16, 24)
-    fast_out = resample_abs_pos_embed_nchw(rand_pe, (24, 32), polyphase_stride=4)
+    fast_out = resample_abs_pos_embed_polyphase_nchw(rand_pe, (24, 32), stride=4)
     for r in range(4):
         for col in range(4):
             ref = torch.nn.functional.interpolate(
@@ -1390,18 +1407,22 @@ def test_resample_abs_pos_embed_nchw_and_polyphase():
             )
             torch.testing.assert_close(fast_out[:, :, r::4, col::4], ref, atol=1e-5, rtol=1e-5)
 
-    # stride=1 matches standard resample_abs_pos_embed
+    # stride=1 matches standard resample_abs_pos_embed / resample_abs_pos_embed_nchw
     nlc = torch.randn(1, 1 + 14 * 14, 16)
     torch.testing.assert_close(
         resample_abs_pos_embed_polyphase(nlc, (18, 18), stride=1, num_prefix_tokens=1),
         resample_abs_pos_embed(nlc, [18, 18], num_prefix_tokens=1),
     )
+    torch.testing.assert_close(
+        resample_abs_pos_embed_polyphase_nchw(nchw, (18, 20), stride=1),
+        out_nchw,
+    )
 
     # Dtype preservation, same-size no-op, small-grid fallback, and invalid stride check
     pe_bf16 = torch.randn(1, 8, 10, 10, dtype=torch.bfloat16)
-    assert resample_abs_pos_embed_nchw(pe_bf16, (10, 10), polyphase_stride=2) is pe_bf16
-    assert resample_abs_pos_embed_nchw(pe_bf16, (14, 14), polyphase_stride=2).dtype == torch.bfloat16
+    assert resample_abs_pos_embed_polyphase_nchw(pe_bf16, (10, 10), stride=2) is pe_bf16
+    assert resample_abs_pos_embed_polyphase_nchw(pe_bf16, (14, 14), stride=2).dtype == torch.bfloat16
     small = torch.randn(1, 8, 2, 2)
-    assert resample_abs_pos_embed_nchw(small, (6, 6), polyphase_stride=4).shape == (1, 8, 6, 6)
-    with pytest.raises(ValueError, match='polyphase_stride'):
-        resample_abs_pos_embed_nchw(small, (4, 4), polyphase_stride=0)
+    assert resample_abs_pos_embed_polyphase_nchw(small, (6, 6), stride=4).shape == (1, 8, 6, 6)
+    with pytest.raises(ValueError, match='stride'):
+        resample_abs_pos_embed_polyphase_nchw(small, (4, 4), stride=0)

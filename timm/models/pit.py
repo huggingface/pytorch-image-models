@@ -21,7 +21,7 @@ from torch import nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import (
-    trunc_normal_, to_2tuple, calculate_drop_path_rates, get_device_dtype, resample_abs_pos_embed_nchw,
+    trunc_normal_, to_2tuple, calculate_drop_path_rates, get_device_dtype, resample_abs_pos_embed_polyphase_nchw,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -405,10 +405,10 @@ def checkpoint_filter_fn(state_dict, model):
         if k == 'pos_embed' and v.shape[-2:] != model.pos_embed.shape[-2:]:
             # Stage 1 applies a stride-2 depthwise conv directly after stage 0, imprinting a period-2
             # phase pattern in pos_embed; polyphase resampling preserves it instead of blurring phases.
-            v = resample_abs_pos_embed_nchw(
+            v = resample_abs_pos_embed_polyphase_nchw(
                 v,
                 new_size=model.pos_embed.shape[-2:],
-                polyphase_stride=2,
+                stride=2,
                 verbose=True,
             )
         k = p_blocks.sub(lambda exp: f'transformers.{int(exp.group(1)) + 1}.pool.', k)

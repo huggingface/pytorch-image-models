@@ -117,6 +117,7 @@ from .pos_embed import (
     resample_abs_pos_embed_nhwc,
     resample_abs_pos_embed_nchw,
     resample_abs_pos_embed_polyphase,
+    resample_abs_pos_embed_polyphase_nchw,
 )
 from .pos_embed_rel import (
     RelPosMlp,

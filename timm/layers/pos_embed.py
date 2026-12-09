@@ -90,26 +90,46 @@ def resample_abs_pos_embed_nhwc(
     return posemb
 
 
-def _interpolate_nchw(
+@torch.fx.wrap
+@register_notrace_function
+def resample_abs_pos_embed_nchw(
+        posemb: torch.Tensor,
+        new_size: List[int],
+        interpolation: str = 'bicubic',
+        antialias: bool = True,
+        verbose: bool = False,
+        align_corners: Optional[bool] = None,
+) -> torch.Tensor:
+    old_size = posemb.shape[-2:]
+    if not is_exporting() and new_size[0] == old_size[0] and new_size[1] == old_size[1]:
+        return posemb
+
+    orig_dtype = posemb.dtype
+    posemb = posemb.float()
+    posemb = F.interpolate(posemb, size=new_size, mode=interpolation, align_corners=align_corners, antialias=antialias)
+    posemb = posemb.to(orig_dtype)
+
+    if not torch.jit.is_scripting() and verbose:
+        _logger.info(f'Resized position embedding: {old_size} to {new_size}.')
+
+    return posemb
+
+
+def _interpolate_polyphase_nchw(
         posemb: torch.Tensor,
         new_size: Tuple[int, int],
+        stride: Union[int, Tuple[int, int]] = 2,
         interpolation: str = 'bicubic',
         align_corners: Optional[bool] = None,
         antialias: bool = True,
-        polyphase_stride: Optional[Union[int, Tuple[int, int]]] = None,
 ) -> torch.Tensor:
-    """Interpolate a float32 NCHW position embedding, optionally per polyphase sub-grid."""
-    if polyphase_stride is None:
-        return F.interpolate(
-            posemb, size=new_size, mode=interpolation, align_corners=align_corners, antialias=antialias,
-        )
-
-    if isinstance(polyphase_stride, int):
-        sh, sw = polyphase_stride, polyphase_stride
+    """Interpolate a float32 NCHW position embedding per polyphase sub-grid."""
+    if isinstance(stride, int):
+        sh, sw = stride, stride
     else:
-        sh, sw = int(polyphase_stride[0]), int(polyphase_stride[1])
+        sh, sw = int(stride[0]), int(stride[1])
     if sh < 1 or sw < 1:
-        raise ValueError(f'polyphase_stride must be >= 1, got {polyphase_stride!r}.')
+        raise ValueError(f'stride must be >= 1, got {stride!r}.')
 
     old_h, old_w = posemb.shape[-2:]
     new_h, new_w = new_size
@@ -156,28 +176,28 @@ def _interpolate_nchw(
     return out
 
 
-def resample_abs_pos_embed_nchw(
+def resample_abs_pos_embed_polyphase_nchw(
         posemb: torch.Tensor,
         new_size: Union[List[int], Tuple[int, int]],
+        stride: Union[int, Tuple[int, int]] = 2,
         interpolation: str = 'bicubic',
         antialias: bool = True,
         verbose: bool = False,
         align_corners: Optional[bool] = None,
-        polyphase_stride: Optional[Union[int, Tuple[int, int]]] = None,
 ) -> torch.Tensor:
-    """Resample an NCHW absolute position embedding grid to a new spatial size.
+    """Resample an NCHW absolute position embedding grid using polyphase sub-grid interpolation.
 
-    When ``polyphase_stride`` > 1, each ``(r::sh, c::sw)`` phase sub-grid is interpolated independently and
-    interleaved back, preserving periodic phase patterns induced by strided pooling or windowed attention.
+    Interpolates each ``(r::sh, c::sw)`` phase sub-grid independently and interleaves back, preserving
+    periodic phase patterns induced by strided pooling or windowed attention.
 
     Args:
         posemb: Input position embedding of shape ``(B, C, H, W)``.
         new_size: Target spatial ``(H, W)``.
+        stride: Polyphase stride (int or ``(sh, sw)``).
         interpolation: Interpolation mode passed to ``F.interpolate``.
         antialias: Enable antialiasing during interpolation.
         verbose: Log old and new spatial sizes when resized.
         align_corners: Passed to ``F.interpolate``.
-        polyphase_stride: Optional stride (int or ``(sh, sw)``) for polyphase sub-grid interpolation.
 
     Returns:
         Resampled position embedding of shape ``(B, C, new_H, new_W)``.
@@ -188,13 +208,13 @@ def resample_abs_pos_embed_nchw(
         return posemb
 
     orig_dtype = posemb.dtype
-    posemb = _interpolate_nchw(
+    posemb = _interpolate_polyphase_nchw(
         posemb.float(),
         new_size=new_size,
+        stride=stride,
         interpolation=interpolation,
         align_corners=align_corners,
         antialias=antialias,
-        polyphase_stride=polyphase_stride,
     ).to(orig_dtype)
 
     if not torch.jit.is_scripting() and verbose:
@@ -256,13 +276,13 @@ def resample_abs_pos_embed_polyphase(
     b, _, embed_dim = posemb.shape
     orig_dtype = posemb.dtype
     posemb = posemb.float().reshape(b, old_size[0], old_size[1], embed_dim).permute(0, 3, 1, 2)
-    posemb = _interpolate_nchw(
+    posemb = _interpolate_polyphase_nchw(
         posemb,
         new_size=new_size,
+        stride=stride,
         interpolation=interpolation,
         align_corners=align_corners,
         antialias=antialias,
-        polyphase_stride=stride,
     )
     posemb = posemb.permute(0, 2, 3, 1).reshape(b, -1, embed_dim).to(orig_dtype)
 

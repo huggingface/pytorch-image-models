@@ -604,7 +604,7 @@ def checkpoint_filter_fn(state_dict, model):
         if key in state_dict and target is not None and state_dict[key].shape[-2:] != target.shape[-2:]:
             state_dict[key] = resample_abs_pos_embed_nchw(
                 state_dict[key],
-                new_size=target.shape[-2:],
+                new_size=list(target.shape[-2:]),
                 verbose=True,
             )
     return state_dict
