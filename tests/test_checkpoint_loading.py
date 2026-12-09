@@ -495,6 +495,96 @@ def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
     assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
 
 
+@pytest.mark.parametrize('model_name, src_size, dst_size', [
+    ('cait_xxs24_224', 224, (448, 112)),
+    ('convit_tiny', 224, (448, 112)),
+    ('crossvit_9_240', 240, (480, 120)),
+    ('hiera_tiny_224', 256, (512, 128)),
+])
+def test_checkpoint_resizes_pos_embed_equal_token_rectangular(tmp_path, model_name, src_size, dst_size):
+    import timm
+    from timm.models._hub import save_for_hf
+
+    src_model = timm.create_model(model_name, pretrained=False, img_size=src_size)
+    save_dir = tmp_path / 'hf_ckpt'
+    save_for_hf(src_model, str(save_dir))
+
+    dst_model = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=dst_size)
+
+    src_sd = src_model.state_dict()
+    dst_sd = dst_model.state_dict()
+    pos_keys = [k for k in src_sd if 'pos_embed' in k]
+    assert pos_keys
+    for k in pos_keys:
+        assert src_sd[k].shape == dst_sd[k].shape
+        assert not torch.equal(src_sd[k], dst_sd[k]), k
+    assert dst_model(torch.randn(1, 3, *dst_size)).shape == (1, 1000)
+
+
+@pytest.mark.parametrize('model_name, rect_size', [
+    ('cait_xxs24_224', (224, 320)),
+    ('cait_xxs24_224', (448, 112)),
+    ('convit_tiny', (224, 320)),
+    ('convit_tiny', (448, 112)),
+    ('crossvit_9_240', (240, 480)),
+    ('crossvit_9_240', (320, 240)),
+    ('crossvit_9_dagger_240', (240, 480)),
+    ('hiera_tiny_224', (224, 320)),
+    ('hiera_tiny_224', (512, 128)),
+    ('visformer_tiny', (224, 320)),
+    ('volo_d1_224', (224, 320)),
+    ('pit_ti_224', (224, 320)),
+])
+def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_name, rect_size):
+    import timm
+    from timm.models._hub import save_for_hf
+
+    src_model = timm.create_model(model_name, pretrained=False, img_size=rect_size)
+    save_dir = tmp_path / 'hf_ckpt'
+    save_for_hf(src_model, str(save_dir))
+
+    reloaded = timm.create_model(f'local-dir:{save_dir}', pretrained=True)
+    for key, value in src_model.state_dict().items():
+        assert torch.equal(reloaded.state_dict()[key], value), key
+
+    # Transposing the rectangular size has the same token count but different grid layout and must resample
+    transposed_size = (rect_size[1], rect_size[0])
+    transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=transposed_size)
+    pos_keys = [k for k in src_model.state_dict() if 'pos_embed' in k]
+    assert any(not torch.equal(transposed.state_dict()[k], src_model.state_dict()[k]) for k in pos_keys)
+    assert transposed(torch.randn(1, 3, *transposed_size)).shape == (1, 1000)
+
+
+def test_crossvit_preserves_non_divisible_branch_geometry_and_dagger_intermediates(tmp_path):
+    import timm
+
+    # Preserves existing crossvit_9_240 (320, 240) token counts (521 and 253) for checkpoint_path compat
+    m = timm.create_model('crossvit_9_240', pretrained=False, img_size=(320, 240))
+    assert m.pos_embed_0.shape[1] == 521
+    assert m.pos_embed_1.shape[1] == 253
+    ckpt_path = tmp_path / 'crossvit_320x240.pth'
+    torch.save(m.state_dict(), ckpt_path)
+    reloaded = timm.create_model(
+        'crossvit_9_240',
+        pretrained=False,
+        img_size=(320, 240),
+        checkpoint_path=str(ckpt_path),
+    )
+    assert torch.equal(reloaded.pos_embed_0, m.pos_embed_0)
+    assert torch.equal(reloaded.pos_embed_1, m.pos_embed_1)
+    assert reloaded(torch.randn(1, 3, 320, 240)).shape == (1, 1000)
+
+    # Multi-conv dagger models work at 288 and (320, 240) for both forward and forward_intermediates
+    for sz in ((288, 288), (320, 240)):
+        dagger = timm.create_model('crossvit_9_dagger_240', pretrained=False, img_size=sz)
+        x = torch.randn(1, 3, *sz)
+        assert dagger(x).shape == (1, 1000)
+        feats = dagger.forward_intermediates(x, intermediates_only=True)
+        assert len(feats) == dagger.num_branches * dagger.num_feature_blocks
+        assert feats[0].shape[-2:] == dagger.patch_embed[0].grid_size
+        assert feats[-1].shape[-2:] == dagger.patch_embed[1].grid_size
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer

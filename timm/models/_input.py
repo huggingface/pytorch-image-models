@@ -174,6 +174,18 @@ def get_model_input_config(model: nn.Module) -> Dict[str, Any]:
     )
 
 
+def get_pretrained_input_size(
+        model: nn.Module,
+        default: Tuple[int, int] = (224, 224),
+) -> Tuple[int, int]:
+    """Recover the source checkpoint spatial input size ``(H, W)`` from model metadata."""
+    source_args = getattr(model, 'pretrained_model_args', {})
+    size = source_args.get('img_size')
+    if size is None:
+        size = getattr(model, 'pretrained_cfg', {}).get('input_size', (3, *default))[-2:]
+    return _spatial_size(size)
+
+
 def get_pretrained_grid_size(
         model: nn.Module,
         patch_weight: Optional[Tensor],
@@ -182,11 +194,7 @@ def get_pretrained_grid_size(
     """Recover a source positional grid from checkpoint construction metadata and its patch kernel."""
     if patch_weight is None or patch_weight.ndim != 4:
         return None
-    source_args = getattr(model, 'pretrained_model_args', {})
-    size = source_args.get('img_size')
-    if size is None:
-        size = getattr(model, 'pretrained_cfg', {}).get('input_size', (3, 224, 224))[-2:]
-    size = _spatial_size(size)
+    size = get_pretrained_input_size(model)
     grid = tuple(s // p for s, p in zip(size, patch_weight.shape[-2:]))
     # Older/custom checkpoints may lack accurate size metadata. Preserve the
     # caller's existing fallback unless the source grid accounts for every token.

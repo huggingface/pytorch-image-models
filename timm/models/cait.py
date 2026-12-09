@@ -21,6 +21,7 @@ from timm.layers import (
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import get_pretrained_grid_size
 from ._manipulate import checkpoint, checkpoint_seq
 from ._registry import register_model, generate_default_cfgs
 
@@ -494,21 +495,28 @@ class Cait(nn.Module):
         return x
 
 
-def checkpoint_filter_fn(state_dict, model=None):
+def checkpoint_filter_fn(state_dict, model):
     if 'model' in state_dict:
         state_dict = state_dict['model']
     checkpoint_no_module = {}
     for k, v in state_dict.items():
         checkpoint_no_module[k.replace('module.', '')] = v
     # Resize the position embedding when loading at a different img_size than the pretrained weights.
-    if model is not None and 'pos_embed' in checkpoint_no_module and \
-            checkpoint_no_module['pos_embed'].shape != model.pos_embed.shape:
-        checkpoint_no_module['pos_embed'] = resample_abs_pos_embed(
-            checkpoint_no_module['pos_embed'],
-            new_size=model.patch_embed.grid_size,
-            num_prefix_tokens=0,
-            verbose=True,
+    if 'pos_embed' in checkpoint_no_module and checkpoint_no_module['pos_embed'].shape[-1] == model.pos_embed.shape[-1]:
+        v = checkpoint_no_module['pos_embed']
+        old_size = get_pretrained_grid_size(
+            model,
+            checkpoint_no_module.get('patch_embed.proj.weight'),
+            v.shape[1],
         )
+        if v.shape[1] != model.pos_embed.shape[1] or (old_size is not None and old_size != model.patch_embed.grid_size):
+            checkpoint_no_module['pos_embed'] = resample_abs_pos_embed(
+                v,
+                new_size=model.patch_embed.grid_size,
+                old_size=old_size,
+                num_prefix_tokens=0,
+                verbose=True,
+            )
     return checkpoint_no_module
 
 

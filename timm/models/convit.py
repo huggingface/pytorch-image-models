@@ -36,6 +36,7 @@ from timm.layers import (
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_module
+from ._input import get_pretrained_grid_size
 from ._registry import register_model, generate_default_cfgs
 
 
@@ -54,6 +55,7 @@ class GPSA(nn.Module):
             locality_strength: float = 1.,
             device=None,
             dtype=None,
+            grid_width: Optional[int] = None,
     ):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -62,6 +64,7 @@ class GPSA(nn.Module):
         head_dim = dim // num_heads
         self.scale = head_dim ** -0.5
         self.locality_strength = locality_strength
+        self.grid_width = grid_width
 
         self.qk = nn.Linear(dim, dim * 2, bias=qkv_bias, **dd)
         self.v = nn.Linear(dim, dim, bias=qkv_bias, **dd)
@@ -126,21 +129,14 @@ class GPSA(nn.Module):
         self.pos_proj.weight.data *= self.locality_strength
 
     def get_rel_indices(self, num_patches: int) -> torch.Tensor:
-        img_size = int(num_patches ** .5)
-        rel_indices = torch.zeros(1, num_patches, num_patches, 3)
-        ind = (
-                torch.arange(img_size, dtype=torch.float32).view(1, -1)
-                - torch.arange(img_size, dtype=torch.float32).view(-1, 1)
-        )
-        indx = ind.repeat(img_size, img_size)
-        indy = ind.repeat_interleave(img_size, dim=0).repeat_interleave(img_size, dim=1)
-        indd = indx ** 2 + indy ** 2
-        rel_indices[:, :, :, 2] = indd.unsqueeze(0)
-        rel_indices[:, :, :, 1] = indy.unsqueeze(0)
-        rel_indices[:, :, :, 0] = indx.unsqueeze(0)
-        device = self.qk.weight.device
-        dtype = self.qk.weight.dtype
-        return rel_indices.to(device=device, dtype=dtype)
+        width = self.grid_width if self.grid_width is not None else int(num_patches ** .5)
+        patches = torch.arange(num_patches, device=self.qk.weight.device, dtype=torch.float32)
+        x = patches % width
+        y = patches // width
+        dx = x[None, :] - x[:, None]
+        dy = y[None, :] - y[:, None]
+        rel_indices = torch.stack((dx, dy, dx.square() + dy.square()), dim=-1)
+        return rel_indices.unsqueeze(0).to(self.qk.weight.dtype)
 
     def init_non_persistent_buffers(self) -> None:
         """Recompute the cached relative position indices for the current resolution."""
@@ -225,6 +221,7 @@ class Block(nn.Module):
             locality_strength: float = 1.,
             device=None,
             dtype=None,
+            grid_width: Optional[int] = None,
     ):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -238,6 +235,7 @@ class Block(nn.Module):
                 attn_drop=attn_drop,
                 proj_drop=proj_drop,
                 locality_strength=locality_strength,
+                grid_width=grid_width,
                 **dd,
             )
         else:
@@ -347,6 +345,7 @@ class ConVit(nn.Module):
                 norm_layer=norm_layer,
                 use_gpsa=i < local_up_to_layer,
                 locality_strength=locality_strength,
+                grid_width=self.patch_embed.grid_size[1],
                 **dd,
             ) for i in range(depth)])
         self.norm = norm_layer(embed_dim, **dd)
@@ -519,13 +518,21 @@ class ConVit(nn.Module):
 def checkpoint_filter_fn(state_dict, model):
     """Resize the position embedding when loading at a different img_size than the pretrained weights."""
     target = getattr(model, 'pos_embed', None)
-    if 'pos_embed' in state_dict and target is not None and state_dict['pos_embed'].shape != target.shape:
-        state_dict['pos_embed'] = resample_abs_pos_embed(
-            state_dict['pos_embed'],
-            new_size=model.patch_embed.grid_size,
-            num_prefix_tokens=0,
-            verbose=True,
+    if 'pos_embed' in state_dict and target is not None and state_dict['pos_embed'].shape[-1] == target.shape[-1]:
+        v = state_dict['pos_embed']
+        old_size = get_pretrained_grid_size(
+            model,
+            state_dict.get('patch_embed.proj.weight'),
+            v.shape[1],
         )
+        if v.shape[1] != target.shape[1] or (old_size is not None and old_size != model.patch_embed.grid_size):
+            state_dict['pos_embed'] = resample_abs_pos_embed(
+                v,
+                new_size=model.patch_embed.grid_size,
+                old_size=old_size,
+                num_prefix_tokens=0,
+                verbose=True,
+            )
     return state_dict
 
 
