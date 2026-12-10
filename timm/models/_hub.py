@@ -44,7 +44,7 @@ except ImportError:
 _logger = logging.getLogger(__name__)
 
 __all__ = ['get_cache_dir', 'download_cached_file', 'has_hf_hub', 'hf_split', 'load_model_config_from_hf',
-           'load_state_dict_from_hf', 'save_for_hf', 'push_to_hf_hub']
+           'load_state_dict_from_hf', 'save_config_for_hf', 'save_for_hf', 'push_to_hf_hub']
 
 # Default name for a weights file hosted on the Huggingface Hub.
 HF_WEIGHTS_NAME = "pytorch_model.bin"  # default pytorch pkl
@@ -356,19 +356,14 @@ def load_custom_from_hf(
     return model.load_pretrained(cached_file)
 
 
-def save_config_for_hf(
+def _build_hf_config(
         model: torch.nn.Module,
-        config_path: str,
         model_config: Optional[dict] = None,
         model_args: Optional[dict] = None,
         data_config: Optional[dict] = None,
-):
-    """Export configuration describing the current weights without modifying their source config.
-
-    Reconstruction arguments are recorded by the model factory and supported resize
-    methods. Pass ``model_args`` for explicit serializable replacements, and
-    ``data_config`` for the preprocessing used with the exported checkpoint.
-    """
+        dataset_info: Optional[Any] = None,
+) -> str:
+    """Validate export settings and serialize ``config.json`` content in memory."""
     from timm.data.model_config import resolve_input_data_config
 
     model_config = deepcopy(model_config or {})
@@ -437,27 +432,85 @@ def save_config_for_hf(
             " Renaming provided 'labels' field to 'label_names'.")
         model_config.setdefault('label_names', model_config.pop('labels'))
 
-    label_names = model_config.pop('label_names', None)
+    info_label_cfg: Dict[str, Any] = {}
+    if dataset_info is not None:
+        from timm.data.dataset_info import dataset_info_to_label_config, load_dataset_info
+
+        resolved_info = load_dataset_info(dataset_info, required=True)
+        label_indices = resolved_info.label_indices()
+        if model.num_classes <= 0 or any(idx < 0 or idx >= model.num_classes for idx in label_indices):
+            raise ValueError(
+                f'Dataset info label indices (max={max(label_indices) if label_indices else None}, '
+                f'count={len(label_indices)}) do not fit model num_classes ({model.num_classes}).'
+            )
+        info_label_cfg = dataset_info_to_label_config(resolved_info)
+        if isinstance(info_label_cfg.get('label_names'), list) and len(label_indices) < model.num_classes:
+            _logger.warning(
+                f'Dataset info provides {len(label_indices)} label names for a model with '
+                f'{model.num_classes} classes.'
+            )
+
+    explicit_label_names = model_config.pop('label_names', None)
+    explicit_label_descriptions = model_config.pop('label_descriptions', None)
+
+    label_names = explicit_label_names if explicit_label_names is not None else info_label_cfg.get('label_names')
+    if explicit_label_descriptions is not None:
+        label_descriptions = explicit_label_descriptions
+    elif explicit_label_names is None:
+        label_descriptions = info_label_cfg.get('label_descriptions')
+    else:
+        label_descriptions = None
+
     if label_names:
         assert isinstance(label_names, (dict, list, tuple))
         # map label id (classifier index) -> unique label name (ie synset for ImageNet, MID for OpenImages)
         # can be a dict id: name if there are id gaps, or tuple/list if no gaps.
         hf_config['label_names'] = label_names
+        pretrained_cfg.pop('label_names', None)
+        pretrained_cfg.pop('label_descriptions', None)
 
-    label_descriptions = model_config.pop('label_descriptions', None)
     if label_descriptions:
         assert isinstance(label_descriptions, dict)
         # maps label names -> descriptions
         hf_config['label_descriptions'] = label_descriptions
+        pretrained_cfg.pop('label_descriptions', None)
 
     if current_args:
         hf_config['model_args'] = current_args
 
     hf_config['pretrained_cfg'] = pretrained_cfg
     hf_config.update(model_config)
+    return json.dumps(hf_config, indent=2)
 
+
+def save_config_for_hf(
+        model: torch.nn.Module,
+        config_path: str,
+        model_config: Optional[dict] = None,
+        model_args: Optional[dict] = None,
+        data_config: Optional[dict] = None,
+        dataset_info: Optional[Any] = None,
+):
+    """Export configuration describing the current weights without modifying their source config.
+
+    Reconstruction arguments are recorded by the model factory and supported resize
+    methods. Pass ``model_args`` for explicit serializable replacements,
+    ``data_config`` for the preprocessing used with the exported checkpoint, and
+    ``dataset_info`` (a ``DatasetInfo``, metadata dict, or path accepted by
+    ``load_dataset_info``, e.g. ``label_info.json``) to attach class labels.
+    Note that sparse/dict ``label_names`` (e.g. ``{"1": "cat"}``) round-trip in native
+    ``timm``, whereas downstream loaders such as ``transformers`` expect a dense
+    ``label_names`` list covering ``0..num_classes-1``.
+    """
+    config_json = _build_hf_config(
+        model,
+        model_config=model_config,
+        model_args=model_args,
+        data_config=data_config,
+        dataset_info=dataset_info,
+    )
     with Path(config_path).open('w') as f:
-        json.dump(hf_config, f, indent=2)
+        f.write(config_json)
 
 
 def save_for_hf(
@@ -467,28 +520,34 @@ def save_for_hf(
         model_args: Optional[dict] = None,
         safe_serialization: Union[bool, Literal["both"]] = False,
         data_config: Optional[dict] = None,
+        dataset_info: Optional[Any] = None,
 ):
     """Save native weights and their current model and preprocessing configuration."""
     assert has_hf_hub(True)
+    if safe_serialization is True or safe_serialization == "both":
+        assert _has_safetensors, "`pip install safetensors` to use .safetensors"
+
+    # Validate and serialize config.json before modifying any files on disk.
+    config_json = _build_hf_config(
+        model,
+        model_config=model_config,
+        model_args=model_args,
+        data_config=data_config,
+        dataset_info=dataset_info,
+    )
+
     save_directory = Path(save_directory)
     save_directory.mkdir(exist_ok=True, parents=True)
 
     # Save model weights, either safely (using safetensors), or using legacy pytorch approach or both.
     tensors = model.state_dict()
     if safe_serialization is True or safe_serialization == "both":
-        assert _has_safetensors, "`pip install safetensors` to use .safetensors"
         safetensors.torch.save_file(tensors, save_directory / HF_SAFE_WEIGHTS_NAME)
     if safe_serialization is False or safe_serialization == "both":
         torch.save(tensors, save_directory / HF_WEIGHTS_NAME)
 
-    config_path = save_directory / 'config.json'
-    save_config_for_hf(
-        model,
-        config_path,
-        model_config=model_config,
-        model_args=model_args,
-        data_config=data_config,
-    )
+    with (save_directory / 'config.json').open('w') as f:
+        f.write(config_json)
 
 
 def push_to_hf_hub(
@@ -505,12 +564,15 @@ def push_to_hf_hub(
         task_name: str = 'image-classification',
         safe_serialization: Union[bool, Literal["both"]] = 'both',
         data_config: Optional[dict] = None,
+        dataset_info: Optional[Any] = None,
 ):
     """
     Arguments:
         (...)
         model_args: Explicit reconstruction arguments supplementing those recorded by the factory.
         data_config: Preprocessing used with the exported checkpoint, including input size and normalization.
+        dataset_info: Optional ``DatasetInfo``, metadata dict, or file path (e.g. ``label_info.json``)
+            supplying ``label_names`` / ``label_descriptions`` for ``config.json``.
         safe_serialization (`bool` or `"both"`, *optional*, defaults to `False`):
             Whether to save the model using `safetensors` or the traditional PyTorch way (that uses `pickle`).
             Can be set to `"both"` in order to push both safe and unsafe weights.
@@ -535,6 +597,7 @@ def push_to_hf_hub(
             model_config=model_config,
             model_args=model_args,
             data_config=data_config,
+            dataset_info=dataset_info,
             safe_serialization=safe_serialization,
         )
 
