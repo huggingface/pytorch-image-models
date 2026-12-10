@@ -1210,8 +1210,10 @@ def _varlen_supported(x: torch.Tensor) -> bool:
 
 
 def _flex_supported(x: torch.Tensor) -> bool:
-    """ FlexAttention does not support backward on CPU; require gradients disabled on CPU. """
-    return not (x.device.type == 'cpu' and torch.is_grad_enabled())
+    """ FlexAttention falls back to dense SDPA on CPU. """
+    # CPU flex_attention lacks backward support, triggers slow C++ Inductor compiles,
+    # and hits upstream AVX2 C++ codegen bugs (compile errors / NaNs).
+    return x.device.type != 'cpu'
 
 
 class NaFlexVit(nn.Module):
