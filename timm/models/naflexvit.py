@@ -91,8 +91,10 @@ class NaFlexVitCfg:
     # Attention backend for NaFlex (padded patch sequence) inputs:
     #  None / 'auto': 'sdpa' when fused_attn enabled else 'eager', 'eager': manual matmul/softmax,
     #  'sdpa': dense (or key-only) mask w/ F.sdpa, 'varlen': pack valid tokens and use varlen (Flash / cuDNN)
-    #  attention, 'flex': FlexAttention w/ block mask. No masking / packing for any backend if patch_valid is None,
-    #  pass None for batches w/o padding (check on the CPU, e.g. at collate) to use the fastest unmasked kernels.
+    #  attention (CUDA half precision only, falls back to dense SDPA on CPU / fp32), 'flex': FlexAttention
+    #  w/ block mask (CPU inference requires torch.no_grad(); falls back to dense SDPA on CPU w/ grad enabled).
+    #  No masking / packing for any backend if patch_valid is None; pass None for batches w/o padding
+    #  (check on the CPU, e.g. at collate) to use the fastest unmasked kernels.
     attn_backend: Optional[str] = None
 
     # Regularization
@@ -1207,6 +1209,11 @@ def _varlen_supported(x: torch.Tensor) -> bool:
     return x.dtype in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled('cuda')
 
 
+def _flex_supported(x: torch.Tensor) -> bool:
+    """ FlexAttention does not support backward on CPU; require gradients disabled on CPU. """
+    return not (x.device.type == 'cpu' and torch.is_grad_enabled())
+
+
 class NaFlexVit(nn.Module):
     """NaFlexVit: Vision Transformer with NaFlex support for flexible input handling.
 
@@ -1808,9 +1815,14 @@ class NaFlexVit(nn.Module):
         """
         if attn_mask is not None or patch_valid is None or self.attn_backend not in ('varlen', 'flex'):
             return x, attn_mask, rope_embeds, None
-        if (self.attn_backend == 'varlen' and not _varlen_supported(x)) or not self._blocks_match_backend():
-            # fall back to a dense mask: varlen kernels are CUDA half precision only (e.g. fp32 / CPU eval), and
-            # eager / mismatched blocks can't consume varlen / flex masks
+        if (
+            (self.attn_backend == 'varlen' and not _varlen_supported(x))
+            or (self.attn_backend == 'flex' and not _flex_supported(x))
+            or not self._blocks_match_backend()
+        ):
+            # fall back to a dense mask: varlen kernels are CUDA half precision only (e.g. fp32 / CPU eval),
+            # CPU flex does not support backward (needs torch.no_grad()), and eager / mismatched blocks
+            # can't consume varlen / flex masks
             attn_mask = self._create_dense_attn_mask(patch_valid, x.dtype)
             return x, attn_mask, rope_embeds, None
         if self.attn_backend == 'flex':
@@ -2187,7 +2199,6 @@ class NaFlexVit(nn.Module):
             else:
                 patches = x
             _assert(patch_coord is not None, "patch_coord is required in naflex mode")
-            _assert(patch_valid is not None, "patch_valid is required in naflex mode")
 
             features = self.forward_features(
                 patches=patches,
