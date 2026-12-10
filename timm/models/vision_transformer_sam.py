@@ -678,8 +678,9 @@ def checkpoint_filter_fn(
         state_dict,
         model,
 ):
-    """ Remap SAM checkpoints -> timm """
+    """ Remap SAM checkpoints -> timm and resize position embeddings when img_size changes. """
     sam_checkpoint = 'image_encoder.patch_embed.proj.weight' in state_dict
+    model_state = model.state_dict() if model is not None else {}
     out_dict = {}
     for k, v in state_dict.items():
         if k.startswith('image_encoder.'):
@@ -688,6 +689,33 @@ def checkpoint_filter_fn(
         else:
             if sam_checkpoint:
                 continue
+        if k == 'pos_embed':
+            target = getattr(model, 'pos_embed', None)
+            if (
+                    target is not None
+                    and v.ndim == 4
+                    and v.shape != target.shape
+                    and v.shape[-1] == target.shape[-1]
+            ):
+                v = resample_abs_pos_embed_nhwc(
+                    v,
+                    new_size=tuple(target.shape[1:3]),
+                    verbose=True,
+                )
+        elif k.endswith(('.rel_pos_h', '.rel_pos_w')) and k in model_state:
+            target = model_state[k]
+            if (
+                    v.ndim == 2
+                    and target.ndim == 2
+                    and v.shape[0] != target.shape[0]
+                    and v.shape[1] == target.shape[1]
+            ):
+                orig_dtype = v.dtype
+                v = F.interpolate(
+                    v.float().reshape(1, v.shape[0], -1).permute(0, 2, 1),
+                    size=target.shape[0],
+                    mode='linear',
+                ).reshape(-1, target.shape[0]).permute(1, 0).contiguous().to(orig_dtype)
         out_dict[k] = v
     return out_dict
 

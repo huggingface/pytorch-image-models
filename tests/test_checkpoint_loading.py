@@ -807,3 +807,169 @@ def test_load_pretrained_url_loads_cached_weights_safely(tmp_path, monkeypatch):
     )
     assert torch.allclose(model.weight, expected['weight'])
     assert torch.allclose(model.bias, expected['bias'])
+
+
+def test_samvit_checkpoint_resizes_pos_and_rel_pos_for_new_img_size(tmp_path):
+    import torch.nn.functional as F
+    import timm
+    from timm.layers import resample_abs_pos_embed_nhwc
+    from timm.models._hub import save_for_hf
+
+    def _seed_pos_tables(model):
+        gen = torch.Generator().manual_seed(42)
+        with torch.no_grad():
+            if model.pos_embed is not None:
+                model.pos_embed.copy_(torch.randn(model.pos_embed.shape, generator=gen))
+            for blk in model.blocks:
+                if blk.attn.use_rel_pos:
+                    blk.attn.rel_pos_h.copy_(torch.randn(blk.attn.rel_pos_h.shape, generator=gen))
+                    blk.attn.rel_pos_w.copy_(torch.randn(blk.attn.rel_pos_w.shape, generator=gen))
+
+    def _interp_rel_pos(rel_pos, new_len):
+        orig_dtype = rel_pos.dtype
+        return F.interpolate(
+            rel_pos.float().reshape(1, rel_pos.shape[0], -1).permute(0, 2, 1),
+            size=new_len,
+            mode='linear',
+        ).reshape(-1, new_len).permute(1, 0).contiguous().to(orig_dtype)
+
+    kw = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=[1], window_size=4, neck_chans=32)
+    src_model = timm.create_model('samvit_base_patch16', pretrained=False, img_size=256, **kw)
+    _seed_pos_tables(src_model)
+    src_sd = {k: v.clone() for k, v in src_model.state_dict().items()}
+    ckpt_path = tmp_path / 'samvit_timm.pth'
+    torch.save(src_sd, ckpt_path)
+
+    # Square downsample: pos_embed + global attn rel_pos_h/w resize; windowed block rel_pos stays intact
+    dst_sq = timm.create_model(
+        'samvit_base_patch16',
+        pretrained=True,
+        img_size=128,
+        pretrained_cfg_overlay=dict(file=str(ckpt_path)),
+        **kw,
+    ).eval()
+    dst_sq_sd = dst_sq.state_dict()
+    resized = {'pos_embed', 'blocks.1.attn.rel_pos_h', 'blocks.1.attn.rel_pos_w'}
+    assert dst_sq.pos_embed.shape == (1, 8, 8, 64)
+    assert dst_sq.blocks[1].attn.rel_pos_h.shape == (15, 16)
+    assert dst_sq.blocks[1].attn.rel_pos_w.shape == (15, 16)
+    torch.testing.assert_close(
+        dst_sq.pos_embed,
+        resample_abs_pos_embed_nhwc(src_sd['pos_embed'], (8, 8)),
+    )
+    torch.testing.assert_close(
+        dst_sq.blocks[1].attn.rel_pos_h,
+        _interp_rel_pos(src_sd['blocks.1.attn.rel_pos_h'], 15),
+    )
+    torch.testing.assert_close(
+        dst_sq.blocks[1].attn.rel_pos_w,
+        _interp_rel_pos(src_sd['blocks.1.attn.rel_pos_w'], 15),
+    )
+    for k, v in src_sd.items():
+        if k not in resized:
+            assert torch.equal(dst_sq_sd[k], v), k
+    with torch.inference_mode():
+        assert dst_sq(torch.randn(1, 3, 128, 128)).shape == (1, 32)
+
+    # Rectangular resize + CPU float16 checkpoint
+    fp16_sd = {k: v.half() for k, v in src_sd.items()}
+    ckpt_fp16 = tmp_path / 'samvit_fp16.pth'
+    torch.save(fp16_sd, ckpt_fp16)
+    dst_rect = timm.create_model(
+        'samvit_base_patch16',
+        pretrained=True,
+        img_size=(128, 192),
+        pretrained_cfg_overlay=dict(file=str(ckpt_fp16)),
+        **kw,
+    ).eval()
+    assert dst_rect.pos_embed.shape == (1, 8, 12, 64)
+    assert dst_rect.blocks[1].attn.rel_pos_h.shape == (15, 16)
+    assert dst_rect.blocks[1].attn.rel_pos_w.shape == (23, 16)
+    torch.testing.assert_close(
+        dst_rect.pos_embed,
+        resample_abs_pos_embed_nhwc(fp16_sd['pos_embed'], (8, 12)).float(),
+    )
+    torch.testing.assert_close(
+        dst_rect.blocks[1].attn.rel_pos_h,
+        _interp_rel_pos(fp16_sd['blocks.1.attn.rel_pos_h'], 15).float(),
+    )
+    torch.testing.assert_close(
+        dst_rect.blocks[1].attn.rel_pos_w,
+        _interp_rel_pos(fp16_sd['blocks.1.attn.rel_pos_w'], 23).float(),
+    )
+    with torch.inference_mode():
+        assert dst_rect(torch.randn(1, 3, 128, 192)).shape == (1, 32)
+
+    # Native Meta SAM image_encoder.* + mlp.lin* checkpoint with rectangular resize
+    meta_sd = {'image_encoder.' + k.replace('mlp.fc', 'mlp.lin'): v for k, v in src_sd.items()}
+    meta_sd['mask_decoder.dummy'] = torch.zeros(1)
+    ckpt_meta = tmp_path / 'samvit_meta.pth'
+    torch.save(meta_sd, ckpt_meta)
+    dst_meta = timm.create_model(
+        'samvit_base_patch16',
+        pretrained=True,
+        img_size=(128, 192),
+        pretrained_cfg_overlay=dict(file=str(ckpt_meta)),
+        **kw,
+    ).eval()
+    dst_meta_sd = dst_meta.state_dict()
+    torch.testing.assert_close(
+        dst_meta.pos_embed,
+        resample_abs_pos_embed_nhwc(src_sd['pos_embed'], (8, 12)),
+    )
+    for k in ('blocks.0.mlp.fc1.weight', 'blocks.0.mlp.fc1.bias', 'blocks.1.mlp.fc2.weight', 'blocks.1.mlp.fc2.bias'):
+        assert torch.equal(dst_meta_sd[k], src_sd[k]), k
+    with torch.inference_mode():
+        assert dst_meta(torch.randn(1, 3, 128, 192)).shape == (1, 32)
+
+    # use_abs_pos=False variant (samvit_base_patch16_224) still resizes global rel_pos_h/w
+    kw224 = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=[1], window_size=4)
+    src_224 = timm.create_model('samvit_base_patch16_224', pretrained=False, img_size=128, **kw224)
+    _seed_pos_tables(src_224)
+    src_224_sd = {k: v.clone() for k, v in src_224.state_dict().items()}
+    ckpt_224 = tmp_path / 'samvit_224.pth'
+    torch.save(src_224_sd, ckpt_224)
+    dst_224 = timm.create_model(
+        'samvit_base_patch16_224',
+        pretrained=True,
+        img_size=(160, 192),
+        pretrained_cfg_overlay=dict(file=str(ckpt_224)),
+        **kw224,
+    ).eval()
+    assert dst_224.pos_embed is None
+    torch.testing.assert_close(
+        dst_224.blocks[1].attn.rel_pos_h,
+        _interp_rel_pos(src_224_sd['blocks.1.attn.rel_pos_h'], 19),
+    )
+    torch.testing.assert_close(
+        dst_224.blocks[1].attn.rel_pos_w,
+        _interp_rel_pos(src_224_sd['blocks.1.attn.rel_pos_w'], 23),
+    )
+    with torch.inference_mode():
+        assert dst_224(torch.randn(1, 3, 160, 192)).shape == (1, 1000)
+
+    # Rectangular HF save/load roundtrip preserves exact non-zero weights and transposed img_size resamples
+    save_dir = tmp_path / 'hf_samvit'
+    src_rect = timm.create_model('samvit_base_patch16', pretrained=False, img_size=(128, 192), **kw)
+    _seed_pos_tables(src_rect)
+    src_rect_sd = {k: v.clone() for k, v in src_rect.state_dict().items()}
+    save_for_hf(src_rect, str(save_dir))
+    reloaded = timm.create_model(f'local-dir:{save_dir}', pretrained=True, **kw)
+    reloaded_sd = reloaded.state_dict()
+    for k, v in src_rect_sd.items():
+        assert torch.equal(reloaded_sd[k], v), k
+    transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=(192, 128), **kw).eval()
+    torch.testing.assert_close(
+        transposed.pos_embed,
+        resample_abs_pos_embed_nhwc(src_rect_sd['pos_embed'], (12, 8)),
+    )
+    torch.testing.assert_close(
+        transposed.blocks[1].attn.rel_pos_h,
+        _interp_rel_pos(src_rect_sd['blocks.1.attn.rel_pos_h'], 23),
+    )
+    torch.testing.assert_close(
+        transposed.blocks[1].attn.rel_pos_w,
+        _interp_rel_pos(src_rect_sd['blocks.1.attn.rel_pos_w'], 15),
+    )
+    with torch.inference_mode():
+        assert transposed(torch.randn(1, 3, 192, 128)).shape == (1, 32)
