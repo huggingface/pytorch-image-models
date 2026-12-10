@@ -1807,11 +1807,15 @@ def test_naflexvit_no_padding_patch_valid_none(global_pool):
 
 
 @pytest.mark.base
-def test_naflexvit_flex_cpu_grad_fallback():
+def test_naflexvit_flex_cpu_fallback():
     from timm.layers.attention_flex import has_flex
-    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg, _flex_supported
     if not has_flex:
         pytest.skip('torch flex attention not available')
+
+    assert not _flex_supported(torch.zeros(1))
+    with torch.no_grad():
+        assert not _flex_supported(torch.zeros(1))
 
     base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='avg', reg_tokens=2)
     torch.manual_seed(0)
@@ -1820,7 +1824,7 @@ def test_naflexvit_flex_cpu_grad_fallback():
     model.load_state_dict(ref.state_dict())
     inputs = _naflex_attn_backend_inputs()
 
-    # With gradients enabled on CPU (both train and eval without no_grad), flex falls back to dense SDPA
+    # On CPU, flex falls back to dense SDPA in both train/grad and eval/no_grad modes
     model.train()
     ref.train()
     out_train = model(inputs)
@@ -1835,11 +1839,10 @@ def test_naflexvit_flex_cpu_grad_fallback():
     out_ref_eval = ref(inputs)
     torch.testing.assert_close(out_eval_grad, out_ref_eval, atol=1e-5, rtol=1e-5)
 
-    # With torch.no_grad(), CPU FlexAttention runs directly
     with torch.no_grad():
         out_eval_nograd = model(inputs)
         out_ref_nograd = ref(inputs)
-    torch.testing.assert_close(out_eval_nograd, out_ref_nograd, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(out_eval_nograd, out_ref_nograd, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.base
