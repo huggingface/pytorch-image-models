@@ -677,3 +677,77 @@ def test_flex_padding_mask_semantics(symmetric, num_prefix_tokens):
         expected = full_valid[:, None, :].expand(B, N, N)
     assert torch.equal(out, expected)
 
+
+def test_varlen_meta_and_qk_norm_amp_bf16():
+    import dataclasses
+    from timm.layers import AttentionFlex, VarlenMeta, build_flex_padding_mask, build_varlen_meta, pack_tokens, unpack_tokens
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    # Plain __slots__ class (not dataclass) so FSDP2 input casting does not reconstruct copies per block
+    assert not dataclasses.is_dataclass(VarlenMeta)
+
+    if not torch.cuda.is_available():
+        return
+    backends = [b for b, ok in [('varlen', has_varlen), ('flex', has_flex)] if ok]
+    if not backends:
+        return
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 16, 64, device='cuda')
+    valid = torch.ones(2, 16, dtype=torch.bool, device='cuda')
+    valid[1, 11:] = False
+    dense_mask = valid[:, None, None, :]
+
+    # qk_norm=True with rope=None promotes q/k to fp32 under amp_bf16 while v stays bf16
+    ref = AttentionFlex(64, num_heads=4, qk_norm=True, norm_layer=nn.LayerNorm, attn_backend='sdpa').cuda().train()
+    with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+        y_ref = ref(x, attn_mask=dense_mask)
+
+    for backend in backends:
+        m = AttentionFlex(64, num_heads=4, qk_norm=True, norm_layer=nn.LayerNorm, attn_backend=backend).cuda().train()
+        m.load_state_dict(ref.state_dict())
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            if backend == 'varlen':
+                meta = build_varlen_meta(valid)
+                y = unpack_tokens(m(pack_tokens(x, meta), attn_mask=meta), meta)
+            else:
+                bm = build_flex_padding_mask(valid, symmetric=False)
+                y = m(x, attn_mask=bm)
+            y[valid].sum().backward()
+        torch.testing.assert_close(y[valid].float(), y_ref[valid].float(), atol=5e-2, rtol=0)
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA memory check for compiled flex mask')
+def test_flex_padding_mask_memory_and_many_shapes():
+    from timm.layers import build_flex_padding_mask
+    from timm.layers.attention_flex import has_flex
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+
+    # Run >8 distinct (B, P) shapes alternating grad-enabled (train) and no_grad (eval) across
+    # two prefix configs (0 and 4) including B=1 and P=4096 to verify the compiled builder does
+    # not recompile per grad mode or fall back to eager (~2.6 GiB)
+    shapes = [
+        (1, 128), (16, 64), (16, 128), (16, 192), (16, 256),
+        (16, 384), (16, 512), (16, 576), (16, 784), (16, 1024), (16, 4096),
+    ]
+    peaks = {}
+    for npt in (0, 4):
+        for i, (B, P) in enumerate(shapes):
+            valid = torch.ones(B, P, dtype=torch.bool, device='cuda')
+            valid[:, -3:] = False
+            grad_ctx = torch.enable_grad() if (i % 2 == 0) else torch.no_grad()
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            with grad_ctx:
+                bm = build_flex_padding_mask(valid, num_prefix_tokens=npt, symmetric=True)
+            torch.cuda.synchronize()
+            peaks[(npt, B, P)] = (torch.cuda.max_memory_allocated() - before) / (1024 ** 2)
+            del bm
+
+    for npt in (0, 4):
+        assert peaks[(npt, 16, 1024)] < 16.0, f"Unexpected peak memory at npt={npt}, (16, 1024): {peaks[(npt, 16, 1024)]:.2f} MiB"
+        assert peaks[(npt, 16, 4096)] < 32.0, f"Unexpected peak memory at npt={npt}, (16, 4096): {peaks[(npt, 16, 4096)]:.2f} MiB"
+

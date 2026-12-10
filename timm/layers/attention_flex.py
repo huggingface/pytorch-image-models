@@ -11,7 +11,6 @@ or CPU / fp32 eval fallback). Passing a mismatched structured mask raises TypeEr
 
 Not TorchScript compatible; FX traceable with 'eager' and 'sdpa' backends.
 """
-from dataclasses import dataclass
 from functools import partial
 import inspect
 from typing import Any, Callable, Dict, Optional, Tuple, Type, Union
@@ -94,18 +93,37 @@ def rope_num_prefix_tokens(rope: torch.Tensor, num_tokens: int, num_prefix_token
     return 0 if rope.shape[-2] == num_tokens else num_prefix_tokens
 
 
-@dataclass
 class VarlenMeta:
-    """Packing metadata for varlen attention over a padded batch."""
-    cu_seqlens: torch.Tensor  # int32 [B + 1]
-    max_seqlen: int
-    indices: torch.Tensor  # flat indices of valid tokens in the [B * N] padded layout
-    batch_size: int
-    seq_len: int
+    """Packing metadata for varlen attention over a padded batch.
+
+    Plain class (not a dataclass) so FSDP2 input casting and pytree traversals do not
+    reconstruct copies per block call.
+    """
+    __slots__ = ('cu_seqlens', 'max_seqlen', 'indices', 'batch_size', 'seq_len')
+
+    def __init__(
+            self,
+            cu_seqlens: torch.Tensor,
+            max_seqlen: int,
+            indices: torch.Tensor,
+            batch_size: int,
+            seq_len: int,
+    ) -> None:
+        self.cu_seqlens = cu_seqlens  # int32 [B + 1]
+        self.max_seqlen = max_seqlen
+        self.indices = indices  # flat indices of valid tokens in the [B * N] padded layout
+        self.batch_size = batch_size
+        self.seq_len = seq_len
 
 
 def build_varlen_meta(valid: torch.Tensor) -> VarlenMeta:
-    """Build packing metadata from a [B, N] bool validity mask. Valid tokens need not be contiguous."""
+    """Build packing metadata from a [B, N] bool validity mask. Valid tokens need not be contiguous.
+
+    Note on ``torch.compile``: ordinary ``torch.compile`` works across varying sequence lengths with
+    graph breaks during packing (``nonzero`` and ``lengths.max().item()``). ``fullgraph=True`` is
+    currently unsupported due to the data-dependent ``max_seqlen`` and upstream ``varlen_attn``
+    compiled backward limitations.
+    """
     B, N = valid.shape
     lengths = valid.sum(1, dtype=torch.int32)
     cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
@@ -132,23 +150,14 @@ def unpack_tokens(x: torch.Tensor, meta: VarlenMeta) -> torch.Tensor:
     return out.reshape(meta.batch_size, meta.seq_len, *x.shape[1:])
 
 
-def build_flex_padding_mask(
+_compiler_disable = torch.compiler.disable if hasattr(torch, 'compiler') else (lambda fn: fn)
+
+
+def _build_flex_padding_mask_impl(
         valid: torch.Tensor,
         num_prefix_tokens: int = 0,
         symmetric: bool = False,
 ) -> 'BlockMask':
-    """FlexAttention block mask from a [B, P] bool patch validity mask (+ leading valid prefix tokens).
-
-    Keys must be valid. If symmetric, queries must be valid too (padded query rows attend to themselves only).
-    Leading prefix tokens are handled via index offset inside `mask_mod` rather than `torch.cat` / `F.pad`,
-    which avoids an Inductor lowering failure (`BLOCK_N != XBLOCK`) when `torch.compile` inlines a computed
-    `cat` buffer into the `flex_attention` template.
-    NOTE: Requires PyTorch >= 2.6 (2.5.x rounds sequence lengths up to BLOCK_SIZE before invoking `mask_mod`).
-    If `valid` itself comes from a compiled upstream op such as `patch_drop`'s `gather`, verify
-    `torch.compile` compatibility across PyTorch versions (currently tested clean on PyTorch 2.15).
-    """
-    assert has_flex
-    valid = valid.bool().contiguous()
     B, P = valid.shape
     N = P + num_prefix_tokens
 
@@ -172,9 +181,41 @@ def build_flex_padding_mask(
     return create_block_mask(mask_mod, B, None, N, N, device=valid.device)
 
 
+@_compiler_disable
+def build_flex_padding_mask(
+        valid: torch.Tensor,
+        num_prefix_tokens: int = 0,
+        symmetric: bool = False,
+) -> 'BlockMask':
+    """FlexAttention block mask from a [B, P] bool patch validity mask (+ leading valid prefix tokens).
+
+    Keys must be valid. If symmetric, queries must be valid too (padded query rows attend to themselves only).
+    Leading prefix tokens are handled via index offset inside `mask_mod` rather than `torch.cat` / `F.pad`,
+    which avoids an Inductor lowering failure (`BLOCK_N != XBLOCK`) when `torch.compile` inlines a computed
+    `cat` buffer into the `flex_attention` template.
+
+    Built via a separately compiled dynamic-shape helper outside any outer ``torch.compile`` graph:
+    - Fuses mask construction for eager callers (avoids multi-GiB dense temporaries at long sequence lengths
+      without per-shape recompilation for a given ``(num_prefix_tokens, symmetric)`` configuration).
+    - NOTE (revisit when upstream PyTorch Inductor bug is fixed): ``@torch.compiler.disable`` works around an
+      Inductor symbolic-shape ``CantSplit`` error on PyTorch 2.15 when ``create_block_mask`` is traced inside
+      an outer compiled model graph across changing sequence lengths (e.g. 128 -> 256 patches in training).
+      For fixed-shape ``torch.compile(..., fullgraph=True)`` inference, pre-build the ``BlockMask`` via
+      ``build_flex_padding_mask(...)`` outside the compiled model and pass it as ``attn_mask``.
+    NOTE: Requires PyTorch >= 2.6 (2.5.x rounds sequence lengths up to BLOCK_SIZE before invoking `mask_mod`).
+    """
+    assert has_flex
+    valid = valid.bool().contiguous()
+    if valid.device.type == 'cpu':
+        return _build_flex_padding_mask_impl(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
+    with torch.no_grad():
+        return _get_compiled_flex_mask()(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
+
+
 ATTN_BACKENDS = ('eager', 'sdpa', 'varlen', 'flex')
 AttnMask = Union[torch.Tensor, VarlenMeta, 'BlockMask', None]
 _compiled_flex = None
+_compiled_flex_mask = None
 
 
 def _is_compiling() -> bool:
@@ -191,6 +232,15 @@ def _get_compiled_flex():
         # default (automatic) dynamic shapes avoids recompiling per distinct NaFlex sequence length
         _compiled_flex = torch.compile(flex_attention)
     return _compiled_flex
+
+
+def _get_compiled_flex_mask():
+    global _compiled_flex_mask
+    if _compiled_flex_mask is None:
+        # dynamic=True avoids per-shape recompilation (and fallback to eager dense mask allocation)
+        # across varying NaFlex (B, P) shapes for a given (num_prefix_tokens, symmetric) configuration
+        _compiled_flex_mask = torch.compile(_build_flex_padding_mask_impl, dynamic=True)
+    return _compiled_flex_mask
 
 
 def _expand_kv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -511,8 +561,9 @@ class AttentionFlex(nn.Module):
         if rope is not None:
             npt = rope_num_prefix_tokens(rope, N, self.num_prefix_tokens)
             half = self.rotate_half
-            q = torch.cat([q[:, :, :npt, :], apply_rot_embed_cat(q[:, :, npt:, :], rope, half=half)], dim=2).type_as(v)
-            k = torch.cat([k[:, :, :npt, :], apply_rot_embed_cat(k[:, :, npt:, :], rope, half=half)], dim=2).type_as(v)
+            q = torch.cat([q[:, :, :npt, :], apply_rot_embed_cat(q[:, :, npt:, :], rope, half=half)], dim=2)
+            k = torch.cat([k[:, :, :npt, :], apply_rot_embed_cat(k[:, :, npt:, :], rope, half=half)], dim=2)
+        q, k = q.type_as(v), k.type_as(v)
 
         backend = self._attn_backend
         enable_gqa = self.num_kv_groups > 1

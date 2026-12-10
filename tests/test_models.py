@@ -1697,24 +1697,149 @@ def test_naflexvit_attn_layer_toggle_and_validation():
 
 @pytest.mark.base
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='flex attention backend requires CUDA')
-def test_naflexvit_flex_backend_torch_compile():
+@pytest.mark.parametrize('patch_drop_rate', [0.0, 0.1])
+def test_naflexvit_flex_backend_torch_compile(patch_drop_rate):
     from timm.layers.attention_flex import has_flex
     from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
     if not has_flex:
         pytest.skip('torch flex attention not available')
 
     torch._dynamo.reset()
-    base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='avg', reg_tokens=4, fc_norm=True)
+    base = dict(
+        patch_size=16, embed_dim=64, depth=2, num_heads=4,
+        global_pool='avg', reg_tokens=4, fc_norm=True, patch_drop_rate=patch_drop_rate,
+    )
     torch.manual_seed(0)
-    ref = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=10).cuda().eval()
-    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='flex'), num_classes=10).cuda().eval()
+    ref = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=10).cuda().train()
+    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='flex'), num_classes=10).cuda().train()
     model.load_state_dict(ref.state_dict())
     compiled = torch.compile(model)
-    inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs(batch_size=3, grid=(6, 5)).items()}
-    with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.float16):
-        expected = ref(inputs)
-        actual = compiled(inputs)
-    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+    # Multiple NaFlex training sequence lengths (128 -> 256 -> 576 patches) with forward + backward
+    for grid, num_pad in [((8, 16), (0, 12, 24)), ((16, 16), (0, 20, 48)), ((24, 24), (0, 32, 96))]:
+        inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs(batch_size=3, grid=grid, num_pad=num_pad).items()}
+        compiled.zero_grad()
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            actual = compiled(inputs)
+            actual.sum().backward()
+        assert torch.isfinite(actual).all()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+        if patch_drop_rate == 0.0:
+            ref.zero_grad()
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                expected = ref(inputs)
+                expected.sum().backward()
+            torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.base
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='varlen attention backend requires CUDA')
+def test_naflexvit_varlen_backend_torch_compile():
+    from timm.layers.attention_flex import has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    if not has_varlen:
+        pytest.skip('torch varlen attention not available')
+
+    torch._dynamo.reset()
+    base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='avg', reg_tokens=4, fc_norm=True)
+    torch.manual_seed(0)
+    ref = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=10).cuda().train()
+    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='varlen'), num_classes=10).cuda().train()
+    model.load_state_dict(ref.state_dict())
+    compiled = torch.compile(model)
+
+    for grid, num_pad in [((8, 16), (0, 12, 24)), ((16, 16), (0, 20, 48)), ((24, 24), (0, 32, 96))]:
+        inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs(batch_size=3, grid=grid, num_pad=num_pad).items()}
+        compiled.zero_grad()
+        ref.zero_grad()
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            actual = compiled(inputs)
+            actual.sum().backward()
+            expected = ref(inputs)
+            expected.sum().backward()
+        torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=5e-2)
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('global_pool', ['avg', 'token', 'map'])
+def test_naflexvit_no_padding_patch_valid_none(global_pool):
+    from timm.layers.attention_flex import has_flex, has_sdpa, has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    backends = ['sdpa' if has_sdpa else 'eager']
+    if device == 'cuda':
+        if has_varlen:
+            backends.append('varlen')
+        if has_flex:
+            backends.append('flex')
+
+    inputs = _naflex_attn_backend_inputs(batch_size=3, grid=(6, 5), num_pad=(0, 0, 0))
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    inputs_omit = {'patches': inputs['patches'], 'patch_coord': inputs['patch_coord']}
+    inputs_none = {**inputs_omit, 'patch_valid': None}
+
+    for backend in backends:
+        torch.manual_seed(0)
+        cfg = NaFlexVitCfg(
+            patch_size=16, embed_dim=64, depth=2, num_heads=4,
+            global_pool=global_pool, class_token=(global_pool == 'token'),
+            reg_tokens=2 if global_pool != 'token' else 0,
+            attn_backend=backend,
+        )
+        model = NaFlexVit(cfg=cfg, num_classes=10).to(device).eval()
+        half = device == 'cuda' and backend == 'varlen'
+        atol = 5e-2 if half else 1e-4
+        with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=half):
+            expected = model(inputs)
+            y_omit = model(inputs_omit)
+            y_none = model(inputs_none)
+            y_args = model(inputs['patches'], patch_coord=inputs['patch_coord'])
+        torch.testing.assert_close(y_omit.float(), expected.float(), atol=atol, rtol=0)
+        torch.testing.assert_close(y_none.float(), expected.float(), atol=atol, rtol=0)
+        torch.testing.assert_close(y_args.float(), expected.float(), atol=atol, rtol=0)
+
+    # patch_coord is still required in naflex dict mode
+    with pytest.raises(AssertionError, match='patch_coord'):
+        model({'patches': inputs['patches']})
+
+
+@pytest.mark.base
+def test_naflexvit_flex_cpu_grad_fallback():
+    from timm.layers.attention_flex import has_flex
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+
+    base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='avg', reg_tokens=2)
+    torch.manual_seed(0)
+    ref = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=10)
+    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='flex'), num_classes=10)
+    model.load_state_dict(ref.state_dict())
+    inputs = _naflex_attn_backend_inputs()
+
+    # With gradients enabled on CPU (both train and eval without no_grad), flex falls back to dense SDPA
+    model.train()
+    ref.train()
+    out_train = model(inputs)
+    out_train.sum().backward()
+    out_ref_train = ref(inputs)
+    out_ref_train.sum().backward()
+    torch.testing.assert_close(out_train, out_ref_train, atol=1e-5, rtol=1e-5)
+
+    model.eval()
+    ref.eval()
+    out_eval_grad = model(inputs)
+    out_ref_eval = ref(inputs)
+    torch.testing.assert_close(out_eval_grad, out_ref_eval, atol=1e-5, rtol=1e-5)
+
+    # With torch.no_grad(), CPU FlexAttention runs directly
+    with torch.no_grad():
+        out_eval_nograd = model(inputs)
+        out_ref_nograd = ref(inputs)
+    torch.testing.assert_close(out_eval_nograd, out_ref_nograd, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.base
