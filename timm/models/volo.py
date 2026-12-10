@@ -28,7 +28,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import DropPath, Mlp, to_2tuple, to_ntuple, trunc_normal_, use_fused_attn, get_device_dtype
+from timm.layers import (
+    DropPath, Mlp, to_2tuple, to_ntuple, trunc_normal_, use_fused_attn, get_device_dtype,
+    resample_abs_pos_embed_nhwc,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._manipulate import checkpoint
@@ -1232,6 +1235,21 @@ class VOLO(nn.Module):
         return x
 
 
+def checkpoint_filter_fn(state_dict, model):
+    """Resize the position embedding when loading at a different img_size than the pretrained weights.
+
+    The VOLO pos_embed is an NHWC grid, so it is resampled with the NHWC helper.
+    """
+    target = getattr(model, 'pos_embed', None)
+    if 'pos_embed' in state_dict and target is not None and state_dict['pos_embed'].shape != target.shape:
+        state_dict['pos_embed'] = resample_abs_pos_embed_nhwc(
+            state_dict['pos_embed'],
+            new_size=tuple(target.shape[1:3]),
+            verbose=True,
+        )
+    return state_dict
+
+
 def _create_volo(variant: str, pretrained: bool = False, **kwargs: Any) -> VOLO:
     """Create VOLO model.
 
@@ -1248,6 +1266,7 @@ def _create_volo(variant: str, pretrained: bool = False, **kwargs: Any) -> VOLO:
         VOLO,
         variant,
         pretrained,
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(out_indices=out_indices, feature_cls='getter'),
         **kwargs,
     )

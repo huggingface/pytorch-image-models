@@ -13,7 +13,10 @@ import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import to_2tuple, trunc_normal_, DropPath, calculate_drop_path_rates, PatchEmbed, LayerNorm2d, create_classifier, use_fused_attn, get_device_dtype
+from timm.layers import (
+    to_2tuple, trunc_normal_, DropPath, calculate_drop_path_rates, PatchEmbed, LayerNorm2d, create_classifier,
+    use_fused_attn, get_device_dtype, resample_abs_pos_embed_nchw,
+)
 
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -590,12 +593,30 @@ class Visformer(nn.Module):
         return x
 
 
+def checkpoint_filter_fn(state_dict, model):
+    """Resize the per-stage position embeddings when loading at a different img_size than the pretrained weights.
+
+    The pos_embed1/2/3 parameters are NCHW grids, one per stage, so each is resampled to the
+    spatial size of the corresponding parameter in the model being loaded into.
+    """
+    for key in ('pos_embed1', 'pos_embed2', 'pos_embed3'):
+        target = getattr(model, key, None)
+        if key in state_dict and target is not None and state_dict[key].shape[-2:] != target.shape[-2:]:
+            state_dict[key] = resample_abs_pos_embed_nchw(
+                state_dict[key],
+                new_size=list(target.shape[-2:]),
+                verbose=True,
+            )
+    return state_dict
+
+
 def _create_visformer(variant, pretrained=False, default_cfg=None, **kwargs):
     out_indices = kwargs.pop('out_indices', (0, 1, 2))
     model = build_model_with_cfg(
         Visformer,
         variant,
         pretrained,
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(out_indices=out_indices, feature_cls='getter'),
         **kwargs,
     )

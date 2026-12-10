@@ -39,6 +39,8 @@ from timm.layers import (
     to_ntuple,
     use_fused_attn,
     LayerNorm,
+    resample_abs_pos_embed_nchw,
+    resample_abs_pos_embed_polyphase_nchw,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -591,9 +593,13 @@ def resize_pos_embed(posemb, posemb_new):
     seq_length_old = posemb.shape[2]
     num_blocks_new, seq_length_new = posemb_new.shape[1:3]
     size_new = int(math.sqrt(num_blocks_new*seq_length_new))
-    # First change to (1, C, H, W)
+    # First change to (1, C, H, W). Levels followed by stride-2 ConvPool (num_blocks > 1) learn a
+    # period-2 phase pattern in pos_embed, so use polyphase resampling on those levels.
     posemb = deblockify(posemb, int(math.sqrt(seq_length_old))).permute(0, 3, 1, 2)
-    posemb = F.interpolate(posemb, size=[size_new, size_new], mode='bicubic', align_corners=False)
+    if num_blocks_new > 1:
+        posemb = resample_abs_pos_embed_polyphase_nchw(posemb, new_size=(size_new, size_new), stride=2)
+    else:
+        posemb = resample_abs_pos_embed_nchw(posemb, new_size=[size_new, size_new])
     # Now change to new (1, T, N, C)
     posemb = blockify(posemb.permute(0, 2, 3, 1), int(math.sqrt(seq_length_new)))
     return posemb

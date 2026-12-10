@@ -644,6 +644,19 @@ def test_pruned_efficientnet_in_chans(model_name):
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('img_size', [(448, 112), (224, 320)])
+def test_convit_rectangular_gpsa(img_size: tuple[int, int]) -> None:
+    model = create_model('convit_tiny', img_size=img_size).eval()
+    with torch.no_grad():
+        model(torch.randn(1, 3, *img_size))
+
+    width = model.patch_embed.grid_size[1]
+    offsets = model.blocks[0].attn.rel_indices[0, 0]
+    # (dx, dy, squared distance) from the first patch to its right and lower neighbors.
+    torch.testing.assert_close(offsets[[1, width]], torch.tensor([[1., 0., 1.], [0., 1., 1.]]))
+
+
+@pytest.mark.base
 def test_convit_dtype_change_after_forward():
     """GPSA.rel_indices is cached on the first forward; a dtype change afterwards must
     still be picked up since the cached tensor's shape doesn't change."""

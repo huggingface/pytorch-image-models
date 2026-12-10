@@ -358,6 +358,44 @@ def test_efficientvit_msra_rectangular_resize_roundtrip(tmp_path):
         torch.testing.assert_close(restored(x), model(x), rtol=0, atol=0)
 
 
+def test_efficientformerv2_rectangular_resize_roundtrip(tmp_path):
+    model = timm.create_model('efficientformerv2_s0').eval()
+    downsample_attn = model.stages[-1].downsample.attn
+    with torch.no_grad():
+        downsample_attn.attention_biases.normal_()
+        # Fill the cached eval biases before changing the key and query grids.
+        model(torch.randn(1, 3, 224, 224))
+    downsample_attn.attention_biases.requires_grad_(False)
+    from_checkpoint = timm.create_model(
+        'efficientformerv2_s0',
+        pretrained=True,
+        img_size=(96, 128),
+        pretrained_cfg_overlay=dict(state_dict=model.state_dict()),
+    )
+    model.set_input_size(img_size=(96, 128))
+    assert not downsample_attn.attention_biases.requires_grad
+    torch.testing.assert_close(model.state_dict(), from_checkpoint.state_dict(), rtol=0, atol=0)
+    assert get_model_input_config(model)['input_size'] == (3, 96, 128)
+    save_for_hf(model, tmp_path)
+    restored = timm.create_model('local-dir:' + str(tmp_path), pretrained=True).eval()
+    assert get_model_input_config(restored)['input_size'] == (3, 96, 128)
+    x = torch.randn(1, 3, 96, 128)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x), restored(x), rtol=0, atol=0)
+
+    # The tables have the same flattened length when switching from landscape to portrait.
+    # The checkpoint's original width and height still determine which offsets each value represents.
+    portrait = timm.create_model('local-dir:' + str(tmp_path), pretrained=True, img_size=(128, 96))
+    expected = torch.nn.functional.interpolate(
+        downsample_attn.attention_biases.reshape(1, -1, 6, 8),
+        size=(8, 6),
+        mode='bicubic',
+        align_corners=False,
+        antialias=True,
+    ).flatten(2).squeeze(0)
+    torch.testing.assert_close(portrait.stages[-1].downsample.attn.attention_biases, expected)
+
+
 def test_export_tracks_reset_pool_and_omits_in_memory_weight_source(tmp_path):
     model = timm.create_model('test_resnet', num_classes=7)
     model.reset_classifier(3, global_pool='catavgmax')

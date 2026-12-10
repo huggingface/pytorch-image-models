@@ -48,12 +48,14 @@ from timm.layers import (
     to_2tuple,
     init_weight_vit,
     init_weight_jax,
+    resample_abs_pos_embed_polyphase,
 )
 
 from ._registry import generate_default_cfgs, register_model
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
+from ._input import get_pretrained_input_size
 from ._manipulate import named_apply, checkpoint
 
 
@@ -973,19 +975,36 @@ default_cfgs = generate_default_cfgs({
 })
 
 
-def checkpoint_filter_fn(state_dict, model=None):
+def checkpoint_filter_fn(state_dict, model):
     state_dict = state_dict.get('model_state', state_dict)
     output = {}
     for k, v in state_dict.items():
-        # if k == 'pos_embed' and  v.shape[1] != model.pos_embed.shape[1]:
-        #     # To resize pos embedding when using model at different size from pretrained weights
-        #     from timm.layers import resample_abs_pos_embed
-        #     v = resample_abs_pos_embed(
-        #         v,
-        #         new_size=(64, 64),
-        #         num_prefix_tokens=0,
-        #         verbose=True,
-        #     )
+        # Resize the token position embedding when loading at a different img_size than the pretrained
+        # weights. Standard Hiera encodes both global and periodic mask-unit positions in one pos_embed,
+        # so polyphase resampling at mask_unit_size preserves the window phase instead of blurring it.
+        # The abs-win variants keep a fixed-size NCHW pos_embed interpolated in forward and are skipped.
+        if (
+                k in ('pos_embed', 'pos_embed_abs')
+                and v.ndim == 3
+                and getattr(model, 'pos_embed', None) is not None
+                and model.pos_embed.ndim == 3
+                and len(model.tokens_spatial_shape) == 2
+                and v.shape[-1] == model.pos_embed.shape[-1]
+        ):
+            source_size = get_pretrained_input_size(model)
+            old_size = tuple(s // p for s, p in zip(source_size, model.patch_embed.proj.stride))
+            if old_size[0] * old_size[1] != v.shape[1]:
+                old_size = None
+            new_size = tuple(model.tokens_spatial_shape)
+            if v.shape[1] != model.pos_embed.shape[1] or (old_size is not None and old_size != new_size):
+                v = resample_abs_pos_embed_polyphase(
+                    v,
+                    new_size=new_size,
+                    old_size=old_size,
+                    stride=model.mask_unit_size,
+                    num_prefix_tokens=0,
+                    verbose=True,
+                )
         if 'head.projection.' in k:
             k = k.replace('head.projection.', 'head.fc.')
         if k.startswith('encoder_norm.'):

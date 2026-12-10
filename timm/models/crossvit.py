@@ -29,10 +29,13 @@ import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import DropPath, calculate_drop_path_rates, to_2tuple, trunc_normal_, _assert, get_device_dtype
+from timm.layers import (
+    DropPath, calculate_drop_path_rates, to_2tuple, trunc_normal_, _assert, get_device_dtype, resample_abs_pos_embed,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
+from ._input import get_pretrained_input_size
 from ._registry import register_model, generate_default_cfgs
 from .vision_transformer import Block
 
@@ -57,10 +60,10 @@ class PatchEmbed(nn.Module):
         super().__init__()
         img_size = to_2tuple(img_size)
         patch_size = to_2tuple(patch_size)
-        num_patches = (img_size[1] // patch_size[1]) * (img_size[0] // patch_size[0])
         self.img_size = img_size
         self.patch_size = patch_size
-        self.num_patches = num_patches
+        self.grid_size = tuple(s // p for s, p in zip(img_size, patch_size))
+        self.num_patches = self.grid_size[0] * self.grid_size[1]
         if multi_conv:
             if patch_size[0] == 12:
                 self.proj = nn.Sequential(
@@ -287,8 +290,17 @@ class MultiScaleBlock(nn.Module):
         return outs
 
 
-def _compute_num_patches(img_size, patches):
-    return [i[0] // p * i[1] // p for i, p in zip(img_size, patches)]
+def _scale_img_size(
+        img_size: Tuple[int, int],
+        img_scale: Tuple[float, ...],
+        patch_size: Tuple[int, ...],
+) -> List[Tuple[int, int]]:
+    # Floor to a multiple of patch_size so scale_image fits the exact patch grid without conv edge-cropping
+    # or multi_conv rounding mismatches, while keeping the exact token counts of non-default sizes.
+    return [
+        tuple(max(p, (int(sj * si) // p) * p) for sj in img_size)
+        for si, p in zip(img_scale, patch_size)
+    ]
 
 
 @register_notrace_function
@@ -348,19 +360,13 @@ class CrossVit(nn.Module):
         self.in_chans = in_chans
         self.global_pool = global_pool
         self.img_size = to_2tuple(img_size)
-        img_scale = to_2tuple(img_scale)
-        self.img_size_scaled = [tuple([int(sj * si) for sj in self.img_size]) for si in img_scale]
+        self.img_scale = to_2tuple(img_scale)
+        self.img_size_scaled = _scale_img_size(self.img_size, self.img_scale, patch_size)
         self.crop_scale = crop_scale  # crop instead of interpolate for scale
-        num_patches = _compute_num_patches(self.img_size_scaled, patch_size)
         self.num_branches = len(patch_size)
         self.embed_dim = embed_dim
         self.num_features = self.head_hidden_size = sum(embed_dim)
         self.patch_embed = nn.ModuleList()
-
-        # hard-coded for torch jit script
-        for i in range(self.num_branches):
-            setattr(self, f'pos_embed_{i}', nn.Parameter(torch.zeros(1, 1 + num_patches[i], embed_dim[i], **dd)))
-            setattr(self, f'cls_token_{i}', nn.Parameter(torch.zeros(1, 1, embed_dim[i], **dd)))
 
         for im_s, p, d in zip(self.img_size_scaled, patch_size, embed_dim):
             self.patch_embed.append(
@@ -372,6 +378,12 @@ class CrossVit(nn.Module):
                     multi_conv=multi_conv,
                     **dd,
                 ))
+
+        num_patches = [pe.num_patches for pe in self.patch_embed]
+        # hard-coded for torch jit script
+        for i in range(self.num_branches):
+            setattr(self, f'pos_embed_{i}', nn.Parameter(torch.zeros(1, 1 + num_patches[i], embed_dim[i], **dd)))
+            setattr(self, f'cls_token_{i}', nn.Parameter(torch.zeros(1, 1, embed_dim[i], **dd)))
 
         self.pos_drop = nn.Dropout(p=pos_drop_rate)
 
@@ -533,8 +545,7 @@ class CrossVit(nn.Module):
         for patch_embed, branch_feats in zip(self.patch_embed, branch_intermediates):
             if reshape:
                 # reshape to BCHW output format
-                H = patch_embed.img_size[0] // patch_embed.patch_size[0]
-                W = patch_embed.img_size[1] // patch_embed.patch_size[1]
+                H, W = patch_embed.grid_size
                 branch_feats = [y.reshape(B, H, W, -1).permute(0, 3, 1, 2).contiguous() for y in branch_feats]
             intermediates.extend(branch_feats)
 
@@ -602,7 +613,7 @@ def _create_crossvit(variant, pretrained=False, **kwargs):
     num_blocks = len(kwargs.get('depth', ((1, 3, 1),) * 3))
     out_indices = kwargs.pop('out_indices', (num_blocks - 1, 2 * num_blocks - 1))
 
-    def pretrained_filter_fn(state_dict):
+    def pretrained_filter_fn(state_dict, model):
         new_state_dict = {}
         for key in state_dict.keys():
             if 'pos_embed' in key or 'cls_token' in key:
@@ -610,6 +621,28 @@ def _create_crossvit(variant, pretrained=False, **kwargs):
             else:
                 new_key = key
             new_state_dict[new_key] = state_dict[key]
+        # Resize each branch position embedding when loading at a different img_size than the pretrained
+        # weights. Each pos_embed_i holds a class token followed by the branch patch tokens.
+        source_size = get_pretrained_input_size(model, default=(240, 240))
+        source_scale = to_2tuple(getattr(model, 'pretrained_model_args', {}).get('img_scale', model.img_scale))
+        src_scaled = _scale_img_size(source_size, source_scale, tuple(pe.patch_size[0] for pe in model.patch_embed))
+        for i in range(model.num_branches):
+            key = f'pos_embed_{i}'
+            target = getattr(model, key)
+            if key in new_state_dict and new_state_dict[key].shape[-1] == target.shape[-1]:
+                v = new_state_dict[key]
+                patch_embed = model.patch_embed[i]
+                old_size = tuple(s // p for s, p in zip(src_scaled[i], patch_embed.patch_size))
+                if old_size[0] * old_size[1] != v.shape[1] - 1:
+                    old_size = None
+                if v.shape[1] != target.shape[1] or (old_size is not None and old_size != patch_embed.grid_size):
+                    new_state_dict[key] = resample_abs_pos_embed(
+                        v,
+                        new_size=patch_embed.grid_size,
+                        old_size=old_size,
+                        num_prefix_tokens=1,
+                        verbose=True,
+                    )
         return new_state_dict
 
     return build_model_with_cfg(
