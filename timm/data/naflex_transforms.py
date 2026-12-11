@@ -711,6 +711,7 @@ class RandomResizedCropToSequence(torch.nn.Module):
             patch_w=self.patch_w,
             divisible_by_patch=self.divisible_by_patch,
             max_seq_len=self.max_seq_len,
+            max_ratio=self.max_ratio,
             final_scale_range=self.final_scale_range,
             interpolation=self.interpolation,
         )
