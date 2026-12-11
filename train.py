@@ -37,6 +37,8 @@ from timm.data import (
     create_loader,
     create_naflex_loader,
     resolve_input_data_config,
+    get_backend,
+    list_backends,
     Mixup,
     FastCollateMixup,
     AugMixDataset,
@@ -472,6 +474,11 @@ group.add_argument('--pin-mem', action='store_true', default=False,
                    help='Pin CPU memory in DataLoader for more efficient (sometimes) transfer to GPU.')
 group.add_argument('--no-prefetcher', action='store_true', default=False,
                    help='disable fast prefetcher')
+group.add_argument('--transform-backend', default='torchvision', type=str, choices=list_backends(),
+                   help='Image transform backend (default: "torchvision")')
+group.add_argument('--transform-backend-kwargs', nargs='*', default={}, action=utils.ParseKwargs,
+                   help='Transform backend config as key=value pairs, e.g. "transform_device=cpu" for '
+                        'dali_torchvision (GPU by default; also decode_device, num_threads, seed) (default: none)')
 group.add_argument('--output', default='', type=str, metavar='PATH',
                    help='path to output folder (default: none, current dir)')
 group.add_argument('--experiment', default='', type=str, metavar='NAME',
@@ -910,6 +917,8 @@ def main():
     multi_label = args.task == 'multilabel'
     target_transform = MultiLabelTarget(args.num_classes, dense=args.target_format == 'multihot') \
         if multi_label else None
+    # created once, shared by the datasets (raw bytes for backends that decode images) and the loaders
+    transform_backend = get_backend(args.transform_backend, args.transform_backend_kwargs)
     dataset_train = create_dataset(
         args.dataset,
         root=args.data_dir,
@@ -927,6 +936,7 @@ def main():
         target_transform=target_transform,
         num_samples=args.train_num_samples,
         trust_remote_code=args.dataset_trust_remote_code,
+        load_bytes=transform_backend.loads_bytes,
     )
 
     dataset_eval = None
@@ -946,6 +956,7 @@ def main():
             target_transform=target_transform,
             num_samples=args.val_num_samples,
             trust_remote_code=args.dataset_trust_remote_code,
+            load_bytes=transform_backend.loads_bytes,
         )
 
     # create data loaders w/ augmentation pipeline
@@ -1014,6 +1025,7 @@ def main():
             _logger.info('Using NaFlex loader')
 
         assert num_aug_splits <= 1, 'Augmentation splits not supported in NaFlex mode'
+        transform_backend.check_supported(naflex=True)
         naflex_mixup_fn = None
         if mixup_active:
             from timm.data import NaFlexMixup
@@ -1088,6 +1100,7 @@ def main():
             num_batches=args.train_batches_per_epoch,
             collate_fn=collate_fn,
             use_multi_epochs_loader=args.use_multi_epochs_loader,
+            backend=transform_backend,
             **common_loader_kwargs,
             **train_loader_kwargs,
         )
@@ -1153,6 +1166,7 @@ def main():
             loader_eval = create_loader(
                 dataset_eval,
                 input_size=data_config['input_size'],
+                backend=transform_backend,
                 **common_loader_kwargs,
                 **eval_loader_kwargs,
             )

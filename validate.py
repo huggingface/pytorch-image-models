@@ -26,6 +26,8 @@ from timm.data import (
     create_dataset,
     create_loader,
     resolve_input_data_config,
+    get_backend,
+    list_backends,
     RealLabelsImagenet,
     MultiLabelTarget,
 )
@@ -128,6 +130,11 @@ parser.add_argument('--no-prefetcher', action='store_true', default=False,
                     help='disable fast prefetcher')
 parser.add_argument('--pin-mem', action='store_true', default=False,
                     help='Pin CPU memory in DataLoader for more efficient (sometimes) transfer to GPU.')
+parser.add_argument('--transform-backend', default='torchvision', type=str, choices=list_backends(),
+                    help='Image transform backend (default: "torchvision")')
+parser.add_argument('--transform-backend-kwargs', nargs='*', default={}, action=ParseKwargs,
+                    help='Transform backend config as key=value pairs, e.g. "transform_device=cpu" for '
+                         'dali_torchvision (GPU by default; also decode_device, num_threads, seed) (default: none)')
 parser.add_argument('--channels-last', action='store_true', default=False,
                     help='Use channels_last memory layout')
 parser.add_argument('--device', default='cuda', type=str,
@@ -305,12 +312,14 @@ def validate(args):
         input_img_mode = 'RGB' if data_config['input_size'][0] == 3 else 'L'
     else:
         input_img_mode = args.input_img_mode
+    # created once, shared by the dataset (raw bytes for backends that decode images) and the loader
+    transform_backend = get_backend(args.transform_backend, args.transform_backend_kwargs)
     dataset = create_dataset(
         root=root_dir,
         name=args.dataset,
         split=args.split,
         download=args.dataset_download,
-        load_bytes=args.tf_preprocessing,
+        load_bytes=args.tf_preprocessing or transform_backend.loads_bytes,
         class_map=args.class_map,
         num_samples=args.num_samples,
         input_key=args.input_key,
@@ -336,6 +345,7 @@ def validate(args):
 
     crop_pct = 1.0 if test_time_pool else data_config['crop_pct']
     if args.naflex_loader:
+        transform_backend.check_supported(naflex=True)
         model_patch_size = None
         if hasattr(model, 'embeds') and hasattr(model.embeds, 'patch_size'):
             # NaFlexVit models have embeds.patch_size
@@ -376,6 +386,7 @@ def validate(args):
             device=device,
             img_dtype=model_dtype or torch.float32,
             tf_preprocessing=args.tf_preprocessing,
+            backend=transform_backend,
         )
 
     batch_time = AverageMeter()
