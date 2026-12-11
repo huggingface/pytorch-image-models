@@ -10,6 +10,7 @@ import timm.data.dataset_factory as dataset_factory
 from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
 from timm.data.loader import MultiEpochsDataLoader, PrefetchLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
+from timm.data.naflex_transforms import RandomResizedCropToSequence
 from timm.data.auto_augment import (
     _HPARAMS_DEFAULT,
     AugMixAugment,
@@ -165,6 +166,13 @@ def test_naflex_no_aug_train_fits_seq_len_without_erasing():
         device=torch.device('cpu'),
     )
     assert loader.random_erasing is None
+
+
+def test_naflex_random_resized_crop_to_sequence_max_ratio():
+    # max_ratio=1.0 must prevent upsampling the crop, a 64x64 full crop stays 64x64 instead of filling 1024 patches
+    transform = RandomResizedCropToSequence(
+        patch_size=16, max_seq_len=1024, scale=(1., 1.), ratio=(1., 1.), max_ratio=1.0)
+    assert transform(torch.rand(3, 64, 64)).shape[-2:] == (64, 64)
 
 
 @pytest.mark.parametrize('is_training', [False, True])
