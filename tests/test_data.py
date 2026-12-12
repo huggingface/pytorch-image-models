@@ -449,3 +449,29 @@ def test_eval_transform_center_crop_uses_requested_interpolation(img_size, inter
     transform = create_transform(input_size=(3, *img_size), interpolation=interpolation, crop_pct=0.875)
     resize = transform.transforms[0]
     assert resize.interpolation == str_to_interp_mode(interpolation)
+
+
+@pytest.mark.parametrize('img_hw', [(304, 240), (480, 16), (224, 224), (64, 512)])
+def test_resize_keep_ratio_to_sequence_respects_max_seq_len(img_hw):
+    # Random scaling and rounding up to patch multiples can push the candidate grid above max_sequence_len;
+    # the scale-down step previously used math.ceil() once and often remained above max_sequence_len.
+    import random
+    from timm.data.naflex_transforms import ResizeKeepRatioToSequence
+
+    random.seed(0)
+    patch_size = 16
+    max_seq_len = 256
+    transform = ResizeKeepRatioToSequence(
+        patch_size=patch_size,
+        max_sequence_len=max_seq_len,
+        divisible_by_patch=True,
+        random_scale_prob=1.0,
+        random_scale_range=(1.05, 1.33),
+        random_aspect_prob=1.0,
+    )
+    img = torch.zeros(3, *img_hw)
+    for _ in range(20):
+        out = transform(img)
+        h, w = out.shape[-2:]
+        assert h % patch_size == 0 and w % patch_size == 0
+        assert (h // patch_size) * (w // patch_size) <= max_seq_len
