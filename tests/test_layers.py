@@ -522,3 +522,232 @@ def test_convert_splitbn_norm_act():
     torch.testing.assert_close(out, ref)
     assert keys <= set(model.state_dict().keys())
     assert model.train()(x).min() >= 0
+
+
+def test_attention_flex_parity_fx_and_validation():
+    from timm.layers import (
+        Attention,
+        AttentionFlex,
+        AttentionRope,
+        build_flex_padding_mask,
+        build_varlen_meta,
+        get_self_attn,
+        set_attn_backend,
+    )
+    from timm.layers.attention_flex import has_flex, has_sdpa, has_varlen
+    from timm.models._features_fx import get_graph_node_names
+    from timm.models.eva import EvaAttention
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 64)
+    rope = torch.randn(2, 1, 7, 32)
+    mask = torch.zeros(2, 1, 8, 8)
+
+    # State dict & output parity with Attention, AttentionRope (GQA/MQA), and EvaAttention (fused/unfused)
+    cases = [
+        (Attention(64, num_heads=4, qkv_bias=True).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True).eval()),
+        (AttentionRope(64, num_heads=4, num_kv_heads=2, qkv_fused=False, qk_norm=True, norm_layer=nn.LayerNorm).eval(),
+         AttentionFlex(64, num_heads=4, num_kv_heads=2, qkv_fused=False, qk_norm=True, norm_layer=nn.LayerNorm).eval()),
+        (AttentionRope(64, num_heads=4, num_kv_heads=1, qkv_fused=False).eval(),
+         AttentionFlex(64, num_heads=4, num_kv_heads=1, qkv_fused=False).eval()),
+        (EvaAttention(64, num_heads=4, qkv_bias=True, qkv_fused=True, scale_norm=False).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True, k_bias=False, qkv_fused=True).eval()),
+        (EvaAttention(64, num_heads=4, qkv_bias=True, qkv_fused=False, scale_norm=False).eval(),
+         AttentionFlex(64, num_heads=4, qkv_bias=True, k_bias=False, qkv_fused=False).eval()),
+    ]
+    for ref, flex in cases:
+        flex.load_state_dict(ref.state_dict(), strict=True)
+        with torch.no_grad():
+            y_ref = ref(x)
+            y_sdpa = flex(x)
+            set_attn_backend(flex, 'eager')
+            y_eager = flex(x)
+        torch.testing.assert_close(y_sdpa, y_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(y_eager, y_ref, atol=1e-5, rtol=1e-5)
+
+    # Fused GQA / MQA + EVA k_bias=False parity (and eager vs sdpa when PyTorch >= 2.0)
+    for num_kv in (2, 1):
+        m = AttentionFlex(64, num_heads=4, num_kv_heads=num_kv, qkv_fused=True, k_bias=False).eval()
+        with torch.no_grad():
+            y_default = m(x)
+            m.attn_backend = 'eager'
+            y_eager = m(x)
+        torch.testing.assert_close(y_default, y_eager, atol=1e-5, rtol=1e-5)
+
+    # FX tracing (raw symbolic_trace + timm graph extraction preserving attn.softmax / attn.attn_drop)
+    fx_backends = ('eager', 'sdpa') if has_sdpa else ('eager',)
+    for backend in fx_backends:
+        m = AttentionFlex(64, num_heads=4, num_kv_heads=2, qkv_fused=False, attn_backend=backend).eval()
+        gm_no_rope = torch.fx.symbolic_trace(m, concrete_args={'rope': None})
+        gm_rope = torch.fx.symbolic_trace(m)
+        with torch.no_grad():
+            torch.testing.assert_close(gm_no_rope(x, attn_mask=mask), m(x, attn_mask=mask))
+            torch.testing.assert_close(gm_rope(x, rope=rope, attn_mask=mask), m(x, rope=rope, attn_mask=mask))
+
+    class _Wrap(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = AttentionFlex(64, num_heads=4, attn_backend='eager')
+
+        def forward(self, t):
+            return self.attn(t)
+
+    _, ev_nodes = get_graph_node_names(_Wrap())
+    assert 'attn.softmax' in ev_nodes and 'attn.attn_drop' in ev_nodes
+
+    # Validation & factory checks
+    eva_flex_from_cls = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
+    assert isinstance(eva_flex_from_cls, AttentionFlex) and eva_flex_from_cls.q_bias is not None
+    m_drop = AttentionFlex(64, num_heads=4, attn_drop=0.1)
+    with pytest.raises(ValueError):
+        m_drop.attn_backend = 'unknown'
+    if has_varlen:
+        with pytest.raises(ValueError, match='attn_drop'):
+            m_drop.attn_backend = 'varlen'
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            get_self_attn('standard', attn_backend='varlen', use_flex=False)
+    if has_flex:
+        with pytest.raises(ValueError, match='attn_drop'):
+            m_drop.attn_backend = 'flex'
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            get_self_attn('standard', attn_backend='flex', use_flex=False)
+
+    # Explicit AttentionFlex class and partial(AttentionFlex, ...) preserve EVA k_bias=False and attn_backend
+    from functools import partial
+    eva_cls_attn = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
+    assert eva_cls_attn.q_bias is not None and eva_cls_attn.k_bias is not None
+    eva_partial = get_self_attn(
+        'eva', attn_layer=partial(AttentionFlex, qkv_bias_separate=True), attn_backend='eager')
+    eva_partial_attn = eva_partial(64, num_heads=4, qkv_bias=True)
+    assert eva_partial_attn.q_bias is not None and eva_partial_attn.qkv_bias_separate
+    assert eva_partial_attn.attn_backend == 'eager'
+    if has_flex:
+        flex_partial = get_self_attn(
+            'eva',
+            attn_layer=partial(AttentionFlex, qkv_bias_separate=True),
+            attn_backend='flex',
+        )
+        assert flex_partial(64, num_heads=4).attn_backend == 'flex'
+
+    # Mismatched structured masks & flex + is_causal
+    if torch.cuda.is_available() and has_flex and has_varlen:
+        xc = torch.randn(2, 8, 64, device='cuda', dtype=torch.bfloat16)
+        valid = torch.ones(2, 8, dtype=torch.bool, device='cuda')
+        valid[1, 5:] = False
+        meta = build_varlen_meta(valid)
+        bmask = build_flex_padding_mask(valid, symmetric=True)
+        mf = AttentionFlex(64, num_heads=4, attn_backend='flex').cuda().to(torch.bfloat16).eval()
+        mv = AttentionFlex(64, num_heads=4, attn_backend='varlen').cuda().to(torch.bfloat16).eval()
+        with torch.no_grad():
+            with pytest.raises(TypeError, match='VarlenMeta'):
+                mf(xc, attn_mask=meta)
+            with pytest.raises(TypeError, match='BlockMask'):
+                mv(xc, attn_mask=bmask)
+            with pytest.raises(AssertionError, match='is_causal'):
+                mf(xc, attn_mask=bmask, is_causal=True)
+
+
+@pytest.mark.parametrize('symmetric', [False, True])
+@pytest.mark.parametrize('num_prefix_tokens', [0, 1, 4])
+def test_flex_padding_mask_semantics(symmetric, num_prefix_tokens):
+    from timm.layers import build_flex_padding_mask
+    from timm.layers.attention_flex import has_flex
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+
+    # Non-block-aligned sequence length (196 patches) and multi-prefix negative-offset handling
+    B, P = 2, 196
+    N = P + num_prefix_tokens
+    valid = torch.ones(B, P, dtype=torch.bool)
+    valid[1, 150:] = False
+    bm = build_flex_padding_mask(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
+
+    idx = torch.arange(N)
+    b = torch.arange(B)[:, None, None]
+    h = torch.zeros(1, dtype=torch.long)
+    out = bm.mask_mod(b, h, idx[None, :, None], idx[None, None, :]).expand(B, N, N)
+    full_valid = (
+        torch.cat([valid.new_ones(B, num_prefix_tokens), valid], dim=1) if num_prefix_tokens else valid
+    )
+    if symmetric:
+        eye = torch.eye(N, dtype=torch.bool).unsqueeze(0)
+        expected = (full_valid[:, :, None] & full_valid[:, None, :]) | eye
+    else:
+        expected = full_valid[:, None, :].expand(B, N, N)
+    assert torch.equal(out, expected)
+
+
+def test_varlen_meta_and_qk_norm_amp_bf16():
+    import dataclasses
+    from timm.layers import AttentionFlex, VarlenMeta, build_flex_padding_mask, build_varlen_meta, pack_tokens, unpack_tokens
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    # Plain __slots__ class (not dataclass) so FSDP2 input casting does not reconstruct copies per block
+    assert not dataclasses.is_dataclass(VarlenMeta)
+
+    if not torch.cuda.is_available():
+        return
+    backends = [b for b, ok in [('varlen', has_varlen), ('flex', has_flex)] if ok]
+    if not backends:
+        return
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 16, 64, device='cuda')
+    valid = torch.ones(2, 16, dtype=torch.bool, device='cuda')
+    valid[1, 11:] = False
+    dense_mask = valid[:, None, None, :]
+
+    # qk_norm=True with rope=None promotes q/k to fp32 under amp_bf16 while v stays bf16
+    ref = AttentionFlex(64, num_heads=4, qk_norm=True, norm_layer=nn.LayerNorm, attn_backend='sdpa').cuda().train()
+    with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+        y_ref = ref(x, attn_mask=dense_mask)
+
+    for backend in backends:
+        m = AttentionFlex(64, num_heads=4, qk_norm=True, norm_layer=nn.LayerNorm, attn_backend=backend).cuda().train()
+        m.load_state_dict(ref.state_dict())
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            if backend == 'varlen':
+                meta = build_varlen_meta(valid)
+                y = unpack_tokens(m(pack_tokens(x, meta), attn_mask=meta), meta)
+            else:
+                bm = build_flex_padding_mask(valid, symmetric=False)
+                y = m(x, attn_mask=bm)
+            y[valid].sum().backward()
+        torch.testing.assert_close(y[valid].float(), y_ref[valid].float(), atol=5e-2, rtol=0)
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA memory check for compiled flex mask')
+def test_flex_padding_mask_memory_and_many_shapes():
+    from timm.layers import build_flex_padding_mask
+    from timm.layers.attention_flex import has_flex
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+
+    # Run >8 distinct (B, P) shapes alternating grad-enabled (train) and no_grad (eval) across
+    # two prefix configs (0 and 4) including B=1 and P=4096 to verify the compiled builder does
+    # not recompile per grad mode or fall back to eager (~2.6 GiB)
+    shapes = [
+        (1, 128), (16, 64), (16, 128), (16, 192), (16, 256),
+        (16, 384), (16, 512), (16, 576), (16, 784), (16, 1024), (16, 4096),
+    ]
+    peaks = {}
+    for npt in (0, 4):
+        for i, (B, P) in enumerate(shapes):
+            valid = torch.ones(B, P, dtype=torch.bool, device='cuda')
+            valid[:, -3:] = False
+            grad_ctx = torch.enable_grad() if (i % 2 == 0) else torch.no_grad()
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            with grad_ctx:
+                bm = build_flex_padding_mask(valid, num_prefix_tokens=npt, symmetric=True)
+            torch.cuda.synchronize()
+            peaks[(npt, B, P)] = (torch.cuda.max_memory_allocated() - before) / (1024 ** 2)
+            del bm
+
+    for npt in (0, 4):
+        assert peaks[(npt, 16, 1024)] < 16.0, f"Unexpected peak memory at npt={npt}, (16, 1024): {peaks[(npt, 16, 1024)]:.2f} MiB"
+        assert peaks[(npt, 16, 4096)] < 32.0, f"Unexpected peak memory at npt={npt}, (16, 4096): {peaks[(npt, 16, 4096)]:.2f} MiB"
+
