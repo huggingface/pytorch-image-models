@@ -130,3 +130,34 @@ def test_naflex_epoch_prep_warnings_only_emitted_by_worker_zero(monkeypatch):
             warnings.simplefilter('always')
             list(dataset)
         assert len(caught) == expected_warnings
+
+
+def test_naflex_skips_empty_batch_with_mixup():
+    class _PartialCorruptDataset(Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, index):
+            if index < 4:
+                raise OSError('corrupt image')
+            return torch.full((3, 2, 2), index, dtype=torch.float32), index
+
+    dataset = NaFlexMapDatasetWrapper(
+        _PartialCorruptDataset(),
+        patch_size=1,
+        seq_lens=(1,),
+        max_tokens_per_batch=4,
+        shuffle=False,
+        batch_divisor=1,
+        mixup_fn=NaFlexMixup(num_classes=8),
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        batches = list(dataset)
+
+    assert len(caught) == 4
+    assert len(batches) == 1
+    inputs, targets = batches[0]
+    assert inputs['patches'].shape[0] == 4
+    assert targets.shape == (4, 8)

@@ -547,6 +547,9 @@ class NaFlexMapDatasetWrapper(IterableDataset):
                     warnings.warn(f"Error processing sample index {idx}. Error: {e}. Skipping sample.")
                     continue # Skip problematic sample
 
+            if not batch_imgs:
+                continue
+
             if self.mixup_fn is not None:
                 batch_imgs, batch_targets = self.mixup_fn(batch_imgs, batch_targets)
 
