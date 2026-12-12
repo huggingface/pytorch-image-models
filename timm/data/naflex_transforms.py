@@ -316,15 +316,14 @@ class ResizeKeepRatioToSequence(torch.nn.Module):
         seq_len = num_patches_h * num_patches_w
 
         if seq_len > max_sequence_len:
-            # Scale back down to fit sequence constraint
-            scale_back = math.sqrt(max_sequence_len / seq_len)
-            size[0] = int(size[0] * scale_back)
-            size[1] = int(size[1] * scale_back)
-
-            # Ensure divisible by patch size after scaling back
-            if divisible_by_patch:
-                size[0] = ph * math.ceil(size[0] / ph)
-                size[1] = pw * math.ceil(size[1] / pw)
+            # Scale back down to fit sequence constraint without exceeding max_sequence_len
+            _, target_hw = get_image_size_for_seq(
+                (size[0], size[1]),
+                patch_size,
+                max_sequence_len,
+                divisible_by_patch=divisible_by_patch,
+            )
+            size = [target_hw[0], target_hw[1]]
 
         return size
 
