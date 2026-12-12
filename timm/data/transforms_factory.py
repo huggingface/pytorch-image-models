@@ -7,14 +7,12 @@ import math
 from typing import Optional, Tuple, Union
 
 import torch
-from torchvision import transforms
 
 from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD, DEFAULT_CROP_PCT
 from timm.data.auto_augment import rand_augment_transform, augment_and_mix_transform, auto_augment_transform
-from timm.data.transforms import str_to_interp_mode, str_to_pil_interp, RandomResizedCropAndInterpolation, \
-    ResizeKeepRatio, CenterCropOrPad, RandomCropOrPad, TrimBorder, MaybeToTensor, MaybePILToTensor
 from timm.data.naflex_transforms import RandomResizedCropToSequence, ResizeToSequence, Patchify
 from timm.data.random_erasing import RandomErasing
+from timm.data.transform_backends import TransformBackend, TransformBackendKind, get_backend
 
 
 def transforms_noaug_train(
@@ -24,6 +22,8 @@ def transforms_noaug_train(
         std: Tuple[float, ...] = IMAGENET_DEFAULT_STD,
         use_prefetcher: bool = False,
         normalize: bool = True,
+        backend: TransformBackend = TransformBackendKind.TORCHVISION,
+        backend_kwargs: Optional[dict] = None,
 ):
     """ No-augmentation image transforms for training.
 
@@ -34,26 +34,29 @@ def transforms_noaug_train(
         std: Image normalization standard deviation.
         use_prefetcher: Prefetcher enabled. Do not convert image to tensor or normalize.
         normalize: Normalization tensor output w/ provided mean/std (if prefetcher not used).
+        backend: Transform backend, a name from ``list_backends()`` or a backend from ``get_backend()``.
+        backend_kwargs: Optional backend-specific config, see the backend class (not for a backend instance).
 
     Returns:
 
     """
+    transforms = get_backend(backend, backend_kwargs)
     if interpolation == 'random':
         # random interpolation not supported with no-aug
         interpolation = 'bilinear'
     tfl = [
-        transforms.Resize(img_size, interpolation=str_to_interp_mode(interpolation)),
+        transforms.Resize(img_size, interpolation=transforms.str_to_interp_mode(interpolation)),
         transforms.CenterCrop(img_size)
     ]
     if use_prefetcher:
         # prefetcher and collate will handle tensor conversion and norm
-        tfl += [MaybePILToTensor()]
+        tfl += [transforms.MaybePILToTensor()]
     elif not normalize:
         # when normalize disabled, converted to tensor without scaling, keep original dtype
-        tfl += [MaybePILToTensor()]
+        tfl += [transforms.MaybePILToTensor()]
     else:
         tfl += [
-            MaybeToTensor(),
+            transforms.MaybeToTensor(),
             transforms.Normalize(
                 mean=torch.tensor(mean),
                 std=torch.tensor(std)
@@ -90,6 +93,8 @@ def transforms_imagenet_train(
         max_seq_len: int = 576,  # 24x24 for 16x16 patch
         patchify: bool = False,
         patchify_channels_last: bool = True,
+        backend: TransformBackend = TransformBackendKind.TORCHVISION,
+        backend_kwargs: Optional[dict] = None,
 ):
     """ ImageNet-oriented image transforms for training.
 
@@ -120,6 +125,8 @@ def transforms_imagenet_train(
         naflex: Enable NaFlex mode, sequence constrained patch output
         patch_size: Patch size for NaFlex mode.
         max_seq_len: Max sequence length for NaFlex mode.
+        backend: Transform backend, a name from ``list_backends()`` or a backend from ``get_backend()``.
+        backend_kwargs: Optional backend-specific config, see the backend class (not for a backend instance).
 
     Returns:
         If separate==True, the transforms are returned as a tuple of 3 separate transforms
@@ -128,8 +135,15 @@ def transforms_imagenet_train(
             * a portion of the data through the secondary transform
             * normalizes and converts the branches above with the third, final transform
     """
+    transforms = get_backend(backend, backend_kwargs)
     train_crop_mode = train_crop_mode or 'rrc'
     assert train_crop_mode in {'rrc', 'rkrc', 'rkrr'}
+    transforms.check_supported(
+        auto_augment=auto_augment,
+        re_prob=(re_prob > 0. and normalize and not use_prefetcher),
+        naflex=naflex,
+        patchify=patchify,
+    )
 
     primary_tfl = []
     if naflex:
@@ -148,7 +162,7 @@ def transforms_imagenet_train(
             scale = tuple(scale or (0.8, 1.00))
             ratio = tuple(ratio or (0.9, 1/.9))
             primary_tfl += [
-                ResizeKeepRatio(
+                transforms.ResizeKeepRatio(
                     img_size,
                     interpolation=interpolation,
                     random_scale_prob=0.5,
@@ -157,15 +171,15 @@ def transforms_imagenet_train(
                     random_aspect_prob=0.5,
                     random_aspect_range=ratio,
                 ),
-                CenterCropOrPad(img_size, padding_mode='reflect')
+                transforms.CenterCropOrPad(img_size, padding_mode='reflect')
                 if train_crop_mode == 'rkrc' else
-                RandomCropOrPad(img_size, padding_mode='reflect')
+                transforms.RandomCropOrPad(img_size, padding_mode='reflect')
             ]
         else:
             scale = tuple(scale or (0.08, 1.0))  # default imagenet scale range
             ratio = tuple(ratio or (3. / 4., 4. / 3.))  # default imagenet ratio range
             primary_tfl += [
-                RandomResizedCropAndInterpolation(
+                transforms.RandomResizedCropAndInterpolation(
                     img_size,
                     scale=scale,
                     ratio=ratio,
@@ -194,7 +208,7 @@ def transforms_imagenet_train(
             img_mean=tuple([min(255, round(255 * x)) for x in mean]),
         )
         if interpolation and interpolation != 'random':
-            aa_params['interpolation'] = str_to_pil_interp(interpolation)
+            aa_params['interpolation'] = transforms.str_to_pil_interp(interpolation)
         if auto_augment.startswith('rand'):
             secondary_tfl += [rand_augment_transform(auto_augment, aa_params)]
         elif auto_augment.startswith('augmix'):
@@ -238,13 +252,13 @@ def transforms_imagenet_train(
     final_tfl = []
     if use_prefetcher:
         # prefetcher and collate will handle tensor conversion and norm
-        final_tfl += [MaybePILToTensor()]
+        final_tfl += [transforms.MaybePILToTensor()]
     elif not normalize:
         # when normalize disable, converted to tensor without scaling, keeps original dtype
-        final_tfl += [MaybePILToTensor()]
+        final_tfl += [transforms.MaybePILToTensor()]
     else:
         final_tfl += [
-            MaybeToTensor(),
+            transforms.MaybeToTensor(),
             transforms.Normalize(
                 mean=torch.tensor(mean),
                 std=torch.tensor(std),
@@ -286,6 +300,8 @@ def transforms_imagenet_eval(
         patchify: bool = False,
         patchify_channels_last: bool = True,
         patchify_flatten: bool = True,
+        backend: TransformBackend = TransformBackendKind.TORCHVISION,
+        backend_kwargs: Optional[dict] = None,
 ):
     """ ImageNet-oriented image transform for evaluation and inference.
 
@@ -306,11 +322,18 @@ def transforms_imagenet_eval(
         patchify_channels_last: Use channels-last layout within each patch.
         patchify_flatten: Flatten each patch into a vector. Disable for variable
             patch-size interpolation, which requires spatial patch dimensions.
+        backend: Transform backend, a name from ``list_backends()`` or a backend from ``get_backend()``.
+        backend_kwargs: Optional backend-specific config, see the backend class (not for a backend instance).
 
     Returns:
         Composed transform pipeline
     """
+    transforms = get_backend(backend, backend_kwargs)
     crop_pct = crop_pct or DEFAULT_CROP_PCT
+    transforms.check_supported(
+        naflex=naflex,
+        patchify=patchify,
+    )
 
     if isinstance(img_size, (tuple, list)):
         assert len(img_size) == 2
@@ -322,7 +345,7 @@ def transforms_imagenet_eval(
     tfl = []
 
     if crop_border_pixels:
-        tfl += [TrimBorder(crop_border_pixels)]
+        tfl += [transforms.TrimBorder(crop_border_pixels)]
 
     if naflex:
         tfl += [ResizeToSequence(
@@ -335,7 +358,7 @@ def transforms_imagenet_eval(
             # squash mode scales each edge to 1/pct of target, then crops
             # aspect ratio is not preserved, no img lost if crop_pct == 1.0
             tfl += [
-                transforms.Resize(scale_size, interpolation=str_to_interp_mode(interpolation)),
+                transforms.Resize(scale_size, interpolation=transforms.str_to_interp_mode(interpolation)),
                 transforms.CenterCrop(img_size),
             ]
         elif crop_mode == 'border':
@@ -343,8 +366,8 @@ def transforms_imagenet_eval(
             # no image lost if crop_pct == 1.0
             fill = [round(255 * v) for v in mean]
             tfl += [
-                ResizeKeepRatio(scale_size, interpolation=interpolation, longest=1.0),
-                CenterCropOrPad(img_size, fill=fill),
+                transforms.ResizeKeepRatio(scale_size, interpolation=interpolation, longest=1.0),
+                transforms.CenterCropOrPad(img_size, fill=fill),
             ]
         else:
             # default crop model is center
@@ -352,22 +375,22 @@ def transforms_imagenet_eval(
             if scale_size[0] == scale_size[1]:
                 # simple case, use torchvision built-in Resize w/ shortest edge mode (scalar size arg)
                 tfl += [
-                    transforms.Resize(scale_size[0], interpolation=str_to_interp_mode(interpolation))
+                    transforms.Resize(scale_size[0], interpolation=transforms.str_to_interp_mode(interpolation))
                 ]
             else:
                 # resize the shortest edge to matching target dim for non-square target
-                tfl += [ResizeKeepRatio(scale_size, interpolation=interpolation)]
+                tfl += [transforms.ResizeKeepRatio(scale_size, interpolation=interpolation)]
             tfl += [transforms.CenterCrop(img_size)]
 
     if use_prefetcher:
         # prefetcher and collate will handle tensor conversion and norm
-        tfl += [MaybePILToTensor()]
+        tfl += [transforms.MaybePILToTensor()]
     elif not normalize:
         # when normalize disabled, converted to tensor without scaling, keeps original dtype
-        tfl += [MaybePILToTensor()]
+        tfl += [transforms.MaybePILToTensor()]
     else:
         tfl += [
-            MaybeToTensor(),
+            transforms.MaybeToTensor(),
             transforms.Normalize(
                 mean=torch.tensor(mean),
                 std=torch.tensor(std),
@@ -418,6 +441,8 @@ def create_transform(
         patchify: bool = False,
         patchify_channels_last: bool = True,
         patchify_flatten: bool = True,
+        backend: TransformBackend = TransformBackendKind.TORCHVISION,
+        backend_kwargs: Optional[dict] = None,
 ):
     """
 
@@ -454,6 +479,8 @@ def create_transform(
         patchify_channels_last: Use channels-last layout within each patch.
         patchify_flatten: Flatten eval patches into vectors. Disable when the
             model needs their spatial dimensions for patch-size interpolation.
+        backend: Transform backend, a name from ``list_backends()`` or a backend from ``get_backend()``.
+        backend_kwargs: Optional backend-specific config, see the backend class (not for a backend instance).
 
     Returns:
         Composed transforms or tuple thereof
@@ -463,6 +490,8 @@ def create_transform(
     else:
         img_size = input_size
 
+    transforms = get_backend(backend, backend_kwargs)
+    transforms.check_supported(tf_preprocessing=(tf_preprocessing and use_prefetcher))
     if tf_preprocessing and use_prefetcher:
         assert not separate, "Separate transforms not supported for TF preprocessing"
         from timm.data.tf_preprocessing import TfPreprocessTransform
@@ -481,6 +510,7 @@ def create_transform(
                 std=std,
                 use_prefetcher=use_prefetcher,
                 normalize=normalize,
+                backend=transforms,
             )
         elif is_training and not no_aug:
             transform = transforms_imagenet_train(
@@ -510,6 +540,7 @@ def create_transform(
                 max_seq_len=max_seq_len,
                 patchify=patchify,
                 patchify_channels_last=patchify_channels_last,
+                backend=transforms,
             )
         else:
             # eval, or NaFlex train w/ no_aug which uses the eval resize (aspect preserved to fit max_seq_len, no crop)
@@ -532,6 +563,7 @@ def create_transform(
                 patchify=patchify,
                 patchify_channels_last=patchify_channels_last,
                 patchify_flatten=patchify_flatten,
+                backend=transforms,
             )
 
     return transform

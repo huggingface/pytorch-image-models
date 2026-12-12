@@ -23,6 +23,7 @@ from .distributed_sampler import OrderedDistributedSampler, RepeatAugSampler
 from .random_erasing import RandomErasing
 from .mixup import FastCollateMixup
 from .scheduled_sampler import ScheduledBatchSampler, ScheduledTransformDataset
+from .transform_backends import TransformBackend, TransformBackendKind, get_backend
 from .transforms_factory import create_transform
 
 _logger = logging.getLogger(__name__)
@@ -269,6 +270,8 @@ def create_loader(
         batch_schedule_spread: float = 0.65,
         batch_schedule_random_mix: float = 0.1,
         num_batches: Optional[int] = None,
+        backend: TransformBackend = TransformBackendKind.TORCHVISION,
+        backend_kwargs: Optional[dict] = None,
 ):
     """
 
@@ -324,10 +327,19 @@ def create_loader(
             progressive schedule.
         num_batches: Fixed number of loader batches per epoch. Inferred from the schedule-average batch size
             for progressive schedules when not specified.
+        backend: Transform backend, a name from ``list_backends()`` or a backend from ``get_backend()``.
+        backend_kwargs: Optional backend-specific config, see the backend class (not for a backend instance).
 
     Returns:
         DataLoader
     """
+    backend = get_backend(backend, backend_kwargs)
+    if backend.loads_bytes and not getattr(dataset, 'load_bytes', False):
+        raise ValueError(
+            f'Transform backend {backend.name().value!r} decodes images itself, '
+            'create the dataset with load_bytes=True.'
+        )
+
     re_num_splits = 0
     if re_split:
         # apply RE to second half of batch if no aug split otherwise line up with aug split
@@ -358,6 +370,7 @@ def create_loader(
         tf_preprocessing=tf_preprocessing,
         use_prefetcher=use_prefetcher,
         separate=num_aug_splits > 0,
+        backend=backend,
     )
     channels = (
         input_size[0]
@@ -366,6 +379,10 @@ def create_loader(
     )
 
     scheduled_batching = input_size_choices is not None
+    backend.check_supported(
+        aug_splits=num_aug_splits > 0,
+        scheduled_batching=scheduled_batching,
+    )
     if scheduled_batching:
         if not is_training:
             raise ValueError('Scheduled input sizes are only supported for training loaders.')
@@ -406,6 +423,16 @@ def create_loader(
         dataset = ScheduledTransformDataset(dataset, transforms)
     else:
         dataset.transform = create_transform(input_size, **transform_kwargs)
+
+    # the backend can run the transforms in the loader instead of the dataset, e.g. batched
+    loader_adapter = backend.create_loader_adapter(
+        transforms if scheduled_batching else dataset.transform,
+        batch_size,
+        collate_fn,
+    )
+    if loader_adapter is not None:
+        dataset.transform = loader_adapter.transform
+        collate_fn = loader_adapter.collate_fn
 
     if isinstance(dataset, IterableImageDataset):
         # give Iterable datasets early knowledge of num_workers so that sample estimates
@@ -468,6 +495,8 @@ def create_loader(
     except TypeError as e:
         loader_args.pop('persistent_workers')  # only in Pytorch 1.7+
         loader = loader_class(dataset, **loader_args)
+    if loader_adapter is not None:
+        loader = loader_adapter.wrap_loader(loader)
     if use_prefetcher:
         prefetch_re_prob = re_prob if is_training and not no_aug else 0.
         loader = PrefetchLoader(
