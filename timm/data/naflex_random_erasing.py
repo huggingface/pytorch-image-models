@@ -204,7 +204,7 @@ class PatchRandomErasing:
         else:
             fill_shape = patch_shape
 
-        patches[erase_idx] = self._get_values(fill_shape, dtype=dtype)
+        patches[erase_idx] = self._get_values(fill_shape, dtype=dtype, device=patches.device)
 
     def _erase_region(
             self,
@@ -275,7 +275,7 @@ class PatchRandomErasing:
                 else:
                     fill_shape = patch_shape
 
-                patches[region_mask] = self._get_values(fill_shape, dtype=dtype)
+                patches[region_mask] = self._get_values(fill_shape, dtype=dtype, device=patches.device)
                 # Successfully applied erasing, exit the loop
                 break
 

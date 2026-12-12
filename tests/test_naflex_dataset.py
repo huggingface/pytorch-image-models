@@ -5,6 +5,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from timm.data import NaFlexMapDatasetWrapper, NaFlexMixup
+from timm.data.naflex_random_erasing import PatchRandomErasing
 
 
 class _TensorImageDataset(Dataset):
@@ -130,3 +131,29 @@ def test_naflex_epoch_prep_warnings_only_emitted_by_worker_zero(monkeypatch):
             warnings.simplefilter('always')
             list(dataset)
         assert len(caught) == expected_warnings
+
+
+def test_patch_random_erasing_uses_input_device():
+    import random
+
+    random.seed(0)
+    torch.manual_seed(0)
+
+    coords = torch.stack(
+        torch.meshgrid(torch.arange(4), torch.arange(4), indexing='ij'),
+        dim=-1,
+    ).reshape(1, 16, 2).expand(2, -1, -1)
+
+    for spatial_mode in ('patch', 'region'):
+        for mode in ('const', 'rand', 'pixel'):
+            erasing = PatchRandomErasing(
+                erase_prob=1.0,
+                mode=mode,
+                spatial_mode=spatial_mode,
+            )
+            original = torch.ones((2, 16, 4, 3), dtype=torch.float32)
+            out = erasing(original.clone(), coords)
+            assert out.device == original.device
+            assert out.shape == original.shape
+            assert out.dtype == original.dtype
+            assert not torch.equal(out, original)
