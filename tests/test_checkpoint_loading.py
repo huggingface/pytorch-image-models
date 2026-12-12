@@ -495,6 +495,35 @@ def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
     assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
 
 
+@pytest.mark.parametrize('model_name', ['levit_128s', 'levit_conv_128s', 'gcvit_xxtiny'])
+@pytest.mark.parametrize('img_size', [(288, 288), (224, 320)])
+def test_checkpoint_resizes_attn_bias_for_new_img_size(tmp_path, model_name, img_size):
+    # the attention bias tables of LeViT (per stage grid) and GCViT (per window) depend on img_size,
+    # loading weights at a new img_size previously failed with a size mismatch
+    import timm
+
+    src_model = timm.create_model(model_name, pretrained=False)
+    checkpoint_path = tmp_path / 'model.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    dst_model = timm.create_model(
+        model_name,
+        pretrained=True,
+        img_size=img_size,
+        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
+    ).eval()
+
+    src_state_dict = src_model.state_dict()
+    dst_state_dict = dst_model.state_dict()
+    resized = [k for k in src_state_dict if src_state_dict[k].shape != dst_state_dict[k].shape]
+    assert resized and all(k.endswith(('attention_biases', 'relative_position_bias_table')) for k in resized)
+    for key, value in src_state_dict.items():
+        if key not in resized:
+            assert torch.equal(dst_state_dict[key], value), key
+    with torch.no_grad():
+        assert dst_model(torch.randn(1, 3, *img_size)).shape == (1, 1000)
+
+
 @pytest.mark.parametrize('model_name, src_size, dst_size', [
     ('cait_xxs24_224', 224, (448, 112)),
     ('convit_tiny', 224, (448, 112)),
