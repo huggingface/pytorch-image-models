@@ -26,5 +26,6 @@ from .target_transforms import MultiLabelTarget
 from .readers import create_reader
 from .readers import get_img_extensions, is_img_extension, set_img_extensions, add_img_extensions, del_img_extensions
 from .real_labels import RealLabelsImagenet
+from .transform_backends import BaseTransformsBackend, TransformBackendKind, get_backend, list_backends
 from .transforms import *
 from .transforms_factory import create_transform
