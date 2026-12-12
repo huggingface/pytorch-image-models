@@ -1,10 +1,13 @@
 import warnings
 from types import SimpleNamespace
 
+import pytest
 import torch
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from timm.data import NaFlexMapDatasetWrapper, NaFlexMixup
+from timm.data import NaFlexMapDatasetWrapper, NaFlexMixup, create_naflex_loader
+from timm.data.random_erasing import RandomErasing
 
 
 class _TensorImageDataset(Dataset):
@@ -130,3 +133,63 @@ def test_naflex_epoch_prep_warnings_only_emitted_by_worker_zero(monkeypatch):
             warnings.simplefilter('always')
             list(dataset)
         assert len(caught) == expected_warnings
+
+
+class _PilImageDataset(Dataset):
+    def __init__(self, length=8):
+        self.length = length
+
+    def __getitem__(self, index):
+        return Image.new('RGB', (32, 32), color=(200, 150, 100)), index
+
+    def __len__(self):
+        return self.length
+
+
+@pytest.mark.parametrize('re_split, expected_splits', [(False, 0), (True, 2)])
+def test_create_naflex_loader_forwards_re_split(re_split, expected_splits):
+    loader_prefetched = create_naflex_loader(
+        _PilImageDataset(length=8),
+        patch_size=16,
+        train_seq_lens=(4,),
+        max_seq_len=4,
+        batch_size=8,
+        is_training=True,
+        color_jitter=0.0,
+        re_prob=1.0,
+        re_split=re_split,
+        use_prefetcher=True,
+        pin_memory=False,
+        num_workers=0,
+        device=torch.device('cpu'),
+        mean=(0.0, 0.0, 0.0),
+        std=(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0),
+    )
+    assert loader_prefetched.random_erasing is not None
+    assert loader_prefetched.random_erasing.num_splits == expected_splits
+
+    if re_split:
+        batch, _ = next(iter(loader_prefetched))
+        valid = batch['patch_valid']
+        assert batch['patches'].shape[0] == 8
+        # With re_split=True and num_splits=2, the first half of the batch must not be erased.
+        assert torch.all(batch['patches'][:4][valid[:4]] > 0)
+
+    loader_cpu = create_naflex_loader(
+        _PilImageDataset(length=8),
+        patch_size=16,
+        train_seq_lens=(4,),
+        max_seq_len=4,
+        batch_size=8,
+        is_training=True,
+        re_prob=0.5,
+        re_split=re_split,
+        use_prefetcher=False,
+        pin_memory=False,
+        num_workers=0,
+        device=torch.device('cpu'),
+    )
+    sample_transform = loader_cpu.dataset.transforms[(4, 0)]
+    erasing_ops = [t for t in sample_transform.transforms if isinstance(t, RandomErasing)]
+    assert len(erasing_ops) == 1
+    assert erasing_ops[0].num_splits == expected_splits

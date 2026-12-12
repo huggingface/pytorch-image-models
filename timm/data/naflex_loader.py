@@ -347,6 +347,11 @@ def create_naflex_loader(
         # For training, use the dynamic sequence length mechanism
         assert num_aug_repeats == 0, 'Augmentation repeats not currently supported in NaFlex loader'
 
+        re_num_splits = 0
+        if re_split:
+            # apply RE to second half of batch if no aug split otherwise line up with aug split
+            re_num_splits = num_aug_splits or 2
+
         transform_factory = partial(
             create_transform,
             is_training=True,
@@ -370,6 +375,7 @@ def create_naflex_loader(
             re_prob=re_prob,
             re_mode=re_mode,
             re_count=re_count,
+            re_num_splits=re_num_splits,
             use_prefetcher=use_prefetcher,
             naflex=True,
             patchify_channels_last=patchify_channels_last,
@@ -422,6 +428,7 @@ def create_naflex_loader(
                 re_prob=re_prob if not no_aug else 0.,
                 re_mode=re_mode,
                 re_count=re_count,
+                re_num_splits=re_num_splits,
                 patchify_channels_last=patchify_channels_last,
             )
 
