@@ -142,6 +142,34 @@ To run inference from a checkpoint:
 python inference.py --data-dir /imagenet/validation/ --model mobilenetv3_large_100 --checkpoint ./output/train/model_best.pth.tar
 ```
 
+For a checkpoint trained on a non-ImageNet dataset (before exporting to the Hub or a `local-dir:` with `config.json`),
+pass `--dataset-info` pointing to the `<output_dir>/label_info.json` written by `train.py` (or any `_info.json`,
+`dataset_info.json`, `.yaml`, or Hugging Face `README.md` supported by `load_dataset_info`):
+
+```bash
+python inference.py --data-dir /path/to/images --model resnet50 --num-classes 12 \
+    --checkpoint ./output/train/my_run/model_best.pth.tar \
+    --dataset-info ./output/train/my_run/label_info.json
+```
+
+`inference.py` streams sample names alongside images in a single multi-worker pass (`columns=('input', 'filename')`).
+Pass `--filename-key FIELD` to select a custom sample ID field (or `/` path), or `--no-filename` to export unindexed
+records for anonymous streams or `torch/*` datasets. With `--no-filename`, iterable datasets use at most one
+loader worker so exported rows follow source order.
+
+For multi-label models, pass `--task multilabel` to score outputs with independent `sigmoid` probabilities and return
+all active labels at or above `--multilabel-threshold` (default `0.5`, sorted descending; pass `--topk K` to cap per
+image, `--multilabel-threshold 0 --topk K` for top-k sigmoid predictions without dropping below a threshold, or
+`--topk 0` for the full per-class vector):
+
+```bash
+python inference.py --dataset hfds/timm/bee-dataset --split validation \
+    --model resnet50 --num-classes 4 \
+    --checkpoint ./output/train/my_run/model_best.pth.tar \
+    --dataset-info ./output/train/my_run/label_info.json \
+    --task multilabel --multilabel-threshold 0.5 --results-format json
+```
+
 ## Training Examples
 
 ### ImageNet training recipes
@@ -226,17 +254,29 @@ Use `--task multilabel` for images with multiple independent labels.
 Without the flag every list is read as class indices, since an integer multi-hot vector is indistinguishable from an
 index list.
 
-The [plant pathology dataset](https://huggingface.co/datasets/timm/plant-pathology-2021) provides this format: an `image` column and a `labels` column containing a sequence of `ClassLabel` values. Its six classes are `complex`, `frog_eye_leaf_spot`, `healthy`, `powdery_mildew`, `rust`, and `scab`. For example, `[5, 1, 0]` becomes `[1, 1, 0, 0, 0, 1]`.
+The [plant pathology dataset](https://huggingface.co/datasets/timm/plant-pathology-2021) (~16 GB) and the smaller
+[bee dataset](https://huggingface.co/datasets/timm/bee-dataset) (~92 MB, 4 classes: `cooling`, `pollen`, `varroa`,
+`wasps`) both provide this format: an `image` column and a `labels` column containing a sequence of `ClassLabel`
+values (see the [timm multi-label image datasets](https://huggingface.co/collections/timm/timm-multi-label-image-datasets)
+collection for the full set of ready-to-use Hub datasets). For example, on `plant-pathology-2021` (`complex`,
+`frog_eye_leaf_spot`, `healthy`, `powdery_mildew`, `rust`, `scab`), `[5, 1, 0]` becomes `[1, 1, 0, 0, 0, 1]`.
 
 ```bash
+# Quick start on the ~92 MB bee dataset (4 classes):
+python train.py --dataset hfds/timm/bee-dataset \
+  --task multilabel --target-key labels --num-classes 4 \
+  --model resnet50 --pretrained --batch-size 32 --epochs 30 \
+  --opt adamw --lr 1e-4 --weight-decay 0.01 --amp
+
+python validate.py --dataset hfds/timm/bee-dataset \
+  --task multilabel --target-key labels --num-classes 4 \
+  --model resnet50 --checkpoint ./output/train/<experiment>/model_best.pth.tar
+
+# Or on the larger plant-pathology-2021 benchmark (6 classes):
 python train.py --dataset hfds/timm/plant-pathology-2021 \
   --task multilabel --target-key labels --num-classes 6 \
   --model resnet50 --pretrained --batch-size 32 --epochs 30 \
   --opt adamw --lr 1e-4 --weight-decay 0.01 --amp
-
-python validate.py --dataset hfds/timm/plant-pathology-2021 \
-  --task multilabel --target-key labels --num-classes 6 \
-  --model resnet50 --checkpoint ./output/train/<experiment>/model_best.pth.tar
 ```
 
 `hfids/timm/plant-pathology-2021` supports streaming with the same target format. Reader support:
@@ -244,14 +284,21 @@ python validate.py --dataset hfds/timm/plant-pathology-2021 \
 * **Hugging Face `hfds` and `hfids`** support multi-label targets.
 * **WebDataset (`wds`)** supports lists of class IDs stored in each sample's `.json` sidecar under the field named
   by `--target-key`. Without `--target-key`, the `.cls` file supplies a single class index.
-* **Folder and tar readers** yield single class indices.
+* **JSONL (`--dataset jsonl` or `--dataset jsonl/<file>.jsonl`)** reads local images from per-split manifests
+  (`<split>/metadata.jsonl` or `<split>.jsonl`, plain or `.jsonl.gz`) or a single manifest (`metadata.jsonl` /
+  `<file>.jsonl`) filtered by a `"split"` field or `<split>/...` path prefix. Uses `file_name` and `label` by default
+  and supports single-label, multi-label index lists, dense / soft multi-hot vectors, and multi-field binary keys
+  without rebuilding an Arrow cache. Label vocabularies can be side-loaded from a root `_info.json` / `info.json` /
+  `dataset_info.json` or Hugging Face `README.md` YAML frontmatter, or overridden via `--dataset-info PATH`. See
+  [Datasets and Readers](datasets#jsonl-metadata-reader-jsonl) for full schema details.
+* **Plain folder and tar readers** yield single class indices.
 
 Datasets that store one binary field per label, such as
 [Wake Vision](https://www.tensorflow.org/datasets/catalog/wake_vision), use these settings:
 
 * **`--target-key person,depiction,body_part`** selects a comma separated list of fields. Each field becomes one class
-  in the order listed, and values greater than zero count as positive. This works for the `hfds`, `hfids`, and `tfds`
-  readers, and for WebDataset when the fields are in the `.json` sidecar.
+  in the order listed, and values greater than zero count as positive. This works for the `hfds`, `hfids`, `tfds`,
+  and `jsonl` readers, and for WebDataset when the fields are in the `.json` sidecar.
 * **`--num-classes`** must equal the number of fields.
 * **`--target-format`** stays at its default, since multi-field keys define their own format.
 * **Nested field paths** use `/`, for example `--input-key input --target-key output/pollen_output,output/wasps_output`

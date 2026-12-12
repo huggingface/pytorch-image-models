@@ -1,8 +1,27 @@
 import os
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 from .reader_image_folder import ReaderImageFolder
 from .reader_image_in_tar import ReaderImageInTar
+
+
+def _parse_reader_name(name: str) -> Tuple[str, str]:
+    """Split a reader/dataset name into ``(lowercase_prefix, remainder)``.
+
+    Only the prefix is lowercased so HF / TFDS dataset names and local paths preserve case.
+    Bare ``'jsonl'`` without ``'/'`` is also recognized as the ``jsonl`` prefix.
+    """
+    prefix, sep, rest = name.partition('/')
+    if sep:
+        return prefix.lower(), rest
+    if prefix.lower() == 'jsonl':
+        return 'jsonl', ''
+    return '', name
+
+
+def _check_dataset_info_supported(prefix: str, dataset_info: Any) -> None:
+    if dataset_info is not None and dataset_info is not False and dataset_info != '' and prefix != 'jsonl':
+        raise ValueError("Argument 'dataset_info' is only supported for 'jsonl' datasets.")
 
 
 def create_reader(
@@ -11,17 +30,18 @@ def create_reader(
         split: str = 'train',
         **kwargs,
 ):
+    """Create a dataset reader from a ``[<prefix>/]<name>`` dataset specification."""
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    # only the reader prefix is case-insensitive, HF / TFDS names and local paths can be case-sensitive
-    prefix, sep, rest = name.partition('/')
-    if sep:
-        prefix = prefix.lower()
-        name = rest
-    else:
-        prefix = ''
+    prefix, name = _parse_reader_name(name)
 
-    # FIXME the additional features are only supported by ReaderHfds for now.
-    additional_features = kwargs.pop("additional_features", None)
+    # FIXME additional_features is only supported by ReaderHfds and ReaderImageJsonl for now.
+    additional_features = kwargs.pop('additional_features', None)
+    if additional_features is not None and kwargs.get('columns') is not None:
+        raise ValueError(
+            "Pass extra field names in 'columns' rather than combining 'columns' with 'additional_features'."
+        )
+    dataset_info = kwargs.pop('dataset_info', None)
+    _check_dataset_info_supported(prefix, dataset_info)
 
     # FIXME improve the selection right now just tfds prefix or fallback path, will need options to
     # explicitly select other options shortly
@@ -38,6 +58,16 @@ def create_reader(
         from .reader_wds import ReaderWds
         kwargs.pop('download', False)
         reader = ReaderWds(root=root, name=name, split=split, **kwargs)
+    elif prefix == 'jsonl':
+        from .reader_image_jsonl import ReaderImageJsonl
+        reader = ReaderImageJsonl(
+            root=root,
+            name=name,
+            split=split,
+            dataset_info=dataset_info,
+            additional_features=additional_features,
+            **kwargs,
+        )
     else:
         assert os.path.exists(root)
         # default fallback path (backwards compat), use image tar if root is a .tar file, otherwise image folder

@@ -18,7 +18,7 @@ from torch.utils.data import default_collate
 import numpy as np
 
 from .constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from .dataset import IterableImageDataset, ImageDataset
+from .dataset import AugMixDataset, ImageDataset, IterableImageDataset, TorchvisionDataset
 from .distributed_sampler import OrderedDistributedSampler, RepeatAugSampler
 from .random_erasing import RandomErasing
 from .mixup import FastCollateMixup
@@ -28,43 +28,82 @@ from .transforms_factory import create_transform
 _logger = logging.getLogger(__name__)
 
 
-def fast_collate(batch):
-    """Collate uint8 images with scalar class indices or dense target tensors."""
-    assert isinstance(batch[0], tuple)
-    batch_size = len(batch)
-    targets = default_collate([b[1] for b in batch])
-    if targets.ndim == 1:
-        targets = targets.long()  # scalar class indices, whatever the source dtype (int, bool, float)
-    if isinstance(batch[0][0], tuple):
+def _fast_collate_inputs(inputs) -> Tuple[torch.Tensor, int]:
+    """Collate uint8 images (or AugMix view tuples in view-major order) into a contiguous uint8 tensor."""
+    batch_size = len(inputs)
+    first_input = inputs[0]
+    if isinstance(first_input, tuple):
         # This branch 'deinterleaves' and flattens tuples of input tensors into one tensor ordered by position
         # such that all tuple of position n will end up in a torch.split(tensor, batch_size) in nth position
-        is_np = isinstance(batch[0][0][0], np.ndarray)
-        inner_tuple_size = len(batch[0][0])
+        is_np = isinstance(first_input[0], np.ndarray)
+        inner_tuple_size = len(first_input)
         flattened_batch_size = batch_size * inner_tuple_size
-        targets = targets.repeat((inner_tuple_size,) + (1,) * (targets.ndim - 1))
-        tensor = torch.zeros((flattened_batch_size, *batch[0][0][0].shape), dtype=torch.uint8)
+        tensor = torch.zeros((flattened_batch_size, *first_input[0].shape), dtype=torch.uint8)
         for i in range(batch_size):
-            assert len(batch[i][0]) == inner_tuple_size  # all input tensor tuples must be same length
+            assert len(inputs[i]) == inner_tuple_size  # all input tensor tuples must be same length
             for j in range(inner_tuple_size):
                 if is_np:
-                    tensor[i + j * batch_size] += torch.from_numpy(batch[i][0][j])
+                    tensor[i + j * batch_size] += torch.from_numpy(inputs[i][j])
                 else:
-                    tensor[i + j * batch_size] += batch[i][0][j]
-        return tensor, targets
-    elif isinstance(batch[0][0], np.ndarray):
-        assert len(targets) == batch_size
-        tensor = torch.zeros((batch_size, *batch[0][0].shape), dtype=torch.uint8)
+                    tensor[i + j * batch_size] += inputs[i][j]
+        return tensor, inner_tuple_size
+    if isinstance(first_input, np.ndarray):
+        tensor = torch.zeros((batch_size, *first_input.shape), dtype=torch.uint8)
         for i in range(batch_size):
-            tensor[i] += torch.from_numpy(batch[i][0])
-        return tensor, targets
-    elif isinstance(batch[0][0], torch.Tensor):
-        assert len(targets) == batch_size
-        tensor = torch.zeros((batch_size, *batch[0][0].shape), dtype=torch.uint8)
+            tensor[i] += torch.from_numpy(inputs[i])
+        return tensor, 1
+    if isinstance(first_input, torch.Tensor):
+        tensor = torch.zeros((batch_size, *first_input.shape), dtype=torch.uint8)
         for i in range(batch_size):
-            tensor[i].copy_(batch[i][0])
-        return tensor, targets
-    else:
-        assert False
+            tensor[i].copy_(inputs[i])
+        return tensor, 1
+    raise TypeError(f'Unsupported input type for fast_collate: {type(first_input).__name__}.')
+
+
+def _fast_collate_targets(raw_targets, inner_tuple_size: int = 1) -> torch.Tensor:
+    targets = default_collate(raw_targets)
+    if targets.ndim == 1:
+        targets = targets.long()  # scalar class indices, whatever the source dtype (int, bool, float)
+    if inner_tuple_size > 1:
+        targets = targets.repeat((inner_tuple_size,) + (1,) * (targets.ndim - 1))
+    return targets
+
+
+def fast_collate(batch):
+    """Collate positional uint8 images and scalar or dense targets."""
+    assert isinstance(batch[0], tuple)
+    tensor, inner_tuple_size = _fast_collate_inputs([b[0] for b in batch])
+    targets = _fast_collate_targets([b[1] for b in batch], inner_tuple_size)
+    return tensor, targets
+
+
+def _collate_columns(batch: Sequence[dict], *, use_prefetcher: bool) -> dict:
+    """Batch named inputs and targets, repeating metadata in view order when flattening AugMix inputs."""
+    out = {key: [sample[key] for sample in batch] for key in batch[0]}
+    num_views = 1
+    if 'input' in out:
+        if use_prefetcher:
+            out['input'], num_views = _fast_collate_inputs(out['input'])
+        else:
+            out['input'] = default_collate(out['input'])
+    if 'target' in out:
+        out['target'] = (
+            _fast_collate_targets(out['target'], num_views) if use_prefetcher else default_collate(out['target'])
+        )
+    if num_views > 1:
+        for key in out.keys() - {'input', 'target'}:
+            out[key] *= num_views
+    return out
+
+
+def _uses_sample_columns(dataset: torch.utils.data.Dataset) -> bool:
+    while isinstance(dataset, (AugMixDataset, ScheduledTransformDataset, torch.utils.data.Subset)):
+        dataset = dataset.dataset
+    if isinstance(dataset, torch.utils.data.ConcatDataset):
+        return all(_uses_sample_columns(part) for part in dataset.datasets)
+    if isinstance(dataset, (ImageDataset, IterableImageDataset)):
+        return getattr(dataset.reader, 'columns', None) is not None
+    return isinstance(dataset, TorchvisionDataset) and dataset.columns is not None
 
 
 def adapt_to_chs(x, n):
@@ -148,21 +187,35 @@ class PrefetchLoader:
             stream_context = suppress
             consumer_stream = None
 
-        for next_input, next_target in self.loader:
+        batch = None
+        for next_batch in self.loader:
             if consumer_stream is not None:
                 # Blocks released by the consumer may be handed to the allocations below. Do not let the
                 # prefetch stream write into them until the consumer's queued work has finished.
                 self.stream.wait_stream(consumer_stream)
 
             with stream_context():
-                next_input = next_input.to(device=self.device, non_blocking=True)
-                next_target = next_target.to(device=self.device, non_blocking=True)
-                next_input = next_input.to(self.img_dtype).sub_(self.mean).div_(self.std)
-                if self.random_erasing is not None:
-                    next_input = self.random_erasing(next_input)
+                if isinstance(next_batch, dict):
+                    next_batch = dict(next_batch)
+                    if 'input' in next_batch:
+                        next_input = next_batch['input'].to(device=self.device, non_blocking=True)
+                        next_input = next_input.to(self.img_dtype).sub_(self.mean).div_(self.std)
+                        if self.random_erasing is not None:
+                            next_input = self.random_erasing(next_input)
+                        next_batch['input'] = next_input
+                    if 'target' in next_batch and isinstance(next_batch['target'], torch.Tensor):
+                        next_batch['target'] = next_batch['target'].to(device=self.device, non_blocking=True)
+                else:
+                    next_input, next_target = next_batch
+                    next_input = next_input.to(device=self.device, non_blocking=True)
+                    next_target = next_target.to(device=self.device, non_blocking=True)
+                    next_input = next_input.to(self.img_dtype).sub_(self.mean).div_(self.std)
+                    if self.random_erasing is not None:
+                        next_input = self.random_erasing(next_input)
+                    next_batch = (next_input, next_target)
 
             if not first:
-                yield input, target
+                yield batch
             else:
                 first = False
 
@@ -170,11 +223,10 @@ class PrefetchLoader:
                 consumer_stream = device_mod.current_stream(device=self.device)
                 consumer_stream.wait_stream(self.stream)
 
-            input = next_input
-            target = next_target
+            batch = next_batch
 
         if not first:
-            yield input, target
+            yield batch
 
     def __len__(self):
         return len(self.loader)
@@ -430,7 +482,10 @@ def create_loader(
         sampler = torch.utils.data.RandomSampler(dataset)
 
     if collate_fn is None:
-        collate_fn = fast_collate if use_prefetcher else torch.utils.data.dataloader.default_collate
+        if _uses_sample_columns(dataset):
+            collate_fn = partial(_collate_columns, use_prefetcher=use_prefetcher)
+        else:
+            collate_fn = fast_collate if use_prefetcher else default_collate
 
     loader_class = torch.utils.data.DataLoader
     if use_multi_epochs_loader:

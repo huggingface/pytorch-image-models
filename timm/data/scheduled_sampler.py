@@ -303,14 +303,23 @@ class ScheduledTransformDataset(Dataset):
         self.dataset = dataset
         self.transforms = tuple(transforms)
 
-    def __getitem__(self, scheduled_index: Tuple[Any, int]) -> Union[Tuple[Any, ...], List[Any]]:
+    def __getitem__(
+            self,
+            scheduled_index: Tuple[Any, int],
+    ) -> Union[Tuple[Any, ...], List[Any], dict]:
         sample_index, transform_index = scheduled_index
         if not 0 <= transform_index < len(self.transforms):
             raise IndexError(f'Transform index {transform_index} is out of range.')
 
         sample = self.dataset[sample_index]
+        if isinstance(sample, dict):
+            if 'input' not in sample:
+                raise ValueError("ScheduledTransformDataset requires 'input' in sample columns.")
+            out = dict(sample)
+            out['input'] = self.transforms[transform_index](sample['input'])
+            return out
         if not isinstance(sample, (tuple, list)) or not sample:
-            raise TypeError('ScheduledTransformDataset expects tuple/list dataset samples.')
+            raise TypeError('ScheduledTransformDataset expects tuple, list, or dict dataset samples.')
         image = self.transforms[transform_index](sample[0])
         if isinstance(sample, tuple):
             return image, *sample[1:]

@@ -17,6 +17,7 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 from functools import partial
+from operator import length_hint
 
 import torch
 import torch.nn.parallel
@@ -72,6 +73,9 @@ parser.add_argument('--dataset-download', action='store_true', default=False,
                     help='Allow download of dataset for torch/ and tfds/ datasets that support it.')
 parser.add_argument('--class-map', default='', type=str, metavar='FILENAME',
                     help='path to class to idx mapping file (default: "")')
+parser.add_argument('--dataset-info', default=None, type=str, metavar='FILENAME',
+                    help='path to dataset info file (.json, .yaml, or HF README.md) specifying label names '
+                         'and descriptions (jsonl datasets; overrides dataset root sidecar, default: None)')
 parser.add_argument('--input-key', default=None, type=str,
                    help='Dataset key for input images.')
 parser.add_argument('--input-img-mode', default=None, type=str,
@@ -165,7 +169,7 @@ parser.add_argument('--results-file', default='', type=str, metavar='FILENAME',
 parser.add_argument('--results-format', default='csv', type=str,
                     help='Format for results file one of (csv, json) (default: csv).')
 parser.add_argument('--real-labels', default='', type=str, metavar='FILENAME',
-                    help='Real labels JSON file for imagenet evaluation')
+                    help='ReaL labels JSON file for map-style ImageNet datasets with filenames')
 parser.add_argument('--valid-labels', default='', type=str, metavar='FILENAME',
                     help='Valid label indices txt file for validation of partial label space')
 parser.add_argument('--retry', default=False, action='store_true',
@@ -312,6 +316,7 @@ def validate(args):
         download=args.dataset_download,
         load_bytes=args.tf_preprocessing,
         class_map=args.class_map,
+        dataset_info=args.dataset_info or None,
         num_samples=args.num_samples,
         input_key=args.input_key,
         input_img_mode=input_img_mode,
@@ -330,6 +335,8 @@ def validate(args):
         valid_labels = None
 
     if args.real_labels:
+        if isinstance(dataset, torch.utils.data.IterableDataset):
+            raise ValueError('--real-labels requires a map-style dataset with filenames.')
         real_labels = RealLabelsImagenet(dataset.filenames(basename=True), real_json=args.real_labels)
     else:
         real_labels = None
@@ -378,6 +385,7 @@ def validate(args):
             tf_preprocessing=args.tf_preprocessing,
         )
 
+    num_batches = length_hint(loader)
     batch_time = AverageMeter()
 
     if args.metrics_avg:
@@ -426,14 +434,14 @@ def validate(args):
             batch_time.update(time_now - end)
             end = time_now
 
-            if batch_idx % args.log_freq == 0:
+            if num_batches and batch_idx % args.log_freq == 0:
                 metric_text = '  '.join(f'{name}: {value:.4f}' for name, value in evaluator.summary().items())
                 _logger.info(
                     'Test: [{0:>4d}/{1}]  '
                     'Time: {batch_time.val:.3f}s ({batch_time.avg:.3f}s, {rate_avg:>7.2f}/s)  '
                     '{metrics}'.format(
                         batch_idx,
-                        len(loader),
+                        num_batches,
                         batch_time=batch_time,
                         rate_avg=batch_size / batch_time.avg,
                         metrics=metric_text,

@@ -1,5 +1,6 @@
 """End-to-end tests of train.py's stop/milestone/in-place resume behaviour and YAML config validation."""
 import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ needs_checkpoint_load = pytest.mark.skipif(
 class _TinyClassifier(nn.Module):
     def __init__(self, num_classes=2):
         super().__init__()
+        self.in_chans = 3
         self.num_classes = num_classes
         self.fc = nn.Linear(3, num_classes)
         self.pretrained_cfg = dict(input_size=(3, 8, 8), mean=(0.5,) * 3, std=(0.5,) * 3,
@@ -139,8 +141,76 @@ def test_fresh_run_resets_existing_summary(monkeypatch, tmp_path, image_folder):
     exp_dir = tmp_path / 'fresh'
     _run_train(monkeypatch, _train_args(image_folder, tmp_path, experiment='fresh', epochs=2))
     assert _summary_epochs(exp_dir) == [0, 1]
+    assert (exp_dir / 'label_info.json').is_file()
     _run_train(monkeypatch, _train_args(image_folder, tmp_path, experiment='fresh', epochs=1))
     assert _summary_epochs(exp_dir) == [0]
+    assert (exp_dir / 'label_info.json').is_file()
+
+    # Reusing the same --experiment with a label-free dataset clears stale label_info.json on a fresh run,
+    # while an in-place resume retains any existing label_info.json.
+    jsonl_dir = tmp_path / 'numeric_jsonl'
+    for split in ('train', 'val'):
+        sdir = jsonl_dir / split
+        sdir.mkdir(parents=True)
+        for i in range(4):
+            Image.new('RGB', (32, 32)).save(sdir / f'{i}.png')
+        (sdir / 'metadata.jsonl').write_text(
+            ''.join(json.dumps({'file_name': f'{i}.png', 'label': i % 2}) + '\n' for i in range(4)),
+            encoding='utf-8',
+        )
+    num_args = _train_args(jsonl_dir, tmp_path, experiment='fresh', epochs=1) + ['--dataset', 'jsonl']
+    _run_train(monkeypatch, num_args)
+    assert not (exp_dir / 'label_info.json').exists()
+
+    if hasattr(torch.serialization, 'safe_globals'):
+        (exp_dir / 'label_info.json').write_text(json.dumps({'label_names': ['a', 'b']}), encoding='utf-8')
+        resume_args = (
+            _train_args(jsonl_dir, tmp_path, experiment='fresh', epochs=2, resume=str(exp_dir / 'last.pth.tar'))
+            + ['--dataset', 'jsonl']
+        )
+        _run_train(monkeypatch, resume_args)
+        assert (exp_dir / 'label_info.json').is_file()
+
+    # Flat single JSONL manifest without split metadata refuses to train+eval on the same rows,
+    # while --val-split '' disables validation cleanly.
+    flat_dir = tmp_path / 'flat_jsonl'
+    flat_dir.mkdir()
+    for i in range(4):
+        Image.new('RGB', (32, 32)).save(flat_dir / f'{i}.png')
+    (flat_dir / 'metadata.jsonl').write_text(
+        ''.join(json.dumps({'file_name': f'{i}.png', 'label': i % 2}) + '\n' for i in range(4)),
+        encoding='utf-8',
+    )
+    flat_args = _train_args(flat_dir, tmp_path, experiment='flat_err', epochs=1) + ['--dataset', 'jsonl']
+    with pytest.raises(ValueError, match="--val-split ''"):
+        _run_train(monkeypatch, flat_args)
+    _run_train(monkeypatch, flat_args + ['--val-split', ''])
+    assert _summary_epochs(tmp_path / 'flat_err') == [0]
+    # Deliberate same-split evaluation on a flat manifest (e.g. overfit check) is still allowed
+    _run_train(monkeypatch, flat_args + ['--train-split', 'train', '--val-split', 'train'])
+    assert _summary_epochs(tmp_path / 'flat_err') == [0]
+
+    # Pure KD (--task-loss-weight 0) on non-class shard folders skips both split validation and label_info.json export
+    import timm.task.distillation as distill_mod
+
+    kd_dir = tmp_path / 'pure_kd_data'
+    for split, subs in (('train', ('shard_0', 'shard_1')), ('val', ('cls_a', 'cls_b'))):
+        for sub in subs:
+            d = kd_dir / split / sub
+            d.mkdir(parents=True)
+            for i in range(2):
+                Image.new('RGB', (8, 8)).save(d / f'{i}.png')
+    monkeypatch.setattr(distill_mod, 'create_model', lambda *a, **kw: _TinyClassifier(kw.get('num_classes') or 2))
+    kd_exp = tmp_path / 'pure_kd'
+    kd_exp.mkdir()
+    (kd_exp / 'label_info.json').write_text(json.dumps({'label_names': ['stale_0', 'stale_1']}), encoding='utf-8')
+    _run_train(
+        monkeypatch,
+        _train_args(kd_dir, tmp_path, experiment='pure_kd', epochs=1)
+        + ['--kd-model-name', 'resnet50', '--task-loss-weight', '0'],
+    )
+    assert _summary_epochs(kd_exp) == [0]
+    assert not (kd_exp / 'label_info.json').exists()
 
 
 @pytest.fixture

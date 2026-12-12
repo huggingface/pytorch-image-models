@@ -14,7 +14,7 @@ import os
 import pickle
 import tarfile
 from glob import glob
-from typing import List, Tuple, Dict, Set, Optional, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -192,8 +192,23 @@ class ReaderImageInTar(Reader):
     """ Multi-tarfile dataset reader where there is one .tar file per class
     """
 
-    def __init__(self, root, class_map='', cache_tarfiles=True, cache_tarinfo=None):
-        super().__init__()
+    def __init__(
+            self,
+            root,
+            class_map='',
+            cache_tarfiles=True,
+            cache_tarinfo=None,
+            *,
+            columns: Optional[Union[str, Sequence[str]]] = None,
+            filename_key: Optional[str] = None,
+            filename_basename: bool = False,
+    ):
+        super().__init__(
+            columns=columns,
+            filename_key=filename_key,
+            filename_basename=filename_basename,
+            supports_record_fields=False,
+        )
 
         class_name_to_idx = None
         if class_map:
@@ -204,6 +219,7 @@ class ReaderImageInTar(Reader):
             class_name_to_idx=class_name_to_idx,
             cache_tarinfo=cache_tarinfo
         )
+        self.class_to_idx = self.class_name_to_idx
         self.class_idx_to_name = {v: k for k, v in self.class_name_to_idx.items()}
         if len(tarfiles) == 1 and tarfiles[0][0] is None:
             self.root_is_tar = True
@@ -219,6 +235,11 @@ class ReaderImageInTar(Reader):
     def __getitem__(self, index):
         sample = self.samples[index]
         target = self.targets[index]
+        if self.columns is not None and not self.want_input:
+            return self._build_sample_dict(
+                target_val=target,
+                filename_val=self._filename(index, basename=self.filename_basename) if self.want_filename else None,
+            )
         sample_ti, parent_fn, child_ti = sample
         parent_abs = os.path.join(self.root, parent_fn) if parent_fn else self.root
 
@@ -239,7 +260,14 @@ class ReaderImageInTar(Reader):
                     cache_state.children[child_ti.name].tf = ctf
             tf = ctf
 
-        return tf.extractfile(sample_ti), target
+        fileobj = tf.extractfile(sample_ti)
+        if self.columns is not None:
+            return self._build_sample_dict(
+                input_val=fileobj,
+                target_val=target,
+                filename_val=self._filename(index, basename=self.filename_basename) if self.want_filename else None,
+            )
+        return fileobj, target
 
     def _filename(self, index, basename=False, absolute=False):
         filename = self.samples[index][0].name
