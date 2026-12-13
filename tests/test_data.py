@@ -177,7 +177,8 @@ def test_naflex_random_resized_crop_to_sequence_max_ratio():
 
 @pytest.mark.parametrize('is_training', [False, True])
 @pytest.mark.parametrize('patchify_channels_last', [False, True])
-def test_create_naflex_loader_grayscale(tmp_path, is_training, patchify_channels_last):
+@pytest.mark.parametrize('device', ['cpu', torch.device('cpu')], ids=['string', 'torch-device'])
+def test_create_naflex_loader_grayscale(tmp_path, is_training, patchify_channels_last, device):
     class_dir = tmp_path / 'class'
     class_dir.mkdir()
     Image.new('L', (32, 32), 128).save(class_dir / 'image.png')
@@ -194,7 +195,7 @@ def test_create_naflex_loader_grayscale(tmp_path, is_training, patchify_channels
         std=(0.5,),
         num_workers=0,
         pin_memory=False,
-        device=torch.device('cpu'),
+        device=device,
         patchify_channels_last=patchify_channels_last,
         channels=1,
     )
