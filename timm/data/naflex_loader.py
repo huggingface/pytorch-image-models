@@ -33,7 +33,7 @@ class NaFlexPrefetchLoader:
             mean: Tuple[float, ...] = IMAGENET_DEFAULT_MEAN,
             std: Tuple[float, ...] = IMAGENET_DEFAULT_STD,
             channels: int = 3,
-            device: torch.device = torch.device('cuda'),
+            device: Union[str, torch.device] = torch.device('cuda'),
             img_dtype: Optional[torch.dtype] = None,
             re_prob: float = 0.,
             re_mode: str = 'const',
@@ -60,6 +60,7 @@ class NaFlexPrefetchLoader:
                 (C-P-P). Controls how ``patches`` tensors are viewed for
                 normalization and erasing.
         """
+        device = torch.device(device)
         self.loader = loader
         self.device = device
         self.img_dtype = img_dtype or torch.float32
