@@ -22,10 +22,12 @@ def add_bool_arg(parser, name, default=False, help=''):
 
 class ParseKwargs(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
-        kw = {}
+        kw = dict(getattr(namespace, self.dest, None) or {})
         for value in values:
             if not value:
                 continue
+            if '=' not in value:
+                parser.error(f"Invalid key=value argument: {value!r}")
             key, value = value.split('=', 1)
             try:
                 kw[key] = ast.literal_eval(value)
