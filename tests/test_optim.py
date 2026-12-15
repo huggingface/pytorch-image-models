@@ -556,6 +556,8 @@ def test_param_groups_layer_decay_reg_token_stem(model_name):
     ('mvitv2_small_cls', 'cls_token', 'patch_embed.proj.weight'),
     ('vit_xsmall_patch16_clip_224', 'norm_pre.weight', 'patch_embed.proj.weight'),
     ('vit_pe_core_tiny_patch16_384', 'norm_pre.weight', 'patch_embed.proj.weight'),
+    ('poolformerv2_s12', 'stages.1.downsample.conv.weight', 'stages.1.blocks.0.norm1.weight'),
+    ('pit_ti_224', 'transformers.1.pool.conv.weight', 'transformers.1.blocks.0.norm1.weight'),
 ])
 def test_param_groups_layer_decay_trunk_layer(model_name, param_name, expected_name):
     from timm.models import create_model, group_parameters

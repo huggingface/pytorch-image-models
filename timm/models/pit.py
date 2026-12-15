@@ -263,6 +263,17 @@ class PoolingVisionTransformer(nn.Module):
         return {'pos_embed', 'cls_token'}
 
     @torch.jit.ignore
+    def group_matcher(self, coarse=False):
+        return dict(
+            stem=r'^cls_token|pos_embed|patch_embed',
+            blocks=[(r'^transformers\.(\d+)', None), (r'^norm', (99999,))] if coarse else [
+                (r'^transformers\.(\d+)\.pool', (0,)),
+                (r'^transformers\.(\d+)\.blocks\.(\d+)', None),
+                (r'^norm', (99999,)),
+            ]
+        )
+
+    @torch.jit.ignore
     def set_distilled_training(self, enable=True):
         self.distilled_training = enable
 
