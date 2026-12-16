@@ -2037,11 +2037,14 @@ def test_efficientvim_branch_features(model_name):
     ('repvit_m0_9', {}),
     ('shvit_s1', {}),
 ])
+@torch.random.fork_rng(devices=[])
 def test_mobile_model_fusion_features(model_name, kwargs):
     from copy import deepcopy
     from timm.models._features import FeatureGetterNet
     from timm.utils import reparameterize_model
 
+    # Some random BN scales amplify float32 rounding errors in RepViT's final features.
+    torch.default_generator.manual_seed(0)
     model = create_model(model_name, num_classes=5, **kwargs).eval()
     # Exercise learned BN statistics and nonuniform gates, not just their initial values.
     for module in model.modules():
