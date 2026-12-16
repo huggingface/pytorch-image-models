@@ -23,6 +23,12 @@ from torchvision.transforms.functional import InterpolationMode
 from .transforms import str_to_interp_mode, crop_or_pad, center_crop_or_pad
 
 
+def _patch_grid_size(image_hw: Sequence[int], patch_h: int, patch_w: int) -> Tuple[int, int]:
+    """Count the full grid, including partial edge patches padded by Patchify."""
+    h, w = image_hw
+    return (h + patch_h - 1) // patch_h, (w + patch_w - 1) // patch_w
+
+
 def get_image_size_for_seq(
         image_hw: Tuple[int, int],
         patch_size: Union[int, Tuple[int, int]] = 16,
@@ -80,15 +86,8 @@ def get_image_size_for_seq(
 
     def is_feasible(ratio):
         """Check if scaling by 'ratio' keeps patch count within max_seq_len."""
-        t_h, t_w = prepare_target_hw(ratio)
-
-        # Each dimension is already a multiple of patch_h, patch_w if divisible_by_patch=True.
-        # Use integer division to count patches.
-        num_patches_h = t_h // patch_h
-        num_patches_w = t_w // patch_w
-        seq_len = num_patches_h * num_patches_w
-
-        return seq_len <= max_seq_len
+        grid_h, grid_w = _patch_grid_size(prepare_target_hw(ratio), patch_h, patch_w)
+        return grid_h * grid_w <= max_seq_len
 
     # Binary search boundaries
     lb = eps / 10.0
@@ -305,26 +304,18 @@ class ResizeKeepRatioToSequence(torch.nn.Module):
         size[0] = max(size[0], ph)
         size[1] = max(size[1], pw)
 
-        # Make divisible by patch size if needed
-        if divisible_by_patch:
-            size[0] = ph * math.ceil(size[0] / ph)
-            size[1] = pw * math.ceil(size[1] / pw)
-
-        # Verify we haven't exceeded sequence length
-        num_patches_h = size[0] // ph
-        num_patches_w = size[1] // pw
-        seq_len = num_patches_h * num_patches_w
-
-        if seq_len > max_sequence_len:
-            # Scale back down to fit sequence constraint without exceeding max_sequence_len
+        # Fit the jittered aspect ratio before rounding either dimension to a patch multiple.
+        grid_h, grid_w = _patch_grid_size(size, ph, pw)
+        if grid_h * grid_w > max_sequence_len:
             _, target_hw = get_image_size_for_seq(
-                (size[0], size[1]),
+                tuple(size),
                 patch_size,
                 max_sequence_len,
                 divisible_by_patch=divisible_by_patch,
             )
-            size = [target_hw[0], target_hw[1]]
-
+            return list(target_hw)
+        if divisible_by_patch:
+            return [grid_h * ph, grid_w * pw]
         return size
 
     def forward(self, img):
@@ -682,14 +673,10 @@ class RandomResizedCropToSequence(torch.nn.Module):
             target_w = max(target_w, patch_w)
             final_size = (target_h, target_w)
 
-             # Final check: Ensure this randomized size still fits max_seq_len
-             # (It should, as we scaled down, but rounding might theoretically push it over)
-            num_patches_h = final_size[0] // patch_h
-            num_patches_w = final_size[1] // patch_w
-            if (num_patches_h * num_patches_w) > max_seq_len:
-                 # If it exceeds, revert to the original feasible_size (safest)
-                 final_size = feasible_size
-                 warnings.warn(f"Final scale randomization ({scale_factor:.2f}) resulted in size {final_size} exceeding max_seq_len={max_seq_len} after rounding. Reverting to feasible size {feasible_size}.")
+            # Rounding to the nearest pixel can add an edge patch even at unit scale.
+            grid_h, grid_w = _patch_grid_size(final_size, patch_h, patch_w)
+            if grid_h * grid_w > max_seq_len:
+                final_size = feasible_size
 
         # Select interpolation mode
         if isinstance(interpolation, (tuple, list)):
