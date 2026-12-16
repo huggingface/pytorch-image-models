@@ -642,6 +642,40 @@ def test_efficientformerv2_bare_rectangular_checkpoint():
     torch.testing.assert_close(checkpoint_filter_fn(state, bare), state, rtol=0, atol=0)
 
 
+def test_efficientformer_checkpoint_resolution_transfer(tmp_path):
+    import timm
+
+    name = 'efficientformer_l1'
+    source = timm.create_model(name)
+    with torch.no_grad():
+        source.stages[-1].blocks[-1].token_mixer.attention_biases.normal_()
+    path = tmp_path / 'efficientformer.pth'
+    torch.save(source.state_dict(), path)
+    backbone = timm.create_model(
+        name,
+        pretrained=True,
+        img_size=(240, 320),
+        features_only=True,
+        pretrained_cfg_overlay=dict(file=str(path)),
+    ).eval()
+    with torch.no_grad():
+        features = backbone(torch.randn(1, 3, 240, 320))
+    assert [f.shape[-2:] for f in features] == [(60, 80), (30, 40), (15, 20), (8, 10)]
+
+    loaded = timm.create_model(name, pretrained=True, img_size=288, pretrained_cfg_overlay=dict(file=str(path)))
+    source.set_input_size(288)
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+    assert loaded(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+    torch.save(source.state_dict(), path)
+    with pytest.raises(ValueError, match='checkpoint input size'):
+        timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=dict(file=str(path)))
+    cfg = dict(file=str(path), input_size=(3, 288, 288))
+    loaded = timm.create_model(name, pretrained=True, img_size=320, pretrained_cfg_overlay=cfg)
+    source.set_input_size(320)
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
