@@ -40,7 +40,7 @@ class PatchRandomErasing:
             value: float = 0.,
             spatial_mode: str = 'region',
             num_splits: int = 0,
-            device: Union[str, torch.device] = 'cuda',
+            device: Optional[Union[str, torch.device]] = None,
     ) -> None:
         """Initialize PatchRandomErasing.
 
@@ -57,7 +57,7 @@ class PatchRandomErasing:
             value: Constant value for 'const' mode.
             spatial_mode: Erasing strategy, one of 'patch' or 'region'.
             num_splits: Number of splits to apply erasing to (0 for all).
-            device: Computation device.
+            device: Unused. Kept for backward compatibility. Erasing uses the input tensor's device.
         """
         self.erase_prob = erase_prob
         self.patch_drop_prob = patch_drop_prob
@@ -72,7 +72,6 @@ class PatchRandomErasing:
 
         # Number of splits
         self.num_splits = num_splits
-        self.device = device
 
         # Strategy mode
         self.spatial_mode = spatial_mode
@@ -87,22 +86,21 @@ class PatchRandomErasing:
     def _get_values(
             self,
             shape: Union[Tuple[int, ...], torch.Size],
+            dtype: torch.dtype,
+            device: torch.device,
             value: Optional[torch.Tensor] = None,
-            dtype: torch.dtype = torch.float32,
-            device: Optional[Union[str, torch.device]] = None
     ) -> torch.Tensor:
         """Generate values for erased patches based on the specified mode.
 
         Args:
             shape: Shape of patches to erase.
-            value: Value to use in const (or rand) mode.
             dtype: Data type to use.
             device: Device to use.
+            value: Value to use in const (or rand) mode.
 
         Returns:
             Tensor with values for erasing patches.
         """
-        device = device or self.device
         if self.erase_mode == 'pixel':
             # only mode with erase shape that includes pixels
             return torch.empty(shape, dtype=dtype, device=device).normal_()
@@ -153,7 +151,7 @@ class PatchRandomErasing:
         if self.patch_drop_prob:
             # patch dropout mode, completely remove dropped patches (FIXME needs downstream support in model)
             num_keep = max(1, int(num_valid * (1. - self.patch_drop_prob)))
-            keep_indices = torch.argsort(torch.randn(1, num_valid, device=self.device), dim=-1)[:, :num_keep]
+            keep_indices = torch.argsort(torch.randn(1, num_valid, device=patches.device), dim=-1)[:, :num_keep]
             # maintain patch order, possibly useful for debug / visualization
             keep_indices = keep_indices.sort(dim=-1)[0]
             patches = patches.gather(1, keep_indices.unsqueeze(-1).expand((-1, -1) + patches.shape[2:]))
@@ -204,7 +202,7 @@ class PatchRandomErasing:
         else:
             fill_shape = patch_shape
 
-        patches[erase_idx] = self._get_values(fill_shape, dtype=dtype)
+        patches[erase_idx] = self._get_values(fill_shape, dtype=dtype, device=patches.device)
 
     def _erase_region(
             self,
@@ -275,7 +273,7 @@ class PatchRandomErasing:
                 else:
                     fill_shape = patch_shape
 
-                patches[region_mask] = self._get_values(fill_shape, dtype=dtype)
+                patches[region_mask] = self._get_values(fill_shape, dtype=dtype, device=patches.device)
                 # Successfully applied erasing, exit the loop
                 break
 

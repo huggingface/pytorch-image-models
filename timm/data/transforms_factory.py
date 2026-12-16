@@ -257,7 +257,6 @@ def transforms_imagenet_train(
                     mode=re_mode,
                     max_count=re_count,
                     num_splits=re_num_splits,
-                    device='cpu',
                 )
             ]
 
