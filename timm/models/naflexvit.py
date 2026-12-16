@@ -35,6 +35,7 @@ from timm.layers import (
     build_flex_padding_mask,
     get_self_attn,
     resolve_attn_backend,
+    apply_attn_backend,
     get_device_dtype,
     AttentionPoolLatent,
     Mlp,
@@ -92,7 +93,7 @@ class NaFlexVitCfg:
     #  None / 'auto': 'sdpa' when fused_attn enabled else 'eager', 'eager': manual matmul/softmax,
     #  'sdpa': dense (or key-only) mask w/ F.sdpa, 'varlen': pack valid tokens and use varlen (Flash / cuDNN)
     #  attention (CUDA half precision only, falls back to dense SDPA on CPU / fp32), 'flex': FlexAttention
-    #  w/ block mask (CPU inference requires torch.no_grad(); falls back to dense SDPA on CPU w/ grad enabled).
+    #  w/ block mask (PyTorch >= 2.6, falls back to dense SDPA on CPU).
     #  No masking / packing for any backend if patch_valid is None; pass None for batches w/o padding
     #  (check on the CPU, e.g. at collate) to use the fastest unmasked kernels.
     attn_backend: Optional[str] = None
@@ -343,6 +344,10 @@ def get_block_fn(
         if num_kv_heads is not None:
             kv_heads_all = (num_kv_heads,) if isinstance(num_kv_heads, int) else num_kv_heads
             has_gqa = any(h < cfg.num_heads for h in kv_heads_all)
+            if has_gqa and cfg.rope_type == 'mixed':
+                raise ValueError(
+                    "rope_type='mixed' does not support grouped-query attention (num_kv_heads < num_heads)."
+                )
             if not isinstance(num_kv_heads, int):
                 num_kv_heads = num_kv_heads[block_idx]
 
@@ -1267,12 +1272,6 @@ class NaFlexVit(nn.Module):
         assert cfg.pos_embed in ('', 'none', 'learned', 'factorized')
         if cfg.num_kv_heads is not None and not isinstance(cfg.num_kv_heads, int):
             assert len(cfg.num_kv_heads) == cfg.depth, 'num_kv_heads sequence must have one entry per block'
-        if cfg.rope_type == 'mixed' and cfg.num_kv_heads is not None:
-            kv_heads_list = (cfg.num_kv_heads,) if isinstance(cfg.num_kv_heads, int) else cfg.num_kv_heads
-            if any(h < cfg.num_heads for h in kv_heads_list):
-                raise ValueError(
-                    "rope_type='mixed' does not support grouped-query attention (num_kv_heads < num_heads)."
-                )
 
         # Resolve layer implementations
         norm_layer = get_norm_layer(cfg.norm_layer) or LayerNorm
@@ -1328,7 +1327,7 @@ class NaFlexVit(nn.Module):
             # flattened patch layout of the linear patch embed, used to adapt pretrained weights to other in_chans
             self._traits['first_conv_linear_patch'] = dict(
                 patch_size=tuple(self.embeds.patch_size),
-                channels_last=getattr(cfg, 'patchify_channels_last', True),
+                channels_last=self.embeds.channels_last,
             )
         self.norm_pre = norm_layer(cfg.embed_dim, **dd) if cfg.pre_norm else nn.Identity()
 
@@ -1409,7 +1408,6 @@ class NaFlexVit(nn.Module):
 
         # Transformer blocks
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)  # stochastic depth decay rule
-        # Create transformer blocks
         self.blocks = nn.Sequential(*[
             get_block_fn(cfg, i, attn_backend=self.attn_backend)(
                 dim=cfg.embed_dim,
@@ -1430,17 +1428,6 @@ class NaFlexVit(nn.Module):
             )
             for i in range(cfg.depth)
         ])
-        if self.attn_backend in ('varlen', 'flex') and not self._blocks_match_backend():
-            raise ValueError(
-                f"attn_backend={self.attn_backend!r} requires AttentionFlex blocks "
-                f"(incompatible with attn_layer={cfg.attn_layer!r} / block_fn={cfg.block_fn!r})."
-            )
-        if cfg.attn_backend is not None and self.attn_backend in ('eager', 'sdpa'):
-            # Propagate explicit eager/sdpa backend to legacy/custom blocks that only expose fused_attn
-            for blk in self.blocks:
-                attn = getattr(blk, 'attn', blk)
-                if not hasattr(attn, 'attn_backend') and hasattr(attn, 'fused_attn'):
-                    attn.fused_attn = self.attn_backend != 'eager'
 
         # Feature info for downstream tasks
         patch_reduction = self.embeds.feat_ratio(as_scalar=True)
@@ -1465,14 +1452,10 @@ class NaFlexVit(nn.Module):
                 act_layer=act_layer,
                 **dd,
             )
-            if (
-                cfg.attn_backend is not None
-                and self.attn_backend in ('eager', 'sdpa')
-                and hasattr(self.attn_pool, 'fused_attn')
-            ):
-                self.attn_pool.fused_attn = self.attn_backend != 'eager'
         else:
             self.attn_pool = None
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(self.attn_backend)
 
         self.fc_norm = norm_layer(cfg.embed_dim, **dd) if cfg.final_norm and fc_norm else nn.Identity()
         self.head_drop = nn.Dropout(cfg.drop_rate)
@@ -1703,9 +1686,8 @@ class NaFlexVit(nn.Module):
             patch_coord,
             patch_valid,
             attn_mask,
-    ) -> Dict[str, torch.Tensor]:
-        """ Forward pass through patch / abs pos / rope pos embeds and patch dropout
-        """
+    ) -> Dict[str, Any]:
+        """Embed patches and prepare attention after patch dropout."""
         naflex_mode = patch_coord is not None
 
         # patch embed, abs pos embed, returns global grid size as calculated from 'standard' NCHW batches
@@ -1742,33 +1724,17 @@ class NaFlexVit(nn.Module):
                     # B, N, dim -> B, 1, N, dim. Need head dim added for standard mode, already added in NaFlex.
                     rope_embeds = rope_embeds.unsqueeze(1)
 
-        # Create attention mask from patch_valid after patch dropout applied
-        if attn_mask is None and patch_valid is not None and self.attn_backend in ('varlen', 'flex'):
-            pass  # varlen / flex masking is set up from the validity mask in forward_features
-        elif attn_mask is None:
-            attn_mask = self._create_dense_attn_mask(patch_valid, x.dtype)
-
         x = self.norm_pre(x)
+        x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(x, attn_mask, patch_valid, rope_embeds)
         return {
             'patches': x,
             'patch_valid': patch_valid,
             'rope_embeds': rope_embeds,
             'attn_mask': attn_mask,
             'keep_indices': keep_indices,
+            'varlen_meta': varlen_meta,
+            'naflex_mode': naflex_mode,
         }
-
-    def _create_dense_attn_mask(
-            self,
-            patch_valid: Optional[torch.Tensor],
-            dtype: torch.dtype,
-    ) -> Optional[torch.Tensor]:
-        return create_attention_mask(
-            patch_valid,
-            num_prefix_tokens=self.num_prefix_tokens,
-            symmetric=not self.use_key_only_attn_mask,
-            q_len=1 if self.use_key_only_attn_mask else None,
-            dtype=dtype,
-        )
 
     def _validate_attn_backend(self, backend: str) -> None:
         if backend == 'varlen' and self.drop_path_rate > 0:
@@ -1783,25 +1749,8 @@ class NaFlexVit(nn.Module):
         """Switch attention backend for the model and its transformer blocks."""
         backend = resolve_attn_backend(backend)
         self._validate_attn_backend(backend)
-        if backend in ('varlen', 'flex'):
-            if not all(hasattr(getattr(blk, 'attn', blk), 'set_attn_backend') for blk in self.blocks):
-                raise ValueError(f"attn_backend={backend!r} requires AttentionFlex blocks.")
+        apply_attn_backend(self.blocks.modules(), backend, self.attn_pool)
         self.attn_backend = backend
-        for blk in self.blocks:
-            attn = getattr(blk, 'attn', blk)
-            if hasattr(attn, 'set_attn_backend'):
-                attn.set_attn_backend(backend)
-            elif hasattr(attn, 'fused_attn'):
-                attn.fused_attn = backend != 'eager'
-        if self.attn_pool is not None and hasattr(self.attn_pool, 'fused_attn'):
-            self.attn_pool.fused_attn = backend != 'eager'
-
-    def _blocks_match_backend(self) -> bool:
-        """True if all block attention modules match the configured attn_backend."""
-        return all(
-            getattr(getattr(blk, 'attn', blk), 'attn_backend', None) == self.attn_backend
-            for blk in self.blocks
-        )
 
     def _setup_attn_backend(
             self,
@@ -1810,38 +1759,35 @@ class NaFlexVit(nn.Module):
             patch_valid: Optional[torch.Tensor],
             rope_embeds: Optional[Any],
     ):
-        """ Prepare attention masking for the 'varlen' / 'flex' backends from token validity.
+        """Prepare the attention mask and pack valid tokens and axial RoPE for varlen attention."""
+        if attn_mask is not None or patch_valid is None:
+            return x, attn_mask, rope_embeds, None
 
-        Returns (x, attn_mask, rope_embeds, varlen_meta). For 'varlen' the valid tokens of the batch are packed into a
-        single [1, T, C] sequence (and axial ROPE embeddings packed to match), varlen_meta is needed to re-pad.
-        """
-        if attn_mask is not None or patch_valid is None or self.attn_backend not in ('varlen', 'flex'):
-            return x, attn_mask, rope_embeds, None
-        if (
-            (self.attn_backend == 'varlen' and not _varlen_supported(x))
-            or (self.attn_backend == 'flex' and not _flex_supported(x))
-            or not self._blocks_match_backend()
-        ):
-            # fall back to a dense mask: varlen kernels are CUDA half precision only (e.g. fp32 / CPU eval),
-            # CPU flex does not support backward (needs torch.no_grad()), and eager / mismatched blocks
-            # can't consume varlen / flex masks
-            attn_mask = self._create_dense_attn_mask(patch_valid, x.dtype)
-            return x, attn_mask, rope_embeds, None
-        if self.attn_backend == 'flex':
+        if self.attn_backend == 'flex' and _flex_supported(x):
             block_mask = build_flex_padding_mask(
                 patch_valid,
                 num_prefix_tokens=self.num_prefix_tokens,
                 symmetric=not self.use_key_only_attn_mask,
             )
             return x, block_mask, rope_embeds, None
-        valid = patch_valid.bool()
-        if self.num_prefix_tokens:
-            valid = torch.cat([valid.new_ones(valid.shape[0], self.num_prefix_tokens), valid], dim=1)
-        varlen_meta = build_varlen_meta(valid)
-        x = pack_tokens(x, varlen_meta)
-        if rope_embeds is not None and not self.rope_is_mixed:
-            rope_embeds = self._pack_rope(rope_embeds, varlen_meta)
-        return x, varlen_meta, rope_embeds, varlen_meta
+        if self.attn_backend == 'varlen' and _varlen_supported(x):
+            valid = patch_valid.bool()
+            if self.num_prefix_tokens:
+                valid = torch.cat([valid.new_ones(valid.shape[0], self.num_prefix_tokens), valid], dim=1)
+            varlen_meta = build_varlen_meta(valid)
+            x = pack_tokens(x, varlen_meta)
+            if rope_embeds is not None and not self.rope_is_mixed:
+                rope_embeds = self._pack_rope(rope_embeds, varlen_meta)
+            return x, varlen_meta, rope_embeds, varlen_meta
+
+        attn_mask = create_attention_mask(
+            patch_valid,
+            num_prefix_tokens=self.num_prefix_tokens,
+            symmetric=not self.use_key_only_attn_mask,
+            q_len=1 if self.use_key_only_attn_mask else None,
+            dtype=x.dtype,
+        )
+        return x, attn_mask, rope_embeds, None
 
     def _pack_rope(self, rope: torch.Tensor, varlen_meta: VarlenMeta) -> torch.Tensor:
         """ Pack [B, H, N - num_prefix, D] ROPE embeds to [1, H, T, D] w/ identity rotation for prefix tokens. """
@@ -1852,6 +1798,43 @@ class NaFlexVit(nn.Module):
             rope = torch.cat([identity, rope], dim=-2)
         rope = rope.transpose(1, 2)  # B, N, H, D
         return pack_tokens(rope, varlen_meta).transpose(1, 2)
+
+    def _forward_blocks(
+            self,
+            blocks: nn.Sequential,
+            embeds: Dict[str, Any],
+            take_indices: Optional[List[int]] = None,
+            norm: bool = False,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Run the requested blocks, optionally collecting intermediate features."""
+        x = embeds['patches']
+        attn_mask = embeds['attn_mask']
+        rope = embeds['rope_embeds']
+        keep_indices = embeds['keep_indices']
+        varlen_meta = embeds['varlen_meta']
+        mixed_rope = iter(rope) if self.rope_is_mixed and rope is not None else None
+        do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
+        intermediates = []
+        for i, blk in enumerate(blocks):
+            if mixed_rope is not None:
+                rope = next(mixed_rope)
+                if keep_indices is not None:
+                    rope = apply_keep_indices_nlc(x, rope, keep_indices, pos_embed_has_batch=embeds['naflex_mode'])
+                if varlen_meta is not None:
+                    rope = self._pack_rope(rope, varlen_meta)
+            if rope is not None:
+                if do_checkpointing:
+                    x = checkpoint(blk, x, rope=rope, attn_mask=attn_mask)
+                else:
+                    x = blk(x, rope=rope, attn_mask=attn_mask)
+            elif do_checkpointing:
+                x = checkpoint(blk, x, attn_mask=attn_mask)
+            else:
+                x = blk(x, attn_mask=attn_mask)
+            if take_indices is not None and i in take_indices:
+                intermediates.append(self.norm(x) if norm else x)
+
+        return x, intermediates
 
     def forward_intermediates(
             self,
@@ -1892,7 +1875,6 @@ class NaFlexVit(nn.Module):
 
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        intermediates = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, dict):
             # Dictionary input from the NaFlex collator. Per-sample grids are variable
@@ -1920,69 +1902,24 @@ class NaFlexVit(nn.Module):
             H, W = self.embeds.dynamic_feat_size((height, width))
 
         # Forward pass through patch and abs position embedding
-        naflex_mode = isinstance(x, dict) or patch_coord is not None
         embeds = self._forward_embeds(
             patches,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
             attn_mask=attn_mask,
         )
-        x = embeds['patches']
-        rope_embeds = embeds.get('rope_embeds', None)
-        keep_indices = embeds.get('keep_indices', None)
-        attn_mask = embeds.get('attn_mask', None)
-        # validity aligned with the token sequence (gathered through patch dropout)
-        patch_valid = embeds.get('patch_valid', patch_valid)
-        x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(x, attn_mask, patch_valid, rope_embeds)
-
-        # Forward pass through blocks
-        if torch.jit.is_scripting() or not stop_early:  # can't slice blocks in torchscript
-            blocks = self.blocks
-        else:
-            blocks = self.blocks[:max_index + 1]
-
-        do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
-        if self.rope_is_mixed and rope_embeds is not None:
-            # Mixed mode with per-layer embeddings (list or iterator)
-            for i, (blk, rope_embed) in enumerate(zip(self.blocks, rope_embeds)):
-                # Apply patch dropout to rope_embed if needed
-                if self.training and self.patch_drop is not None and keep_indices is not None:
-                    # Apply patch dropout to rope_embed if needed (batch dim already present in naflex mode)
-                    rope_embed = apply_keep_indices_nlc(
-                        x,
-                        rope_embed,
-                        keep_indices,
-                        pos_embed_has_batch=naflex_mode,
-                    )
-                if varlen_meta is not None:
-                    rope_embed = self._pack_rope(rope_embed, varlen_meta)
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embed, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embed, attn_mask=attn_mask)
-                if i in take_indices:
-                    # normalize intermediates with final norm layer if enabled
-                    intermediates.append(self.norm(x) if norm else x)
-        else:
-            for i, blk in enumerate(blocks):
-                # Axial ROPE mode with shared embeddings
-                if rope_embeds is not None:
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, rope=rope_embeds, attn_mask=attn_mask)
-                    else:
-                        x = blk(x, rope=rope_embeds, attn_mask=attn_mask)
-                else:
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, attn_mask=attn_mask)
-                    else:
-                        x = blk(x, attn_mask=attn_mask)
-                if i in take_indices:
-                    # normalize intermediates with final norm layer if enabled
-                    intermediates.append(self.norm(x) if norm else x)
-
+        patch_valid = embeds['patch_valid']
+        varlen_meta = embeds['varlen_meta']
+        blocks = self.blocks
+        if stop_early and not torch.jit.is_scripting():
+            blocks = blocks[:max_index + 1]
+        x, intermediates = self._forward_blocks(blocks, embeds, take_indices, norm)
+        if not intermediates_only:
+            x = self.norm(x)
+            if varlen_meta is not None:
+                x = unpack_tokens(x, varlen_meta)
         if varlen_meta is not None:
             intermediates = [unpack_tokens(y, varlen_meta) for y in intermediates]
-            x = unpack_tokens(x, varlen_meta)
 
         # Process intermediates
         if self.num_prefix_tokens:
@@ -2013,8 +1950,7 @@ class NaFlexVit(nn.Module):
 
             # Only include features if not intermediates_only
             if not intermediates_only:
-                x_final = self.norm(x)
-                result_dict['image_features'] = x_final
+                result_dict['image_features'] = x
 
             return result_dict
 
@@ -2025,8 +1961,6 @@ class NaFlexVit(nn.Module):
 
         if intermediates_only:
             return intermediates
-
-        x = self.norm(x)
 
         return x, intermediates
 
@@ -2062,67 +1996,20 @@ class NaFlexVit(nn.Module):
             patch_valid: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
-        """
-        """
-        naflex_mode = patch_coord is not None
-
-        # Pass through patch & abs position embedding module with patch coordinate/type support
+        """Return normalized token features and the aligned validity mask for NaFlex inputs."""
         embeds = self._forward_embeds(
             patches,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
             attn_mask=attn_mask,
         )
-        x = embeds['patches']
-        rope_embeds = embeds.get('rope_embeds', None)
-        keep_indices = embeds.get('keep_indices', None)
-        attn_mask = embeds.get('attn_mask', None)
-
-        x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(
-            x, attn_mask, embeds.get('patch_valid', None), rope_embeds)
-
-        # Apply transformer blocks with masked attention and/or ROPE if provided
-        do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
-        if self.rope_is_mixed and rope_embeds is not None:
-            # Mixed mode with per-layer embeddings (list or iterator)
-            for i, (blk, rope_embed) in enumerate(zip(self.blocks, rope_embeds)):
-                if self.training and self.patch_drop is not None and keep_indices is not None:
-                    # Apply patch dropout to rope_embed if needed (batch dim already present in naflex mode)
-                    rope_embed = apply_keep_indices_nlc(
-                        x,
-                        rope_embed,
-                        keep_indices,
-                        pos_embed_has_batch=naflex_mode,
-                    )
-                if varlen_meta is not None:
-                    rope_embed = self._pack_rope(rope_embed, varlen_meta)
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embed, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embed, attn_mask=attn_mask)
-        elif rope_embeds is not None:
-            # Axial ROPE mode with shared embeddings
-            for blk in self.blocks:
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embeds, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embeds, attn_mask=attn_mask)
-        else:
-            for blk in self.blocks:
-                if do_checkpointing:
-                    x = checkpoint(blk, x, attn_mask=attn_mask)
-                else:
-                    x = blk(x, attn_mask=attn_mask)
-
+        x, _ = self._forward_blocks(self.blocks, embeds)
         x = self.norm(x)
-        if varlen_meta is not None:
-            x = unpack_tokens(x, varlen_meta)
+        if embeds['varlen_meta'] is not None:
+            x = unpack_tokens(x, embeds['varlen_meta'])
 
-        if naflex_mode:
-            return {
-                'patches': x,
-                'patch_valid': embeds.get('patch_valid', None),
-            }
+        if embeds['naflex_mode']:
+            return {'patches': x, 'patch_valid': embeds['patch_valid']}
 
         return x
 
