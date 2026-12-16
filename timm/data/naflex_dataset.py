@@ -203,10 +203,9 @@ class NaFlexMapDatasetWrapper(IterableDataset):
 
     Yields batches with variable sequence lengths. It calculates a canonical
     batch schedule (sequence length, batch size pairs) once based on the
-    total dataset size (padded for distribution). Each epoch, it shuffles
-    the order of this canonical schedule and the dataset indices.
-    This ensures a consistent number of batches and samples per epoch
-    across all ranks. Handles distributed training and multiple workers.
+    total dataset size (padded for distribution). Only full batches are
+    scheduled. Each epoch shuffles the schedule and the dataset indices
+    before dropping the unused tail, keeping batch counts equal across ranks.
     """
 
     def __init__(
@@ -298,97 +297,35 @@ class NaFlexMapDatasetWrapper(IterableDataset):
 
         self.mixup_fn = mixup_fn
 
-        # Canonical Schedule Calculation (Done Once)
-        self._canonical_batch_schedule: List[Tuple[int, int]] = []
-        self._num_batches_per_rank: int = 0
-        self._padded_samples_per_rank: int = 0
-        self._create_canonical_schedule() # Calculate schedule based on padded size
+        self._padded_samples_per_rank = (len(base_dataset) + self.world_size - 1) // self.world_size
+        self._canonical_batch_schedule = self._create_canonical_schedule()
 
-    def _create_canonical_schedule(self):
-        """
-        Calculates the canonical batch schedule (seq_len, batch_size pairs)
-        based on the dataset size, padded for distributed training.
-        This schedule is the *same* for all ranks and ensures consistent
-        epoch length. It is calculated once during initialization.
-        """
-        total_len = len(self.base_dataset)
-        padded_total_len = total_len
-        num_samples_per_rank = total_len
-
-        if self.distributed and self.world_size > 1:
-            # Calculate padding needed for even distribution
-            if total_len % self.world_size != 0:
-                 pad_size = self.world_size - (total_len % self.world_size)
-                 padded_total_len += pad_size
-                 print(f"Rank {self.rank}: Padding dataset with {pad_size} samples for distributed training (total size {padded_total_len}).")
-            else:
-                 pad_size = 0
-
-            if padded_total_len % self.world_size != 0:
-                 # This should not happen with the padding logic, but safeguard
-                 raise RuntimeError(f"Internal Error: Padded total length {padded_total_len} not divisible by world size {self.world_size}")
-
-            num_samples_per_rank = padded_total_len // self.world_size
-        elif self.distributed and self.world_size <= 1:
-             # Distributed flag set but world_size is 1, treat as non-distributed
-             pass # num_samples_per_rank remains total_len
-
-        self._padded_samples_per_rank = num_samples_per_rank
-
-        if num_samples_per_rank == 0:
-             self._canonical_batch_schedule = []
-             self._num_batches_per_rank = 0
-             return
-
-        # Use a fixed seed for generating the canonical schedule structure
-        g = torch.Generator()
-        g.manual_seed(self.seed) # Use base seed, NOT epoch seed
-
-        current_schedule: List[Tuple[int, int]] = []
-        remaining_samples = num_samples_per_rank
-        total_scheduled_samples = 0
-
-        while remaining_samples > 0:
-            # Sample sequence length deterministically based on base seed
-            seq_idx = torch.randint(0, len(self.seq_lens), (1,), generator=g).item()
-            seq_len = self.seq_lens[seq_idx]
-
-            # Calculate batch size
-            batch_size = calculate_naflex_batch_size(
-                tokens_per_batch=self.max_tokens_per_batch,
-                seq_len=seq_len,
-                # max_size should be remaining_samples to avoid overshooting
-                max_size=remaining_samples,
-                divisor=self.batch_divisor,
-                rounding='floor',
+    def _create_canonical_schedule(self) -> List[Tuple[int, int]]:
+        """Sample a fixed schedule of full (sequence length, batch size) pairs shared by all ranks."""
+        batch_sizes = [
+            calculate_naflex_batch_size(self.max_tokens_per_batch, seq_len, divisor=self.batch_divisor)
+            for seq_len in self.seq_lens
+        ]
+        remaining = self._padded_samples_per_rank
+        min_batch_size = min(batch_sizes)
+        if remaining < min_batch_size:
+            raise ValueError(
+                f"No full NaFlex batch fits with {remaining} samples per rank. "
+                f"The smallest batch requires {min_batch_size} samples. Reduce the batch size or world size."
             )
-            # Ensure batch size is positive and doesn't exceed remaining samples
-            batch_size = max(1, batch_size)
-            batch_size = min(batch_size, remaining_samples)
 
-            if batch_size <= 0:
-                 warnings.warn(f"Calculated batch size <= 0 (seq_len={seq_len}, remaining={remaining_samples}). Stopping schedule generation early.")
-                 break # Avoid infinite loop if something goes wrong
-
-            current_schedule.append((seq_len, batch_size))
-            remaining_samples -= batch_size
-            total_scheduled_samples += batch_size
-
-        # Sanity check: Ensure the schedule covers all samples for the rank
-        if total_scheduled_samples != num_samples_per_rank:
-            warnings.warn(
-                f"Rank {self.rank}: Canonical schedule accounts for {total_scheduled_samples} samples, "
-                f"but expected {num_samples_per_rank} samples per rank. "
-                f"This might happen if min_batch_size or batch_divisor constraints prevent utilizing all samples. "
-                f"Check parameters. Remaining samples: {remaining_samples}"
-            )
-            # Adjust if needed? Could add a final small batch, but might violate constraints.
-            # Current behavior: some samples might be dropped if schedule logic fails.
-
-        self._canonical_batch_schedule = current_schedule
-        self._num_batches_per_rank = len(current_schedule)
-        print(f"Rank {self.rank}: Created canonical schedule with {self._num_batches_per_rank} batches for {self._padded_samples_per_rank} samples/rank.")
-
+        g = torch.Generator().manual_seed(self.seed)
+        schedule = []
+        # Sequence lengths are sorted, so batch sizes are non-increasing. Only the tail needs filtering.
+        first = 0
+        while remaining >= min_batch_size:
+            while batch_sizes[first] > remaining:
+                first += 1
+            seq_idx = torch.randint(first, len(self.seq_lens), (1,), generator=g).item()
+            batch_size = batch_sizes[seq_idx]
+            schedule.append((self.seq_lens[seq_idx], batch_size))
+            remaining -= batch_size
+        return schedule
 
     def _prepare_epoch_batches(self, epoch: int) -> List[Tuple[int, int, List[int]]]:
         """
@@ -422,25 +359,9 @@ class NaFlexMapDatasetWrapper(IterableDataset):
         else: # Non-distributed or world_size=1
             indices_this_rank = all_indices_shuffled
 
-        # Sanity check length
-        if len(indices_this_rank) != self._padded_samples_per_rank:
-             # This might happen if canonical schedule generation had warnings/issues
-             warnings.warn(
-                 f"Rank {self.rank}: Number of indices for this rank ({len(indices_this_rank)}) "
-                 f"does not match expected padded samples per rank ({self._padded_samples_per_rank}). "
-                 f"Epoch generation might be inconsistent."
-              )
-             # Adjust expected samples? Or truncate/pad indices? Let's proceed but warn.
-             # Using min() prevents IndexError later if indices are fewer than expected.
-             effective_samples_this_rank = min(len(indices_this_rank), self._padded_samples_per_rank)
-             indices_this_rank = indices_this_rank[:effective_samples_this_rank]
-
-        else:
-             effective_samples_this_rank = self._padded_samples_per_rank
-
         # 4. Shuffle the order of the canonical batch schedule for this epoch
         if self.shuffle:
-            schedule_perm = torch.randperm(self._num_batches_per_rank, generator=g).tolist()
+            schedule_perm = torch.randperm(len(self), generator=g).tolist()
             shuffled_schedule = [self._canonical_batch_schedule[i] for i in schedule_perm]
         else:
             shuffled_schedule = list(self._canonical_batch_schedule) # Keep original order
@@ -449,31 +370,15 @@ class NaFlexMapDatasetWrapper(IterableDataset):
         epoch_batches = []
         patch_size_probs = torch.tensor(self.patch_size_probs)
         idx_pos = 0
-        scheduled_samples_count = 0
-        for seq_len, bs in shuffled_schedule:
-            # Ensure we don't try to grab more indices than available for the rank
-            actual_bs = min(bs, effective_samples_this_rank - idx_pos)
-            if actual_bs <= 0:
-                 if scheduled_samples_count < effective_samples_this_rank:
-                     # This indicates mismatch between schedule total and actual samples
-                     warnings.warn(f"Rank {self.rank}: Ran out of samples ({idx_pos}/{effective_samples_this_rank}) before processing entire schedule. Check schedule generation.")
-                 break # Stop if no more indices or batch size is zero
-
-            batch_indices = indices_this_rank[idx_pos : idx_pos + actual_bs]
+        for seq_len, batch_size in shuffled_schedule:
+            batch_indices = indices_this_rank[idx_pos:idx_pos + batch_size]
+            if len(batch_indices) != batch_size:
+                raise RuntimeError(f"Rank {self.rank} has too few samples for the scheduled NaFlex batch.")
             patch_idx = 0
             if self.variable_patch_size:
                 patch_idx = torch.multinomial(patch_size_probs, 1, generator=g).item()
             epoch_batches.append((seq_len, patch_idx, batch_indices))
-            idx_pos += actual_bs
-            scheduled_samples_count += actual_bs
-
-        # Final check
-        if scheduled_samples_count != effective_samples_this_rank:
-             warnings.warn(
-                f"Rank {self.rank}: Assigned {scheduled_samples_count} samples to batches, "
-                f"but expected {effective_samples_this_rank} effective samples this epoch. "
-                f"Indices remaining: {effective_samples_this_rank - scheduled_samples_count}."
-             )
+            idx_pos += batch_size
         return epoch_batches
 
     def set_epoch(self, epoch: int) -> None:
@@ -490,7 +395,7 @@ class NaFlexMapDatasetWrapper(IterableDataset):
         Returns:
             Number of batches collectively processed by this rank's workers.
         """
-        return self._num_batches_per_rank
+        return len(self._canonical_batch_schedule)
 
     def __iter__(self) -> Iterator[Tuple[Dict[str, torch.Tensor], torch.Tensor]]:
         """Prepare and iterate this worker's batches for the shared epoch.
@@ -506,17 +411,9 @@ class NaFlexMapDatasetWrapper(IterableDataset):
         epoch = self.shared_epoch.value
         if self.mixup_fn is not None and hasattr(self.mixup_fn, 'set_epoch'):
             self.mixup_fn.set_epoch(epoch)
-        if worker_id == 0:
-            epoch_batches = self._prepare_epoch_batches(epoch)
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore')
-                epoch_batches = self._prepare_epoch_batches(epoch)
+        epoch_batches = self._prepare_epoch_batches(epoch)
         batches_for_worker = epoch_batches[worker_id::num_workers]
         for seq_len, patch_idx, indices in batches_for_worker:
-            if not indices: # Skip if a batch ended up with no indices (shouldn't happen often)
-                 continue
-
             # Get the pre-initialized transform and patchifier using patch_idx
             transform_key = (seq_len, patch_idx)
             transform = self.transforms.get(transform_key)
@@ -524,36 +421,31 @@ class NaFlexMapDatasetWrapper(IterableDataset):
 
             batch_imgs = []
             batch_targets = []
+            last_error = None
             for idx in indices:
                 try:
-                    # Get original image and label from map-style dataset
                     img, label = self.base_dataset[idx]
-
-                    # Apply transform if available
-                    # Handle cases where transform might return None or fail
                     processed_img = transform(img) if transform else img
-                    if processed_img is None:
-                        warnings.warn(f"Transform returned None for index {idx}. Skipping sample.")
-                        continue
-
-                    batch_imgs.append(processed_img)
-                    batch_targets.append(label)
-
-                except IndexError:
-                     warnings.warn(f"IndexError encountered for index {idx} (possibly due to padding/repeated indices). Skipping sample.")
-                     continue
                 except Exception as e:
-                    # Log other potential errors during data loading/processing
+                    last_error = e
                     warnings.warn(f"Error processing sample index {idx}. Error: {e}. Skipping sample.")
-                    continue # Skip problematic sample
+                    continue
+                if processed_img is None:
+                    warnings.warn(f"Transform returned None for index {idx}. Skipping sample.")
+                    continue
+
+                batch_imgs.append(processed_img)
+                batch_targets.append(label)
+
+            # Skipping a scheduled batch can leave distributed ranks with different numbers of steps.
+            if not batch_imgs:
+                raise RuntimeError(
+                    f"All {len(indices)} samples failed to load or transform in a scheduled NaFlex batch "
+                    f"(rank={self.rank}, epoch={epoch}, seq_len={seq_len}, patch_size={self.patch_sizes[patch_idx]})."
+                ) from last_error
 
             if self.mixup_fn is not None:
                 batch_imgs, batch_targets = self.mixup_fn(batch_imgs, batch_targets)
 
             batch_imgs = [batch_patchifier(img) for img in batch_imgs]
-            batch_samples = list(zip(batch_imgs, batch_targets))
-            if batch_samples: # Only yield if we successfully processed samples
-                # Collate the processed samples into a batch
-                yield self.collate_fns[seq_len](batch_samples)
-
-            # If batch_samples is empty after processing 'indices', an empty batch is skipped.
+            yield self.collate_fns[seq_len](list(zip(batch_imgs, batch_targets)))

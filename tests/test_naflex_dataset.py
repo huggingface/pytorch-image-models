@@ -1,6 +1,4 @@
-import warnings
-from types import SimpleNamespace
-
+import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -37,6 +35,31 @@ def _loader_indices(loader):
 
 def _loader_targets(loader):
     return torch.cat([targets for _, targets in loader])
+
+
+def test_naflex_schedules_only_full_batches():
+    # With 9 samples, only the 8-image batch fits. Drop the remaining sample.
+    kwargs = dict(patch_size=1, seq_lens=(4, 8), max_tokens_per_batch=64, shuffle=False)
+    dataset = NaFlexMapDatasetWrapper(_TensorImageDataset(9), **kwargs)
+    assert len(dataset) == 1
+    assert _loader_indices(dataset) == list(range(8))
+
+    with pytest.raises(ValueError, match='No full NaFlex batch'):
+        NaFlexMapDatasetWrapper(_TensorImageDataset(7), **kwargs)
+
+
+@pytest.mark.parametrize('mixup', [False, True])
+def test_naflex_raises_on_entirely_failed_batch(mixup):
+    class _CorruptDataset(_TensorImageDataset):
+        def __getitem__(self, index):
+            raise OSError('corrupt image')
+
+    dataset = NaFlexMapDatasetWrapper(
+        _CorruptDataset(8), seq_lens=(4,), max_tokens_per_batch=32,
+        mixup_fn=NaFlexMixup(num_classes=8) if mixup else None,
+    )
+    with pytest.warns(UserWarning, match='corrupt image'), pytest.raises(RuntimeError, match='All 8 samples failed'):
+        next(iter(dataset))
 
 
 def test_naflex_epoch_batches_are_prepared_when_iteration_starts():
@@ -112,21 +135,3 @@ def test_naflex_persistent_workers_disable_mixup_at_configured_epoch():
     finally:
         if loader._iterator is not None:
             loader._iterator._shutdown_workers()
-
-
-def test_naflex_epoch_prep_warnings_only_emitted_by_worker_zero(monkeypatch):
-    dataset = _create_naflex_dataset()
-
-    def prepare(_epoch):
-        warnings.warn('epoch prep mismatch')
-        return []
-
-    dataset._prepare_epoch_batches = prepare
-
-    for worker_id, expected_warnings in ((0, 1), (1, 0)):
-        worker_info = SimpleNamespace(id=worker_id, num_workers=2)
-        monkeypatch.setattr(torch.utils.data, 'get_worker_info', lambda: worker_info)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            list(dataset)
-        assert len(caught) == expected_warnings

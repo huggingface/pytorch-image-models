@@ -289,6 +289,11 @@ def create_naflex_loader(
     ) -> Union[torch.utils.data.DataLoader, NaFlexPrefetchLoader]:
     """Create a data loader with dynamic sequence length sampling for training.
 
+    Like the standard loader with ``drop_last=True``, NaFlex schedules only full
+    batches for training. It samples from sequence lengths whose full batch fits
+    the remaining samples on each rank and drops the remainder when none fit.
+    Validation retains the final partial batch.
+
     Args:
         dataset: Dataset to load from.
         patch_size: Single patch size to use.
