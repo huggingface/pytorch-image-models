@@ -25,10 +25,10 @@ from .attention_flex import (
     build_flex_padding_mask,
     dispatch_attention,
     resolve_attn_backend,
+    apply_attn_backend,
     set_attn_backend,
     get_self_attn,
     create_self_attn,
-    rope_num_prefix_tokens,
 )
 from .attention2d import MultiQueryAttention2d, Attention2d, MultiQueryAttentionV2
 from .attention_pool import AttentionPoolLatent, AttentionPoolPrr

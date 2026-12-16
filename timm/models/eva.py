@@ -125,7 +125,8 @@ from timm.layers import (
     resolve_self_attn_mask,
     get_self_attn,
     resolve_attn_backend,
-    AttentionRope,
+    apply_attn_backend,
+    create_self_attn,
     AttentionPoolLatent,
 )
 from ._input import get_pretrained_grid_size, update_model_args, update_model_input_size
@@ -160,11 +161,14 @@ class EvaAttention(nn.Module):
             gated: bool = False,
             device=None,
             dtype=None,
+            *,
+            num_kv_heads: Optional[int] = None,
     ):
         """
         Args:
             dim: Input dimension of the token embeddings
             num_heads: Number of attention heads
+            num_kv_heads: Must match num_heads for legacy EVA attention
             qkv_bias: Whether to add a bias term to the query, key, and value projections
             qkv_fused: Whether qkv projections are fused into one projection or separate
             qkv_bias_separate: Whether to apply bias to qkv as a separate addition or part of F.linear() call
@@ -180,6 +184,8 @@ class EvaAttention(nn.Module):
         """
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
+        assert num_kv_heads is None or num_kv_heads == num_heads, \
+            'grouped-query attention (num_kv_heads) is only supported with attn_type="rope" or AttentionFlex'
         if scale_norm or qk_norm:
             assert norm_layer is not None, 'norm_layer must be provided if qk_norm or scale_norm is True'
         self.num_heads = num_heads
@@ -370,19 +376,13 @@ class EvaBlock(nn.Module):
         super().__init__()
 
         self.norm1 = norm_layer(dim, **dd)
-        assert attn_type in ('eva', 'rope'), f"EvaBlock attn_type must be 'eva' or 'rope', got {attn_type!r}"
-        attn_cls = get_self_attn(attn_type=attn_type, attn_layer=attn_layer, attn_backend=attn_backend)
-        if isinstance(attn_cls, type) and attn_cls.__name__ == 'DiffAttention':
-            raise ValueError('DiffAttention is not supported in EvaBlock.')
-        attn_kwargs = {}
-        if attn_cls is EvaAttention:
-            assert num_kv_heads is None or num_kv_heads == num_heads, \
-                'grouped-query attention (num_kv_heads) is only supported with attn_type="rope" or AttentionFlex'
-        elif num_kv_heads is not None:
-            attn_kwargs['num_kv_heads'] = num_kv_heads
-        self.attn = attn_cls(
-            dim,
+        assert attn_type in ('eva', 'rope'), f"Eva attn_type must be 'eva' or 'rope', got {attn_type!r}"
+        self.attn = create_self_attn(
+            attn_type=attn_type,
+            dim=dim,
             num_heads=num_heads,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             qkv_bias=qkv_bias,
             qkv_fused=qkv_fused,
             num_prefix_tokens=num_prefix_tokens,
@@ -394,7 +394,7 @@ class EvaBlock(nn.Module):
             scale_norm=scale_attn_inner,
             rotate_half=rotate_half,
             gated=gated_attn,
-            **attn_kwargs,
+            **(dict(num_kv_heads=num_kv_heads) if num_kv_heads is not None else {}),
             **dd,
         )
         self.init_values = init_values
@@ -522,13 +522,13 @@ class EvaBlockPostNorm(nn.Module):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
 
-        assert attn_type in ('eva', 'rope'), f"EvaBlockPostNorm attn_type must be 'eva' or 'rope', got {attn_type!r}"
-        attn_cls = get_self_attn(attn_type=attn_type, attn_layer=attn_layer, attn_backend=attn_backend)
-        if isinstance(attn_cls, type) and attn_cls.__name__ == 'DiffAttention':
-            raise ValueError('DiffAttention is not supported in EvaBlockPostNorm.')
-        self.attn = attn_cls(
-            dim,
+        assert attn_type in ('eva', 'rope'), f"Eva attn_type must be 'eva' or 'rope', got {attn_type!r}"
+        self.attn = create_self_attn(
+            attn_type=attn_type,
+            dim=dim,
             num_heads=num_heads,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             qkv_bias=qkv_bias,
             qkv_fused=qkv_fused,
             num_prefix_tokens=num_prefix_tokens,
@@ -859,10 +859,6 @@ class Eva(nn.Module):
                 **dd,
             )
             for i in range(depth)])
-        if attn_backend in ('eager', 'sdpa'):
-            for blk in self.blocks:
-                if not hasattr(blk.attn, 'attn_backend') and hasattr(blk.attn, 'fused_attn'):
-                    blk.attn.fused_attn = attn_backend != 'eager'
         self.feature_info = [
             dict(module=f'blocks.{i}', num_chs=embed_dim, reduction=r) for i in range(depth)]
 
@@ -877,10 +873,10 @@ class Eva(nn.Module):
                 act_layer=nn.GELU,
                 **dd,
             )
-            if attn_backend in ('eager', 'sdpa') and hasattr(self.attn_pool, 'fused_attn'):
-                self.attn_pool.fused_attn = attn_backend != 'eager'
         else:
             self.attn_pool = None
+        if attn_backend is not None:
+            self.set_attn_backend(attn_backend)
         self.fc_norm = norm_layer(embed_dim, **dd) if activate_fc_norm else nn.Identity()
         self.head_drop = nn.Dropout(drop_rate)
         self.head = nn.Linear(embed_dim, num_classes, **dd) if num_classes > 0 else nn.Identity()
@@ -947,15 +943,7 @@ class Eva(nn.Module):
         backend = resolve_attn_backend(backend)
         if backend == 'varlen':
             raise ValueError("attn_backend='varlen' is not supported by Eva (requires NaFlexVit).")
-        if backend == 'flex' and not all(hasattr(blk.attn, 'set_attn_backend') for blk in self.blocks):
-            raise ValueError("attn_backend='flex' requires AttentionFlex blocks.")
-        for blk in self.blocks:
-            if hasattr(blk.attn, 'set_attn_backend'):
-                blk.attn.set_attn_backend(backend)
-            elif hasattr(blk.attn, 'fused_attn'):
-                blk.attn.fused_attn = backend != 'eager'
-        if self.attn_pool is not None and hasattr(self.attn_pool, 'fused_attn'):
-            self.attn_pool.fused_attn = backend != 'eager'
+        apply_attn_backend(self.blocks.modules(), backend, self.attn_pool)
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
