@@ -303,7 +303,7 @@ def create_naflex_loader(
         re_prob: Random erasing probability.
         re_mode: Random erasing mode.
         re_count: Maximum number of erasing rectangles.
-        re_split: Random erasing split flag.
+        re_split: Must be False. NaFlex does not support split random erasing.
         train_crop_mode: Training crop mode.
         scale: Scale range for random resize crop.
         ratio: Aspect ratio range for random resize crop.
@@ -315,7 +315,7 @@ def create_naflex_loader(
         gaussian_blur_prob: Gaussian blur probability.
         auto_augment: AutoAugment policy.
         num_aug_repeats: Number of augmentation repeats.
-        num_aug_splits: Number of augmentation splits.
+        num_aug_splits: Must not be > 1. NaFlex does not support augmentation splits.
         interpolation: Interpolation method.
         mean: Normalization mean values.
         std: Normalization standard deviation values.
@@ -343,6 +343,11 @@ def create_naflex_loader(
     Returns:
         DataLoader or NaFlexPrefetchLoader instance.
     """
+
+    if re_split:
+        raise ValueError('The NaFlex loader does not support split random erasing (re_split=True, --resplit).')
+    if num_aug_splits > 1:
+        raise ValueError('num_aug_splits (--aug-splits) must not be > 1 with the NaFlex loader.')
 
     if is_training:
         # For training, use the dynamic sequence length mechanism
