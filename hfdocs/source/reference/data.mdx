@@ -241,11 +241,12 @@ assigns it to `dataset.transform` (replacing any existing transform) and returns
   augmentation sampler w/ `num_aug_repeats`) and an ordered sampler for eval that pads each process to the same
   number of samples, which can slightly alter validation results. Iterable datasets shard themselves across
   processes and workers.
-- **Collate.** `collate_fn` replaces the default (`fast_collate` w/ the prefetcher, `default_collate` without), e.g.
-  with a [`FastCollateMixup`](#timm.data.FastCollateMixup).
+- **Collate.** `collate_fn` replaces the default (`fast_collate` w/ the prefetcher, `split_collate` without it for
+  augmentation splits, `default_collate` otherwise), e.g. with a [`FastCollateMixup`](#timm.data.FastCollateMixup).
 - **Augmentation splits.** For AugMix w/ the JSD loss (`--aug-splits`), wrap the dataset in
   [`AugMixDataset`](#timm.data.AugMixDataset)`(dataset, num_splits=n)` and pass `num_aug_splits=n`. Each batch holds
-  a clean split and `n - 1` augmented splits, concatenated along the batch dimension by the prefetcher.
+  a clean split and `n - 1` augmented splits, concatenated along the batch dimension by the collate, with or without
+  the prefetcher. Mixup / CutMix is not supported with augmentation splits.
 - **Scheduled resolution.** `input_size_choices` (`--train-img-sizes`) picks the input size per batch, optionally
   with a batch size per choice (`batch_size_choices`) and a `progressive` schedule from the first to the last choice.
 

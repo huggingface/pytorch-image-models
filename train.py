@@ -1063,8 +1063,9 @@ def main():
         # setup mixup / cutmix
         collate_fn = None
         if mixup_active:
+            # mixup pairs samples across the flattened batch, so the augmentation splits would no longer align
+            assert not num_aug_splits, 'Mixup / CutMix is not supported with augmentation splits.'
             if args.prefetcher:
-                assert not num_aug_splits  # collate conflict (need to support de-interleaving in collate mixup)
                 collate_fn = FastCollateMixup(**mixup_args)
             else:
                 mixup_fn = Mixup(**mixup_args)

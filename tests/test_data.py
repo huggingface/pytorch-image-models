@@ -8,6 +8,7 @@ from PIL import Image
 
 import timm.data.dataset_factory as dataset_factory
 from timm.data import create_dataset, create_loader, create_naflex_loader, create_reader, create_transform
+from timm.data.dataset import AugMixDataset
 from timm.data.loader import MultiEpochsDataLoader, PrefetchLoader
 from timm.data.naflex_loader import NaFlexPrefetchLoader
 from timm.data.naflex_transforms import RandomResizedCropToSequence
@@ -218,6 +219,42 @@ def test_create_loader_disables_persistent_workers_without_workers():
 
     assert loader.num_workers == 0
     assert not loader.persistent_workers
+
+
+@pytest.mark.parametrize('use_prefetcher', [False, True])
+def test_create_loader_aug_splits_layout(tmp_path, use_prefetcher):
+    # Augmentation splits are flattened split-major with repeated targets, with or without the prefetcher.
+    num_samples, num_splits = 4, 3
+    for i in range(num_samples):
+        class_dir = tmp_path / f'class{i}'
+        class_dir.mkdir()
+        Image.new('RGB', (8, 8), color=(i * 60,) * 3).save(class_dir / 'img.png')
+    dataset = AugMixDataset(create_dataset('', root=str(tmp_path), is_training=True), num_splits=num_splits)
+    loader = create_loader(
+        dataset,
+        input_size=(3, 8, 8),
+        batch_size=num_samples,
+        is_training=True,
+        num_aug_splits=num_splits,
+        scale=(1., 1.),
+        ratio=(1., 1.),
+        hflip=0.,
+        color_jitter=0.,
+        mean=(0., 0., 0.),
+        std=(1., 1., 1.),
+        num_workers=0,
+        use_prefetcher=use_prefetcher,
+        device=torch.device('cpu'),
+    )
+
+    images, targets = next(iter(loader))
+    assert images.shape == (num_samples * num_splits, 3, 8, 8)
+    split_targets = targets.split(num_samples)
+    split_values = [x.mean(dim=(1, 2, 3)) for x in images.split(num_samples)]
+    assert sorted(split_targets[0].tolist()) == list(range(num_samples))
+    for split_target, split_value in zip(split_targets, split_values):
+        torch.testing.assert_close(split_target, split_targets[0])
+        torch.testing.assert_close(split_value, split_targets[0] * 60 / 255.)
 
 
 def test_multi_epochs_loader_follows_sampler_epoch():

@@ -67,6 +67,16 @@ def fast_collate(batch):
         assert False
 
 
+def split_collate(batch):
+    """Collate tuples of augmentation split tensors (AugMixDataset) without the prefetcher.
+
+    The splits are flattened into one tensor ordered by split, with targets repeated per split, matching
+    fast_collate so that split n is torch.split(tensor, batch_size)[n].
+    """
+    splits, targets = default_collate(batch)
+    return torch.cat(splits), targets.repeat((len(splits),) + (1,) * (targets.ndim - 1))
+
+
 def adapt_to_chs(x, n):
     if not isinstance(x, (tuple, list)):
         x = tuple(repeat(x, n))
@@ -430,7 +440,12 @@ def create_loader(
         sampler = torch.utils.data.RandomSampler(dataset)
 
     if collate_fn is None:
-        collate_fn = fast_collate if use_prefetcher else torch.utils.data.dataloader.default_collate
+        if use_prefetcher:
+            collate_fn = fast_collate
+        elif num_aug_splits > 0:
+            collate_fn = split_collate
+        else:
+            collate_fn = default_collate
 
     loader_class = torch.utils.data.DataLoader
     if use_multi_epochs_loader:
