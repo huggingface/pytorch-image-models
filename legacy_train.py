@@ -300,7 +300,7 @@ group.add_argument('--remode', type=str, default='pixel',
 group.add_argument('--recount', type=int, default=1,
                    help='Random erase count (default: 1)')
 group.add_argument('--resplit', action='store_true', default=False,
-                   help='Do not random erase first (clean) augmentation split')
+                   help='Skip random erasing on the first split or first half of the batch (requires prefetcher)')
 group.add_argument('--mixup', type=float, default=0.0,
                    help='mixup alpha, mixup enabled if > 0. (default: 0.)')
 group.add_argument('--cutmix', type=float, default=0.0,
@@ -421,6 +421,8 @@ def _parse_args():
     args = parser.parse_args(remaining)
     if args.no_prefetcher and args.aug_splits > 1:
         parser.error('--aug-splits is not supported with --no-prefetcher.')
+    if args.no_prefetcher and args.resplit:
+        parser.error('--resplit is not supported with --no-prefetcher.')
 
     # Cache the args as a text string to save them in the output dir later
     args_text = yaml.safe_dump(args.__dict__, default_flow_style=False)
