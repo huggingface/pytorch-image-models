@@ -85,7 +85,6 @@ class NaFlexPrefetchLoader:
                 mode=re_mode,
                 max_count=re_count,
                 num_splits=re_num_splits,
-                device=device,
             )
         else:
             self.random_erasing = None

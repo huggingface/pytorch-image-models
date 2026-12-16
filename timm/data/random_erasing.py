@@ -7,14 +7,18 @@ Hacked together by / Copyright 2019, Ross Wightman
 """
 import random
 import math
+from typing import Optional, Tuple, Union
 
 import torch
 
 
-def _get_pixels(per_pixel, rand_color, patch_size, dtype=torch.float32, device='cuda'):
-    # NOTE I've seen CUDA illegal memory access errors being caused by the normal_()
-    # paths, flip the order so normal is run on CPU if this becomes a problem
-    # Issue has been fixed in master https://github.com/pytorch/pytorch/issues/19508
+def _get_pixels(
+        per_pixel: bool,
+        rand_color: bool,
+        patch_size: Tuple[int, int, int],
+        dtype: torch.dtype,
+        device: torch.device,
+) -> torch.Tensor:
     if per_pixel:
         return torch.empty(patch_size, dtype=dtype, device=device).normal_()
     elif rand_color:
@@ -41,6 +45,7 @@ class RandomErasing:
             'pixel' - erase block is per-pixel random (normal) color
         max_count: maximum number of erasing blocks per image, area per box is scaled by count.
             per-image count is randomly chosen between 1 and this value.
+        device: Unused. Kept for backward compatibility. Erasing uses the input tensor's device.
     """
 
     def __init__(
@@ -54,7 +59,7 @@ class RandomErasing:
             min_count=1,
             max_count=None,
             num_splits=0,
-            device='cuda',
+            device: Optional[Union[str, torch.device]] = None,
     ):
         self.probability = probability
         self.min_area = min_area
@@ -73,7 +78,6 @@ class RandomErasing:
             self.per_pixel = True  # per pixel random normal
         else:
             assert not self.mode or self.mode == 'const'
-        self.device = device
 
     def _erase(self, img, chan, img_h, img_w, dtype):
         if random.random() > self.probability:
@@ -95,7 +99,7 @@ class RandomErasing:
                         self.rand_color,
                         (chan, h, w),
                         dtype=dtype,
-                        device=self.device,
+                        device=img.device,
                     )
                     break
 

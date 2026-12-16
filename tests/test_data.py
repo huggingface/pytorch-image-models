@@ -28,6 +28,8 @@ from timm.data.auto_augment import (
     rand_augment_transform,
 )
 from timm.data.mixup import FastCollateMixup, rand_bbox_minmax
+from timm.data.naflex_random_erasing import PatchRandomErasing
+from timm.data.random_erasing import RandomErasing
 
 
 def test_hfds_sliced_imagefolder_split(tmp_path, monkeypatch):
@@ -130,6 +132,23 @@ def test_rand_bbox_minmax_can_reach_bottom_right_border(monkeypatch, count):
     assert np.all(yu == 5)
     assert np.all(xl == 3)
     assert np.all(xu == 7)
+
+
+def test_random_erasing_uses_cpu_rng_for_cpu_input():
+    # Slice assignment can silently copy noise generated on another device.
+    erase = RandomErasing(probability=1., mode='pixel', min_aspect=1.)
+    with torch.random.fork_rng(devices=[]):
+        state = torch.get_rng_state()
+        erase(torch.ones(3, 32, 32))
+        assert not torch.equal(state, torch.get_rng_state())
+
+
+@pytest.mark.parametrize('spatial_mode', ['patch', 'region'])
+def test_naflex_random_erasing_on_cpu(spatial_mode):
+    erase = PatchRandomErasing(erase_prob=1., spatial_mode=spatial_mode, min_aspect=1.)
+    coords = torch.cartesian_prod(torch.arange(4), torch.arange(4)).unsqueeze(0)
+    patches = erase(torch.ones(1, 16, 4, 3), coords)
+    assert (patches == 0).any()
 
 
 def test_naflex_eval_patchify_can_preserve_spatial_patch_dimensions():
