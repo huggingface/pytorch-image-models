@@ -409,7 +409,18 @@ class AugmentOp:
 
 
 def auto_augment_policy_v0(hparams):
-    # ImageNet v0 policy from TPU EfficientNet impl, cannot find a paper reference.
+    """ImageNet policy from the TPU EfficientNet implementation, not the AutoAugment paper's table.
+
+    Provenance: copied from ``policy_v0`` in tensorflow/tpu models/official/efficientnet/autoaugment.py,
+    whose docstring describes it as "the policy used for all of the results in the paper" and as found
+    on the COCO dataset. Neither claim holds up against the paper: no row of this policy appears in
+    Appendix A Table 9 of arXiv:1805.09501 or in any other table of any version, and it uses
+    ``SolarizeAdd``, which the paper never defines. The paper does not record where these rows came
+    from, and the upstream file does not say either.
+
+    ``original`` holds the policy the paper actually prints. These rows are left untouched: changing
+    them would change every model trained with this policy.
+    """
     policy = [
         [('Equalize', 0.8, 1), ('ShearY', 0.8, 4)],
         [('Color', 0.4, 9), ('Equalize', 0.6, 3)],
@@ -476,7 +487,13 @@ def auto_augment_policy_v0r(hparams):
 
 
 def auto_augment_policy_original(hparams):
-    # ImageNet policy from https://arxiv.org/abs/1805.09501
+    # ImageNet policy from https://arxiv.org/abs/1805.09501, Appendix A Table 9 (arXiv v3 page 14,
+    # CVPR 2019 supplement page 3), reproduced as printed.
+    # As printed it holds 25 rows but only 20 distinct ones: rows 20-24 repeat rows 4, 1, 13, 14 and 2
+    # exactly, probabilities and magnitudes included, so the last block of five is not a fifth
+    # independently searched policy. arXiv v1 (May 2018) printed 24 rows, with sub-policy 24 absent;
+    # v2 and later print 25, the row added being a copy of row 2.
+    # Posterize uses this module's PosterizeOriginal level mapping.
     policy = [
         [('PosterizeOriginal', 0.4, 8), ('Rotate', 0.6, 9)],
         [('Solarize', 0.6, 5), ('AutoContrast', 0.6, 5)],
