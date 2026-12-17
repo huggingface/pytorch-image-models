@@ -69,7 +69,8 @@ class ConvNorm(nn.Module):
         b = bn.bias - bn.running_mean * bn.weight / (bn.running_var + bn.eps) ** 0.5
         m = nn.Conv2d(
             w.size(1), w.size(0), w.shape[2:], stride=self.linear.stride,
-            padding=self.linear.padding, dilation=self.linear.dilation, groups=self.linear.groups)
+            padding=self.linear.padding, dilation=self.linear.dilation, groups=self.linear.groups,
+            device=c.weight.device, dtype=c.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
@@ -100,7 +101,7 @@ class LinearNorm(nn.Module):
         w = bn.weight / (bn.running_var + bn.eps) ** 0.5
         w = l.weight * w[:, None]
         b = bn.bias - bn.running_mean * bn.weight / (bn.running_var + bn.eps) ** 0.5
-        m = nn.Linear(w.size(1), w.size(0))
+        m = nn.Linear(w.size(1), w.size(0), device=l.weight.device, dtype=l.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
@@ -141,7 +142,7 @@ class NormLinear(nn.Module):
             b = b @ self.linear.weight.T
         else:
             b = (l.weight @ b[:, None]).view(-1) + self.linear.bias
-        m = nn.Linear(w.size(1), w.size(0))
+        m = nn.Linear(w.size(1), w.size(0), device=l.weight.device, dtype=l.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
