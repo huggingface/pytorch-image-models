@@ -56,7 +56,8 @@ class ConvNorm(torch.nn.Sequential):
             (bn.running_var + bn.eps) ** 0.5
         m = torch.nn.Conv2d(
             w.size(1) * self.conv.groups, w.size(0), w.shape[2:],
-            stride=self.conv.stride, padding=self.conv.padding, dilation=self.conv.dilation, groups=self.conv.groups)
+            stride=self.conv.stride, padding=self.conv.padding, dilation=self.conv.dilation, groups=self.conv.groups,
+            device=c.weight.device, dtype=c.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
