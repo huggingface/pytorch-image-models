@@ -122,7 +122,7 @@ class VarlenMeta:
 
 
 def build_varlen_meta(valid: torch.Tensor) -> VarlenMeta:
-    """Build packing metadata from a [B, N] bool validity mask. Valid tokens need not be contiguous.
+    """Build packing metadata from a [B, N] mask. Nonzero entries mark valid tokens, which need not be contiguous.
 
     Note on ``torch.compile``: ordinary ``torch.compile`` works across varying sequence lengths with
     graph breaks during packing (``nonzero`` and ``lengths.max().item()``). ``fullgraph=True`` is
@@ -130,6 +130,7 @@ def build_varlen_meta(valid: torch.Tensor) -> VarlenMeta:
     compiled backward limitations.
     """
     B, N = valid.shape
+    valid = valid.bool()
     lengths = valid.sum(1, dtype=torch.int32)
     cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
     indices = torch.nonzero(valid.flatten(), as_tuple=False).flatten()
@@ -218,6 +219,11 @@ def _is_compiling() -> bool:
 
 def _is_block_mask(attn_mask: Any) -> bool:
     return BlockMask is not None and isinstance(attn_mask, BlockMask)
+
+
+def _check_dense_mask(attn_mask: AttnMask, backend: str) -> None:
+    if isinstance(attn_mask, VarlenMeta) or _is_block_mask(attn_mask):
+        raise TypeError(f'{type(attn_mask).__name__} attn_mask is not supported by attn_backend={backend!r}.')
 
 
 @cache
@@ -316,8 +322,7 @@ def dispatch_attention(
         flex_fn = flex_attention if _is_compiling() else _get_compiled_flex()
         return flex_fn(q, k, v, block_mask=attn_mask, scale=scale, enable_gqa=enable_gqa)
 
-    if isinstance(attn_mask, VarlenMeta) or _is_block_mask(attn_mask):
-        raise TypeError(f'{type(attn_mask).__name__} attn_mask is not supported by attn_backend={backend!r}.')
+    _check_dense_mask(attn_mask, backend)
 
     # PyTorch 2.0 SDPA does not accept the scale keyword.
     sdpa_kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal)
@@ -578,6 +583,7 @@ class AttentionFlex(nn.Module):
         backend = self._attn_backend
         enable_gqa = self.num_kv_groups > 1
         if backend == 'eager':
+            _check_dense_mask(attn_mask, backend)
             if enable_gqa:
                 k = k.repeat_interleave(self.num_kv_groups, dim=1)
                 v = v.repeat_interleave(self.num_kv_groups, dim=1)
@@ -634,6 +640,8 @@ def get_self_attn(
     """
     resolved_backend = resolve_attn_backend(attn_backend) if attn_backend is not None else None
     type_name = attn_type.lower() if isinstance(attn_type, str) else ''
+    if type_name not in ('', 'attn', 'standard', 'rope', 'eva', 'flex', 'legacy', 'diff'):
+        raise ValueError(f"Unknown self-attention type {attn_type!r}.")
 
     # Explicit non-string class / callable passed via attn_layer or attn_type
     explicit = attn_layer if (attn_layer is not None and not isinstance(attn_layer, str)) else None
@@ -685,9 +693,7 @@ def get_self_attn(
     if type_name == 'eva':
         from timm.models.eva import EvaAttention
         return EvaAttention
-    if type_name in ('', 'attn', 'standard', 'flex', 'legacy'):
-        return Attention
-    raise ValueError(f"Unknown self-attention type {attn_type!r}.")
+    return Attention
 
 
 def create_self_attn(

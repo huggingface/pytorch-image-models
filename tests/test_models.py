@@ -19,6 +19,7 @@ import os
 import fnmatch
 import inspect
 from contextlib import nullcontext
+from functools import partial
 
 _IS_MAC = platform.system() == 'Darwin'
 _HAS_DEVICE_CONTEXT = hasattr(torch.device, '__enter__')
@@ -1564,6 +1565,7 @@ def _naflex_attn_backend_inputs(grid=(6, 5), num_pad=(0, 7, 13)):
 _NAFLEX_ATTN_BACKEND_CFGS = {
     'cls': dict(class_token=True),
     'reg_gap': dict(class_token=False, reg_tokens=2),
+    'gqa': dict(num_kv_heads=2),
     'rope_axial': dict(class_token=True, rope_type='axial', pos_embed='none'),
     'rope_mixed': dict(class_token=True, rope_type='mixed', pos_embed='none'),
 }
@@ -1787,7 +1789,7 @@ def test_attention_flex_backend_switching(monkeypatch):
     from timm.layers.attention_flex import has_flex
     from timm.models.eva import Eva
     from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
-    from timm.models.vision_transformer import ParallelThingsBlock, VisionTransformer
+    from timm.models.vision_transformer import ParallelThingsBlock, ResPostBlock, VisionTransformer
 
     if not has_flex:
         pytest.skip('torch flex attention not available')
@@ -1797,6 +1799,8 @@ def test_attention_flex_backend_switching(monkeypatch):
             VisionTransformer(**cfg, block_fn=ParallelThingsBlock),
             Eva(**cfg),
             NaFlexVit(cfg=NaFlexVitCfg(**cfg)),
+            NaFlexVit(cfg=NaFlexVitCfg(**cfg, block_fn=ResPostBlock)),
+            NaFlexVit(cfg=NaFlexVitCfg(**cfg, block_fn=partial(ParallelThingsBlock, num_parallel=3))),
     ):
         attns = [m for m in model.blocks.modules() if isinstance(m, AttentionFlex)]
         assert attns and all(m.attn_backend == 'flex' for m in attns)
@@ -1829,6 +1833,8 @@ def test_attention_flex_unsupported_backends():
                 NaFlexVit(cfg=NaFlexVitCfg(**cfg, attn_layer=layer, attn_backend='flex'))
     with pytest.raises(AssertionError, match='attn_type'):
         Eva(**cfg, attn_type='standard')
+    with pytest.raises(ValueError, match='eva2'):
+        NaFlexVit(cfg=NaFlexVitCfg(**cfg, attn_type='eva2'))
     with pytest.raises(ValueError, match='DiffAttention'):
         Eva(**cfg, attn_layer='diff')
 
