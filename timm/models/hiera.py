@@ -649,17 +649,17 @@ class Hiera(nn.Module):
 
     @torch.jit.ignore
     def no_weight_decay(self):
-        if self.pos_embed is not None:
+        if self.pos_embed_win is not None:
+            return ["pos_embed", "pos_embed_win"]
+        elif self.pos_embed is not None:
             return ["pos_embed"]
-        elif self.pos_embed_abs is not None:
-            return ['pos_embed_abs', 'pos_embed_win']
         else:
             return ["pos_embed_spatial", "pos_embed_temporal"]
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict:
         return dict(
-            stem=r'^pos_embed|pos_embed_spatial|pos_embed_temporal|pos_embed_abs|pos_embed_win|patch_embed',
+            stem=r'^pos_embed|pos_embed_spatial|pos_embed_temporal|pos_embed_win|patch_embed',
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))]
         )
 
