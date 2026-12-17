@@ -377,7 +377,8 @@ class CenterCropToSequence(torch.nn.Module):
             (h, w),
             self.patch_size,
             self.max_seq_len,
-            self.divisible_by_patch
+            self.divisible_by_patch,
+            max_ratio=1.0,
         )
 
         # Use center crop

@@ -12,6 +12,7 @@ from timm.data.loader import MultiEpochsDataLoader, PrefetchLoader
 from timm.data.naflex_dataset import NaFlexCollator
 from timm.data.naflex_loader import NaFlexPrefetchLoader
 from timm.data.naflex_transforms import (
+    CenterCropToSequence,
     Patchify,
     RandomResizedCropToSequence,
     ResizeKeepRatioToSequence,
@@ -198,6 +199,22 @@ def test_naflex_random_resized_crop_to_sequence_max_ratio():
     transform = RandomResizedCropToSequence(
         patch_size=16, max_seq_len=1024, scale=(1., 1.), ratio=(1., 1.), max_ratio=1.0)
     assert transform(torch.rand(3, 64, 64)).shape[-2:] == (64, 64)
+
+
+@pytest.mark.parametrize('img_hw, max_seq_len, divisible, expected_hw', [
+    ((224, 224), 576, True, (224, 224)),   # already fits budget: do not pad out to 384x384
+    ((200, 200), 576, True, (208, 208)),   # pad only to the next patch multiple
+    ((200, 200), 576, False, (200, 200)),  # no padding when divisibility is not required
+    ((480, 640), 256, True, (224, 288)),   # larger image is still center-cropped to fit
+    ((4, 4), 1024, True, (16, 16)),        # tiny image pads to one patch instead of 400x400
+])
+def test_naflex_center_crop_to_sequence_does_not_upscale(img_hw, max_seq_len, divisible, expected_hw):
+    transform = CenterCropToSequence(patch_size=16, max_seq_len=max_seq_len, divisible_by_patch=divisible)
+    img = torch.ones(3, *img_hw)
+    out = transform(img)
+    assert out.shape[-2:] == expected_hw
+    if img_hw == expected_hw:
+        assert torch.equal(out, img)
 
 
 @pytest.mark.parametrize('is_training', [False, True])
