@@ -596,15 +596,20 @@ def test_gcvit_batch_consistency():
 
 
 @pytest.mark.base
-@pytest.mark.parametrize('model_name', ['resnet18', 'resnet50d', 'convnext_atto'])
-def test_features_only_grad_checkpointing_backward(model_name):
+@pytest.mark.parametrize('model_name,model_kwargs', [
+    ('resnet18', {}),
+    ('resnet50d', {}),
+    ('convnext_atto', {}),
+    ('vit_tiny_patch16_224', {'img_size': 64}),
+])
+def test_features_only_grad_checkpointing_backward(model_name, model_kwargs):
     # backbones built with features_only=True are trained with gradient checkpointing in detection/segmentation
     # pipelines; backward must work and give the same gradients as without checkpointing
     x = torch.randn(2, 3, 64, 64)
     grads = []
     for grad_checkpointing in (False, True):
         torch.manual_seed(0)
-        model = create_model(model_name, pretrained=False, features_only=True).train()
+        model = create_model(model_name, pretrained=False, features_only=True, **model_kwargs).train()
         model.set_grad_checkpointing(grad_checkpointing)
         sum(f.pow(2).mean() for f in model(x)).backward()
         grads.append([p.grad for p in model.parameters() if p.grad is not None])
