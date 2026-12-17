@@ -559,6 +559,10 @@ if 'GITHUB_ACTIONS' not in os.environ:
         create_model(model_name, pretrained=True, in_chans=1, num_classes=5)
         create_model(model_name, pretrained=True, in_chans=1, num_classes=0)
 
+    def test_vitamin_base_clip_pretrained():
+        model = create_model('vitamin_base_224.datacomp1b_clip', pretrained=True)
+        assert model.head.out_features == 512
+
     @pytest.mark.timeout(240)
     @pytest.mark.parametrize('model_name', list_models(pretrained=True, exclude_filters=NON_STD_FILTERS))
     @pytest.mark.parametrize('batch_size', [1])
