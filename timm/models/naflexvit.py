@@ -158,7 +158,7 @@ class NaFlexVitCfg:
     # Layer implementations
     norm_layer: Optional[str] = None  # Normalization layer for transformer blocks
     act_layer: Optional[str] = None  # Activation layer for MLP blocks
-    block_fn: Optional[str] = None  # Transformer block implementation class name
+    block_fn: Optional[Callable] = None  # ViT block constructor accepting attn_layer
     mlp_layer: Optional[str] = None  # MLP implementation class name
     attn_layer: Optional[Union[str, Callable]] = None  # Attention layer impl (None/'flex', 'legacy'/'attn', 'diff')
 
@@ -381,22 +381,18 @@ def get_block_fn(
         )
     else:
         # Standard ViT block
-        block_fn = cfg.block_fn or Block
         block_kwargs = {}
         if cfg.scale_mlp_norm or cfg.scale_attn_inner_norm:
             # param names differ between EVA vs non-EVA block types
             block_kwargs['scale_mlp_norm'] = cfg.scale_mlp_norm
             block_kwargs['scale_attn_norm'] = cfg.scale_attn_inner_norm
-        if cfg.block_fn is None or cfg.attn_layer is not None:
-            block_kwargs['attn_layer'] = get_self_attn(
-                attn_type='standard',
-                attn_layer=cfg.attn_layer,
-                attn_backend=attn_backend,
-                use_flex=True,
-            )
-        if block_kwargs:
-            block_fn = partial(block_fn, **block_kwargs)
-        return block_fn
+        attn_layer = get_self_attn(
+            attn_type=cfg.attn_type,
+            attn_layer=cfg.attn_layer,
+            attn_backend=attn_backend,
+            use_flex=True,
+        )
+        return partial(cfg.block_fn or Block, attn_layer=attn_layer, **block_kwargs)
 
 
 @register_notrace_module
@@ -1771,7 +1767,7 @@ class NaFlexVit(nn.Module):
             )
             return x, block_mask, rope_embeds, None
         if self.attn_backend == 'varlen' and _varlen_supported(x):
-            valid = patch_valid.bool()
+            valid = patch_valid
             if self.num_prefix_tokens:
                 valid = torch.cat([valid.new_ones(valid.shape[0], self.num_prefix_tokens), valid], dim=1)
             varlen_meta = build_varlen_meta(valid)

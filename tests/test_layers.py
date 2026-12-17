@@ -605,6 +605,8 @@ def test_attention_flex_factory_and_validation():
     q = torch.randn(1, 4, 8, 16)
     with pytest.raises(ValueError, match='fused attention backend'):
         dispatch_attention('eager', q, q, q)
+    with pytest.raises(ValueError, match='eva2'):
+        get_self_attn('eva2', use_flex=True)
     m_drop = AttentionFlex(64, num_heads=4, attn_drop=0.1)
     with pytest.raises(ValueError):
         m_drop.attn_backend = 'unknown'
@@ -662,6 +664,11 @@ def test_attention_flex_structured_mask_validation():
             mv(xc, attn_mask=bmask)
         with pytest.raises(AssertionError, match='is_causal'):
             mf(xc, attn_mask=bmask, is_causal=True)
+        mf.set_attn_backend('eager')
+        with pytest.raises(TypeError, match='VarlenMeta'):
+            mf(xc, attn_mask=meta)
+        with pytest.raises(TypeError, match='BlockMask'):
+            mf(xc, attn_mask=bmask, is_causal=True)
 
 
 @pytest.mark.parametrize('symmetric', [False, True])
@@ -699,7 +706,8 @@ def test_varlen_meta_pack_unpack():
 
     valid = torch.tensor([[True, False, True], [True, False, False]])
     x = torch.arange(12).reshape(2, 3, 2)
-    meta = build_varlen_meta(valid)
+    meta = build_varlen_meta(valid.int() * 2)
+    assert meta.cu_seqlens.tolist() == [0, 2, 3]
     packed = pack_tokens(x, meta)
     torch.testing.assert_close(packed, x[valid].unsqueeze(0))
     torch.testing.assert_close(unpack_tokens(packed, meta), x.masked_fill(~valid.unsqueeze(-1), 0))
