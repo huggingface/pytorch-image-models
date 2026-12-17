@@ -344,7 +344,7 @@ default_cfgs = generate_default_cfgs({
     'vitamin_base_224.datacomp1b_clip_ltt': _cfg(
         hf_hub_id='jienengchen/ViTamin-B-LTT', num_classes=768),
     'vitamin_base_224.datacomp1b_clip': _cfg(
-        hf_hub_id='jienengchen/ViTamin-B', num_classes=768),
+        hf_hub_id='jienengchen/ViTamin-B', num_classes=512),
     'vitamin_large_224.datacomp1b_clip': _cfg(
         hf_hub_id='jienengchen/ViTamin-L-224px', num_classes=768),
     'vitamin_large_256.datacomp1b_clip': _cfg(
