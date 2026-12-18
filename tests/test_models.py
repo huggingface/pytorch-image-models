@@ -3092,7 +3092,7 @@ def test_mim_patch_mask(model_name, kwargs):
 def test_mim_attention_flex_causal(name: str) -> None:
     """Causal attention and explicit masks use the selected sequence, including the prefix."""
     side = 56 if name.startswith('eva') else 64
-    model = create_model(name, depth=2, img_size=side, attn_backend='sdpa', mask_token=True)
+    model = create_model(name, depth=2, img_size=side, attn_backend='auto', mask_token=True)
     images = torch.randn(2, 3, side, side)
     keep = torch.tensor([[0, 7, 2, 8], [1, 2, 5, 4]])
     mask = torch.zeros(2, 16, dtype=torch.bool)
@@ -3430,9 +3430,14 @@ def _naflex_mim_batch(num_valid=(40, 25, 10), grid=(5, 8), patch_dim=16 * 16 * 3
 
 @pytest.mark.base
 @pytest.mark.skipif(not has_fx_feature_extraction, reason='Requires torchvision FX feature extraction')
-@pytest.mark.parametrize('backend', ['sdpa', 'flex', 'varlen'])
+@pytest.mark.parametrize('backend', ['auto', 'flex', 'varlen'])
 def test_naflexvit_mim_fx_padding(backend: str) -> None:
     """An optional FX mask placeholder must not suppress the selected patches' validity mask."""
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    if (backend == 'flex' and not has_flex) or (backend == 'varlen' and not has_varlen):
+        pytest.skip(f'torch {backend} attention not available')
+
     torch.manual_seed(42)
     model = create_model(
         'naflexvit_base_patch16_map', mask_token=True, init_values=1., attn_backend=backend, **_NAFLEX_MIM_KWARGS,

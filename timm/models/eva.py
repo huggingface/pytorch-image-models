@@ -140,7 +140,9 @@ from ._registry import generate_default_cfgs, register_model
 
 __all__ = ['Eva']
 
-# FX leaf called by name from this module, torch.fx.wrap on the definition only covers its own module
+# torch.fx.wrap on the definition only covers calls in the defining module.
+torch.fx.wrap('maybe_add_mask')
+torch.fx.wrap('resolve_self_attn_mask')
 torch.fx.wrap('apply_patch_mask')
 torch.fx.wrap('_check_patch_selection')
 torch.fx.wrap('_select_rope_tokens')
