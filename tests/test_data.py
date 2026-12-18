@@ -151,6 +151,27 @@ def test_naflex_random_erasing_on_cpu(spatial_mode):
     assert (patches == 0).any()
 
 
+def test_naflex_random_erasing_patch_mode_clamps_min_erase():
+    # count * min_area > 1.0 used to leave min_erase > max_erase and raise ValueError in random.randint
+    erase = PatchRandomErasing(
+        erase_prob=1., spatial_mode='patch', min_count=4, max_count=4, min_area=0.3, max_area=0.5)
+    coords = torch.cartesian_prod(torch.arange(4), torch.arange(4)).unsqueeze(0)
+    patches = erase(torch.ones(1, 16, 4, 3), coords)
+    assert torch.equal(patches, torch.zeros_like(patches))
+
+
+def test_naflex_random_erasing_get_values_explicit_zero_and_tensor():
+    erase = PatchRandomErasing(erase_prob=1., mode='const', value=1.0)
+    device = torch.device('cpu')
+
+    zero_vals = erase._get_values((4, 3), dtype=torch.float32, device=device, value=0.0)
+    assert torch.equal(zero_vals, torch.zeros(1, 3))
+
+    rgb = torch.tensor([0.1, 0.2, 0.3])
+    tensor_vals = erase._get_values((4, 3), dtype=torch.float32, device=device, value=rgb)
+    assert torch.allclose(tensor_vals, rgb.unsqueeze(0))
+
+
 def test_naflex_eval_patchify_can_preserve_spatial_patch_dimensions():
     common_kwargs = dict(
         input_size=(3, 16, 16),

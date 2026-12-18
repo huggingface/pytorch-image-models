@@ -107,11 +107,11 @@ class PatchRandomErasing:
         else:
             shape = (1, 1, shape[-1]) if len(shape) == 3 else (1, shape[-1])
             if self.erase_mode == 'const' or value is not None:
-                erase_value = value or self.const_value
+                erase_value = self.const_value if value is None else value
                 if isinstance(erase_value, (int, float)):
                     values = torch.full(shape, erase_value, dtype=dtype, device=device)
                 else:
-                    erase_value = torch.tensor(erase_value, dtype=dtype, device=device)
+                    erase_value = torch.as_tensor(erase_value, dtype=dtype, device=device)
                     values = torch.expand_copy(erase_value, shape)
             else:
                 values = torch.empty(shape, dtype=dtype, device=device).normal_()
@@ -190,7 +190,7 @@ class PatchRandomErasing:
         count = random.randint(self.min_count, self.max_count)
         # Determine how many valid patches to erase from RE min/max count and area args
         max_erase = min(num_valid, max(1, int(num_valid * count * self.max_area)))
-        min_erase = max(1, int(num_valid * count * self.min_area))
+        min_erase = min(max_erase, max(1, int(num_valid * count * self.min_area)))
         num_erase = random.randint(min_erase, max_erase)
 
         # Randomly select valid patches to erase
