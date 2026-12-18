@@ -851,7 +851,7 @@ def test_model_forward_intermediates(model_name, batch_size):
 
 
 @pytest.mark.features
-@pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small'])
+@pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small', 'eva02_tiny_patch14_224'])
 def test_pruned_features_torchscript(model_name: str) -> None:
     model = create_model(
         model_name, img_size=64, features_only=True, feature_cls='getter', out_indices=(0,),
@@ -1179,18 +1179,6 @@ def test_prune_to_stem_feature(model_name: str) -> None:
         expected = model.forward_intermediates(x, indices=[0], intermediates_only=True)[0]
         model.prune_intermediate_layers([0])
         torch.testing.assert_close(model.forward_features(x), expected, rtol=0, atol=0)
-
-
-@pytest.mark.features
-@pytest.mark.parametrize('patch_drop_rate', [0., 0.5])
-def test_eva_patch_dropout_features_torchscript(patch_drop_rate: float) -> None:
-    model = create_model(
-        'eva02_tiny_patch14_224', features_only=True, out_indices=(0,), depth=1, img_size=56,
-        patch_drop_rate=patch_drop_rate,
-    ).eval()
-    x = torch.randn(1, 3, 56, 56)
-    with torch.no_grad():
-        torch.testing.assert_close(torch.jit.script(model)(x), model(x))
 
 
 @pytest.mark.features
