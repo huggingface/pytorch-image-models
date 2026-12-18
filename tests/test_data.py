@@ -230,6 +230,32 @@ def test_create_naflex_loader_grayscale(tmp_path, is_training, patchify_channels
     assert targets.tolist() == [0]
 
 
+@pytest.mark.parametrize('is_training', [False, True])
+@pytest.mark.parametrize('device', ['cpu', torch.device('cpu')], ids=['string', 'torch-device'])
+def test_create_loader_prefetcher_device(tmp_path, is_training, device):
+    class_dir = tmp_path / 'class'
+    class_dir.mkdir()
+    Image.new('RGB', (32, 32), (128, 128, 128)).save(class_dir / 'image.png')
+    dataset = create_dataset('', root=str(tmp_path))
+    loader = create_loader(
+        dataset,
+        input_size=(3, 32, 32),
+        batch_size=1,
+        is_training=is_training,
+        no_aug=True,
+        mean=(0.5, 0.5, 0.5),
+        std=(0.5, 0.5, 0.5),
+        num_workers=0,
+        device=device,
+        use_prefetcher=True,
+    )
+    images, targets = next(iter(loader))
+    assert images.device == torch.device('cpu')
+    assert images.shape == (1, 3, 32, 32)
+    torch.testing.assert_close(images, torch.full_like(images, (128 / 255 - 0.5) / 0.5))
+    assert targets.tolist() == [0]
+
+
 def test_create_loader_disables_persistent_workers_without_workers():
     dataset = torch.utils.data.TensorDataset(torch.zeros((4, 3, 8, 8)), torch.arange(4))
 
