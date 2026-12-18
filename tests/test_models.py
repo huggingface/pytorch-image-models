@@ -20,6 +20,7 @@ import fnmatch
 import inspect
 from contextlib import nullcontext
 from functools import partial
+from typing import Optional
 
 _IS_MAC = platform.system() == 'Darwin'
 _HAS_DEVICE_CONTEXT = hasattr(torch.device, '__enter__')
@@ -856,7 +857,9 @@ def test_model_forward_intermediates(model_name, batch_size):
 
 @_requires_torchscript
 @pytest.mark.features
-@pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small', 'eva02_tiny_patch14_224'])
+@pytest.mark.parametrize('model_name', [
+    'convit_tiny', 'volo_d1_224', 'twins_svt_small', 'eva02_tiny_patch14_224', 'vit_tiny_patch16_224',
+])
 def test_pruned_features_torchscript(model_name: str) -> None:
     model = create_model(
         model_name, img_size=64, features_only=True, feature_cls='getter', out_indices=(0,),
@@ -3039,3 +3042,612 @@ def test_attention_bias_cache_apply_preserves_recurse_argument():
     assert not attention.attention_bias_cache
     assert attention.attention_biases.dtype == torch.float64
     assert attention.qkv.weight.dtype == torch.float32
+
+
+_MIM_MASK_MODELS = [
+    ('vit_tiny_patch16_224', dict(depth=2, img_size=64)),
+    ('vit_small_patch16_224', dict(
+        embed_dim=64, num_heads=2, depth=2, img_size=64, reg_tokens=2, no_embed_class=True, dynamic_img_size=True)),
+    ('eva02_tiny_patch14_224', dict(depth=2, img_size=56)),
+    ('vit_small_patch16_rope_mixed_224', dict(embed_dim=64, num_heads=2, depth=2, img_size=64)),
+    ('beit_base_patch16_224', dict(embed_dim=64, num_heads=2, depth=2, img_size=64)),
+    ('beit_base_patch16_224', dict(embed_dim=64, num_heads=2, depth=2, img_size=64, use_abs_pos_emb=True)),
+]
+_MIM_KEEP_MODELS = [(m, kw) for m, kw in _MIM_MASK_MODELS if not m.startswith('beit')]
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', _MIM_MASK_MODELS)
+def test_mim_patch_mask(model_name, kwargs):
+    model = create_model(model_name, mask_token=True, **kwargs).eval()
+    with torch.no_grad():
+        model.mask_token.normal_()
+    B, (H, W) = 2, model.patch_embed.grid_size
+    x = torch.randn(B, 3, *model.patch_embed.img_size)
+    with torch.no_grad():
+        ref = model.forward_features(x)
+        torch.testing.assert_close(model.forward_features(x, patch_mask=torch.zeros(B, H * W, dtype=torch.bool)), ref)
+
+        # a fully masked input no longer depends on the image
+        full = torch.ones(B, H, W, dtype=torch.bool)
+        out_full = model.forward_features(x, patch_mask=full)
+        torch.testing.assert_close(model.forward_features(torch.randn_like(x), patch_mask=full), out_full)
+        if model.pos_embed is not None:
+            # mask tokens are inserted before the abs pos embed, so they still differ by position
+            assert not torch.allclose(out_full[:, -1], out_full[:, -2])
+
+        mask = torch.rand(B, H * W) < 0.5
+        out = model.forward_features(x, patch_mask=mask)
+        assert not torch.allclose(out, ref)
+        torch.testing.assert_close(model(x, patch_mask=mask), model.forward_head(out))
+        final, _ = model.forward_intermediates(x, indices=1, output_fmt='NLC', patch_mask=mask)
+        torch.testing.assert_close(final, out)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('name', ['vit_tiny_patch16_224', 'deit_tiny_distilled_patch16_224', 'eva02_tiny_patch14_224'])
+def test_mim_attention_flex_causal(name: str) -> None:
+    """Causal attention and explicit masks use the selected sequence, including the prefix."""
+    side = 56 if name.startswith('eva') else 64
+    model = create_model(name, depth=2, img_size=side, attn_backend='auto', mask_token=True)
+    images = torch.randn(2, 3, side, side)
+    keep = torch.tensor([[0, 7, 2, 8], [1, 2, 5, 4]])
+    mask = torch.zeros(2, 16, dtype=torch.bool)
+    mask.scatter_(1, keep[:, :1], True)
+    size = model.num_prefix_tokens + keep.shape[1]
+    causal = torch.full((size, size), float('-inf')).triu_(1)
+    with torch.no_grad():
+        expected = model.forward_features(images, attn_mask=causal, keep_indices=keep, patch_mask=mask)
+    actual = model.forward_features(images, is_causal=True, keep_indices=keep, patch_mask=mask)
+    torch.testing.assert_close(actual, expected)
+    actual[:, -1, 0].sum().backward()
+    grad = model.mask_token.grad
+    assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', _MIM_KEEP_MODELS)
+def test_mim_keep_indices(model_name, kwargs):
+    model = create_model(model_name, **kwargs).eval()
+    B, (H, W), npt = 2, model.patch_embed.grid_size, model.num_prefix_tokens
+    N = H * W
+    x = torch.randn(B, 3, *model.patch_embed.img_size)
+    with torch.no_grad():
+        ref = model.forward_features(x)
+        torch.testing.assert_close(model.forward_features(x, keep_indices=torch.arange(N).expand(B, -1)), ref)
+
+        keep = torch.rand(B, N).argsort(dim=-1)[:, :N // 2]
+        out = model.forward_features(x, keep_indices=keep)
+        assert out.shape == (B, npt + N // 2, model.embed_dim)
+        torch.testing.assert_close(model(x, keep_indices=keep), model.forward_head(out))
+        final, _ = model.forward_intermediates(x, indices=1, output_fmt='NLC', keep_indices=keep)
+        torch.testing.assert_close(final, out)
+
+        # equivalent to a full length forward w/ the dropped tokens excluded as attention keys, this checks
+        # that position embeddings (abs and rope) are gathered with the kept tokens
+        key_keep = torch.zeros(B, npt + N, dtype=torch.bool)
+        key_keep[:, :npt] = True
+        key_keep.scatter_(1, keep + npt, True)
+        attn_mask = torch.zeros(B, 1, npt + N, npt + N).masked_fill(~key_keep[:, None, None, :], float('-inf'))
+        full = model.forward_features(x, attn_mask=attn_mask)
+        kept = full[:, npt:].gather(1, keep[..., None].expand(-1, -1, full.shape[-1]))
+        expected = torch.cat([full[:, :npt], kept], 1)
+        torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', [_MIM_MASK_MODELS[i] for i in (0, 2, 4)] + [
+    ('eva02_tiny_patch14_224', dict(depth=2, img_size=56, global_pool=pool)) for pool in ('token', '')
+])
+def test_mim_mask_token_checkpoint_filter(model_name, kwargs):
+    import importlib
+    plain = create_model(model_name, **kwargs)
+    masked = create_model(model_name, mask_token=True, **kwargs)
+    with torch.no_grad():
+        masked.mask_token.normal_()
+    filter_fn = importlib.import_module(type(plain).__module__).checkpoint_filter_fn
+
+    # pretrained weights w/o a mask token load strictly into a model w/ one
+    target = create_model(model_name, mask_token=True, **kwargs)
+    target.load_state_dict(filter_fn(plain.state_dict(), target))
+    # mask token is kept when the model has one, and discarded when it doesn't
+    target.load_state_dict(filter_fn(masked.state_dict(), target))
+    torch.testing.assert_close(target.mask_token, masked.mask_token)
+    plain.load_state_dict(filter_fn(masked.state_dict(), plain))
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('prefix', ('', 'visual.', 'visual.trunk.'))
+@pytest.mark.parametrize('pool', ['avg', 'token'])
+@pytest.mark.parametrize('prediction_head', [False, True])
+def test_eva_mim_pretrained_checkpoint_filter(prefix: str, pool: str, prediction_head: bool) -> None:
+    from timm.models.eva import checkpoint_filter_fn
+
+    model = create_model(
+        'eva02_tiny_patch14_224', depth=1, img_size=56, num_classes=0, global_pool=pool, mask_token=True,
+    )
+    expected = model.state_dict()
+    # Pretraining normalizes tokens before the optional prediction head.
+    state_dict = {k.replace('fc_norm.', 'norm.'): v for k, v in expected.items()}
+    if prediction_head:
+        state_dict['lm_head.weight'] = torch.randn(32, model.num_features)
+        state_dict['lm_head.bias'] = torch.randn(32)
+    state_dict = {'module': {prefix + k: v for k, v in state_dict.items()}}
+
+    filtered = checkpoint_filter_fn(state_dict, model)
+    model.load_state_dict(filtered)
+    torch.testing.assert_close(filtered, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('prefix', ('', 'visual.'))
+@pytest.mark.parametrize('mask_token', (False, True))
+def test_eva_pe_checkpoint_filter_mask_token(prefix: str, mask_token: bool) -> None:
+    from timm.models.eva import checkpoint_filter_fn
+
+    model = create_model(
+        'vit_pe_core_tiny_patch16_384', depth=1, embed_dim=64, num_heads=2, img_size=64,
+        num_classes=0, global_pool='token', mask_token=mask_token,
+    )
+    if mask_token:
+        with torch.no_grad():
+            model.mask_token.normal_()
+    expected = model.state_dict()
+    # Reconstruct the original PE naming; pretrained PE checkpoints have no mask token.
+    swaps = (
+        ('patch_embed.proj.', 'conv1.'),
+        ('blocks.', 'transformer.resblocks.'),
+        ('norm_pre.', 'ln_pre.'),
+        ('norm1.', 'ln_1.'),
+        ('norm2.', 'ln_2.'),
+        ('norm.', 'ln_post.'),
+        ('attn.qkv.', 'attn.in_proj_'),
+        ('attn.proj.', 'attn.out_proj.'),
+        ('mlp.fc1.', 'mlp.c_fc.'),
+        ('mlp.fc2.', 'mlp.c_proj.'),
+    )
+    state_dict = {}
+    for k, v in expected.items():
+        if k == 'mask_token':
+            continue
+        if k == 'cls_token':
+            k, v = 'class_embedding', v.reshape(-1)
+        elif k == 'pos_embed':
+            k, v = 'positional_embedding', v.squeeze(0)
+        for src, dst in swaps:
+            k = k.replace(src, dst)
+        state_dict[prefix + k] = v
+
+    # PE conversion owns its keys. The generic EVA filter would discard this buffer.
+    state_dict[prefix + 'rope.cos'] = torch.randn(4)
+    filtered = checkpoint_filter_fn(state_dict, model)
+    torch.testing.assert_close(filtered.pop('rope.cos'), state_dict[prefix + 'rope.cos'])
+    model.load_state_dict(filtered)
+    torch.testing.assert_close(filtered, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', [_MIM_MASK_MODELS[i] for i in (0, 1, 2, 3)])
+def test_mim_patch_mask_with_patch_dropout(model_name, kwargs):
+    model = create_model(model_name, mask_token=True, patch_drop_rate=0.5, **kwargs).train()
+    B, (H, W), npt = 2, model.patch_embed.grid_size, model.num_prefix_tokens
+    N = H * W
+    x = torch.randn(B, 3, *model.patch_embed.img_size)
+    mask = torch.rand(B, N) < 0.5
+    with torch.no_grad():
+        # dropout indices can't be returned, outputs would silently misalign w/ the mask
+        with pytest.raises(ValueError, match='patch dropout'):
+            model.forward_features(x, patch_mask=mask)
+        with pytest.raises(ValueError, match='patch dropout'):
+            model.forward_intermediates(x, indices=1, output_fmt='NLC', patch_mask=mask)
+
+        # dict output returns the dropout keep_indices, matching a forward w/ those indices
+        out = model.forward_intermediates(x, indices=1, output_fmt='NLC', patch_mask=mask, output_dict=True)
+        keep = out['keep_indices']
+        assert keep.shape == (B, max(1, int(N * 0.5)))
+        assert out['image_features'].shape == (B, npt + keep.shape[1], model.embed_dim)
+        torch.testing.assert_close(out['image_features'], model.forward_features(x, patch_mask=mask, keep_indices=keep))
+        out_keep = model.forward_intermediates(x, indices=1, output_fmt='NLC', keep_indices=keep, output_dict=True)
+        torch.testing.assert_close(out_keep['keep_indices'], keep)
+
+        # no patch_mask, patch dropout as before
+        assert model.forward_features(x).shape[1] == npt + keep.shape[1]
+
+        model.eval()
+        out = model.forward_intermediates(x, indices=1, output_fmt='NLC', patch_mask=mask, output_dict=True)
+        assert 'keep_indices' not in out
+        torch.testing.assert_close(out['image_features'], model.forward_features(x, patch_mask=mask))
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('mask_token', (None, False, True))
+def test_vit_dinov2_original_checkpoint_filter(mask_token):
+    from timm.models.vision_transformer import checkpoint_filter_fn
+
+    kwargs = dict(depth=1, embed_dim=64, num_heads=2, img_size=28)
+    model = create_model('vit_small_patch14_reg4_dinov2', mask_token=bool(mask_token), **kwargs)
+    if mask_token is None:
+        # duck-typed models (e.g. timme encoders) may not define mask_token at all
+        del model.mask_token
+    expected = model.state_dict()
+
+    # original DINOv2 layout: (1, C) mask token, register_tokens, cls token position embedding
+    state_dict = dict(expected)
+    state_dict.pop('mask_token', None)
+    state_dict['mask_token'] = orig_mask_token = torch.randn(1, 64)
+    state_dict['register_tokens'] = state_dict.pop('reg_token')
+    state_dict['pos_embed'] = torch.cat([torch.zeros(1, 1, 64), state_dict['pos_embed']], dim=1)
+
+    filtered = checkpoint_filter_fn(state_dict, model)
+    model.load_state_dict(filtered)
+    if mask_token:
+        torch.testing.assert_close(model.mask_token, orig_mask_token.reshape(1, 1, 64))
+    else:
+        assert 'mask_token' not in filtered
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('enabled', [False, True])
+def test_mim_beit3_checkpoint_token(enabled: bool) -> None:
+    from timm.models.vision_transformer import checkpoint_filter_fn
+
+    model = create_model('vit_tiny_patch16_224', depth=1, img_size=64, mask_token=enabled)
+    token = torch.randn_like(model.cls_token)
+    filtered = checkpoint_filter_fn({'beit3.vision_embed.mask_token': token}, model)
+    torch.testing.assert_close(filtered, {'mask_token': token} if enabled else {})
+
+
+@pytest.mark.base
+def test_vit_native_mask_token_checkpoint_not_converted(monkeypatch):
+    import timm.models.vision_transformer as vit
+
+    def _fail(*args, **kwargs):
+        raise AssertionError('native timm checkpoint detected as original DINOv2')
+
+    monkeypatch.setattr(vit, '_convert_dinov2', _fail)
+    kwargs = dict(depth=1, embed_dim=64, num_heads=2, img_size=28)
+    masked = create_model('vit_small_patch14_reg4_dinov2', mask_token=True, **kwargs)
+    plain = create_model('vit_small_patch14_reg4_dinov2', **kwargs)
+    target = create_model('vit_small_patch14_reg4_dinov2', mask_token=True, **kwargs)
+    target.load_state_dict(vit.checkpoint_filter_fn(masked.state_dict(), target))
+    torch.testing.assert_close(target.mask_token, masked.mask_token)
+    plain.load_state_dict(vit.checkpoint_filter_fn(masked.state_dict(), plain))
+
+
+_MIM_FX_MODELS = [_MIM_MASK_MODELS[i] for i in (0, 2, 4)] + [
+    ('deit_tiny_distilled_patch16_224', dict(depth=2, img_size=64)),
+]
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', _MIM_FX_MODELS)
+def test_mim_fx_symbolic_trace(model_name, kwargs):
+    # plain torch.fx tracing (no timm leaf registry) makes every forward arg a placeholder, the optional mask args
+    # must be resolved at runtime by the FX leaves, not baked in at trace time
+    model = create_model(model_name, mask_token=True, **kwargs).eval()
+    with torch.no_grad():
+        model.mask_token.normal_()
+    gm = torch.fx.symbolic_trace(model)
+    B, (H, W) = 2, model.patch_embed.grid_size
+    x = torch.randn(B, 3, *model.patch_embed.img_size)
+    mask = torch.rand(B, H * W) < 0.5
+    with torch.no_grad():
+        torch.testing.assert_close(gm(x), model(x))
+        torch.testing.assert_close(gm(x, patch_mask=mask), model(x, patch_mask=mask))
+        if not model_name.startswith('beit'):
+            keep = torch.rand(B, H * W).argsort(dim=-1)[:, :H * W // 2]
+            torch.testing.assert_close(gm(x, keep_indices=keep), model(x, keep_indices=keep))
+            torch.testing.assert_close(
+                gm(x, patch_mask=mask, keep_indices=keep), model(x, patch_mask=mask, keep_indices=keep))
+
+
+class _NchwIntermediates(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x, keep_indices: Optional[torch.Tensor] = None):
+        return self.model.forward_intermediates(x, indices=1, intermediates_only=True, keep_indices=keep_indices)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', [_MIM_MASK_MODELS[i] for i in (0, 2, 3)] + [_MIM_FX_MODELS[-1]])
+def test_mim_fx_nchw_features(model_name, kwargs):
+    # NCHW intermediates must trace, the keep_indices check runs in an FX leaf at graph runtime
+    model = create_model(model_name, **kwargs).eval()
+    x = torch.randn(2, 3, *model.patch_embed.img_size)
+    features = create_model(model_name, features_only=True, out_indices=(0, 1), **kwargs).eval()
+    gm = torch.fx.symbolic_trace(features)
+    with torch.no_grad():
+        for a, b in zip(gm(x), features(x)):
+            torch.testing.assert_close(a, b)
+
+    gm = torch.fx.symbolic_trace(_NchwIntermediates(model))
+    with torch.no_grad():
+        torch.testing.assert_close(gm(x), model.forward_intermediates(x, indices=1, intermediates_only=True))
+        keep = torch.arange(4).expand(2, -1)
+        with pytest.raises(ValueError, match='require NLC output'):
+            gm(x, keep_indices=keep)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name,kwargs', [_MIM_MASK_MODELS[i] for i in (0, 2)])
+def test_patch_dropout_fx_train_samples_at_runtime(model_name, kwargs):
+    model = create_model(model_name, patch_drop_rate=0.5, **kwargs).train()
+    gm = torch.fx.symbolic_trace(model)
+    assert any(n.op == 'call_function' and n.target.__name__ == 'patch_dropout_forward' for n in gm.graph.nodes)
+    x = torch.randn(2, 3, *model.patch_embed.img_size)
+    with torch.no_grad():
+        torch.manual_seed(0)
+        out = gm(x)
+        torch.manual_seed(0)
+        torch.testing.assert_close(out, model(x))
+        torch.manual_seed(1)
+        assert not torch.allclose(out, gm(x))
+
+
+@pytest.mark.base
+def test_mim_eva_positional_attention() -> None:
+    model = create_model('eva02_tiny_patch14_224', depth=1, img_size=56).eval()
+    x = torch.randn(2, 3, 56, 56)
+    mask = torch.full((17, 17), float('-inf')).triu_(1)
+    with torch.no_grad():
+        positional = model.forward_intermediates(x, 1, False, False, False, 'NLC', False, mask, False)
+        expected = model.forward_intermediates(x, 1, output_fmt='NLC', attn_mask=mask)
+    torch.testing.assert_close(positional, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('drop_rate', (0., 0.5))
+def test_vit_patch_dropout_intermediate_hooks(drop_rate: float) -> None:
+    model = create_model('vit_tiny_patch16_224', depth=1, img_size=64, patch_drop_rate=drop_rate).train()
+    x = torch.randn(2, 3, 64, 64)
+    outputs = []
+    handle = model.patch_drop.register_forward_hook(lambda module, args, out: outputs.append(out))
+    with torch.no_grad():
+        model.forward_intermediates(x, indices=1, output_fmt='NLC')
+        out = model.forward_intermediates(x, indices=1, output_fmt='NLC', output_dict=True)
+    handle.remove()
+    assert len(outputs) == 2
+    assert all(t.shape == (2, 1 + int(16 * (1 - drop_rate)), model.embed_dim) for t in outputs)
+    assert ('keep_indices' in out) == (drop_rate > 0)
+
+
+_NAFLEX_MIM_KWARGS = dict(depth=2, embed_dim=64, num_heads=2)
+
+
+def _naflex_mim_batch(num_valid=(40, 25, 10), grid=(5, 8), patch_dim=16 * 16 * 3):
+    B, N = len(num_valid), grid[0] * grid[1]
+    valid = torch.arange(N)[None] < torch.tensor(num_valid)[:, None]
+    coord = torch.stack(torch.meshgrid(torch.arange(grid[0]), torch.arange(grid[1]), indexing='ij'), -1)
+    coord = coord.reshape(1, N, 2).expand(B, -1, -1).clone()
+    coord[~valid] = 0
+    return dict(patches=torch.randn(B, N, patch_dim), patch_coord=coord, patch_valid=valid)
+
+
+@pytest.mark.base
+@pytest.mark.skipif(not has_fx_feature_extraction, reason='Requires torchvision FX feature extraction')
+@pytest.mark.parametrize('backend', ['auto', 'flex', 'varlen'])
+def test_naflexvit_mim_fx_padding(backend: str) -> None:
+    """An optional FX mask placeholder must not suppress the selected patches' validity mask."""
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    if (backend == 'flex' and not has_flex) or (backend == 'varlen' and not has_varlen):
+        pytest.skip(f'torch {backend} attention not available')
+
+    torch.manual_seed(42)
+    model = create_model(
+        'naflexvit_base_patch16_map', mask_token=True, init_values=1., attn_backend=backend, **_NAFLEX_MIM_KWARGS,
+    ).eval()
+    tracer = NodePathTracer(
+        leaf_modules=get_notrace_modules(), autowrap_functions=get_notrace_functions(), param_shapes_constant=True,
+    )
+    traced = torch.fx.GraphModule(model, tracer.trace(model))
+    batch = _naflex_mim_batch()
+    patches = batch.pop('patches')
+    batch['keep_indices'] = torch.tensor([[0, 5, 20], [2, 3, -1], [7, -1, -1]])
+    batch['patch_mask'] = torch.rand_like(batch['patch_valid'], dtype=torch.float32) < 0.3
+    with torch.no_grad():
+        torch.testing.assert_close(traced(patches, **batch), model(patches, **batch))
+        n = model.num_prefix_tokens + batch['keep_indices'].shape[1]
+        mask = torch.zeros(n, n)
+        torch.testing.assert_close(traced(patches, **batch, attn_mask=mask), model(patches, **batch, attn_mask=mask))
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('rope_type', ['', 'axial', 'mixed'])
+def test_naflexvit_mim_patch_mask(rope_type):
+    model = create_model(
+        'naflexvit_base_patch16_gap', mask_token=True, rope_type=rope_type, **_NAFLEX_MIM_KWARGS).eval()
+    with torch.no_grad():
+        model.embeds.mask_token.normal_()
+    batch = _naflex_mim_batch()
+    valid = batch['patch_valid']
+    B, N = valid.shape
+
+    def feats(b, **kwargs):
+        return model.forward_features(b['patches'], b['patch_coord'], b['patch_valid'], **kwargs)['patches']
+
+    with torch.no_grad():
+        ref = feats(batch)
+        torch.testing.assert_close(feats(batch, patch_mask=torch.zeros(B, N, dtype=torch.bool)), ref)
+        # padding patches are never replaced
+        torch.testing.assert_close(feats(batch, patch_mask=~valid), ref)
+
+        mask = torch.rand(B, N) < 0.5
+        out = feats(batch, patch_mask=mask)
+        assert not torch.allclose(out, ref)
+        torch.testing.assert_close(model(dict(batch, patch_mask=mask)), model(batch, patch_mask=mask))
+
+        # fully masked valid patches no longer depend on the patch content
+        full = torch.ones(B, N, dtype=torch.bool)
+        other = dict(batch, patches=torch.randn_like(batch['patches']))
+        npt = model.num_prefix_tokens
+        torch.testing.assert_close(
+            feats(batch, patch_mask=full)[:, npt:][valid], feats(other, patch_mask=full)[:, npt:][valid])
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('rope_type', ['', 'axial', 'mixed'])
+def test_naflexvit_mim_ragged_keep_indices(rope_type):
+    from timm.layers import keep_indices_valid
+    model = create_model('naflexvit_base_patch16_gap', rope_type=rope_type, **_NAFLEX_MIM_KWARGS).eval()
+    batch = _naflex_mim_batch()
+    valid, coord = batch['patch_valid'], batch['patch_coord']
+    B, N = valid.shape
+    npt = model.num_prefix_tokens
+
+    def run(**kwargs):
+        return model.forward_intermediates(batch, indices=1, output_fmt='NLC', output_dict=True, **kwargs)
+
+    with torch.no_grad():
+        ref = run()
+        assert 'keep_indices' not in ref
+        identity = run(keep_indices=torch.arange(N).expand(B, -1))
+        torch.testing.assert_close(identity['image_features'], ref['image_features'])
+
+        # ragged keep sets, 8 / 6 / 3 valid patches per sample, -1 empty slots
+        keep_neg = torch.full((B, 8), -1, dtype=torch.long)
+        keep_neg[0] = torch.randperm(40)[:8]
+        keep_neg[1, :6] = torch.randperm(25)[:6]
+        keep_neg[2, :3] = torch.randperm(10)[:3]
+        # the same keep sets, empty slots pointing at padding instead
+        keep_pad = keep_neg.clone()
+        keep_pad[1, 6:] = torch.tensor([30, 31])
+        keep_pad[2, 3:] = torch.arange(20, 25)
+
+        out_neg, out_pad = run(keep_indices=keep_neg), run(keep_indices=keep_pad)
+        explicit = model.forward_intermediates(
+            batch['patches'], indices=1, output_fmt='NLC', output_dict=True,
+            patch_coord=coord, patch_valid=valid, keep_indices=keep_neg,
+        )
+        torch.testing.assert_close(explicit, out_neg)
+        kept_valid = keep_indices_valid(keep_neg, valid)
+        assert kept_valid.sum(1).tolist() == [8, 6, 3]
+        torch.testing.assert_close(out_neg['patch_valid'], kept_valid)
+        torch.testing.assert_close(out_pad['patch_valid'], kept_valid)
+        torch.testing.assert_close(out_neg['keep_indices'], keep_neg)
+        kept_coord = coord.gather(1, keep_neg.clamp(min=0)[..., None].expand(-1, -1, 2))
+        torch.testing.assert_close(out_neg['patch_coord'][kept_valid], kept_coord[kept_valid])
+        feat_neg, feat_pad = out_neg['image_features'][:, npt:], out_pad['image_features'][:, npt:]
+        torch.testing.assert_close(feat_neg[kept_valid], feat_pad[kept_valid])
+        torch.testing.assert_close(out_neg['image_features'][:, :npt], out_pad['image_features'][:, :npt])
+
+        # dict input key, and the classifier forward pools only the kept valid tokens
+        torch.testing.assert_close(model(dict(batch, keep_indices=keep_neg)), model(batch, keep_indices=keep_neg))
+        torch.testing.assert_close(model(batch, keep_indices=keep_neg), model(batch, keep_indices=keep_pad))
+
+
+@pytest.mark.base
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='structured attention requires CUDA')
+@pytest.mark.parametrize('backend', ['varlen', 'flex'])
+@pytest.mark.parametrize('rope_type', ['axial', 'mixed'])
+def test_naflexvit_mim_attn_backends(backend: str, rope_type: str) -> None:
+    """Build structured masks and pack RoPE after ragged patch selection."""
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    if not (has_varlen if backend == 'varlen' else has_flex):
+        pytest.skip(f'torch {backend} attention not available')
+    model = create_model(
+        'naflexvit_base_patch16_gap', mask_token=True, rope_type=rope_type, attn_backend='sdpa',
+        **_NAFLEX_MIM_KWARGS,
+    ).cuda().eval()
+    batch = {k: v.cuda() for k, v in _naflex_mim_batch().items()}
+    batch['patch_mask'] = torch.rand_like(batch['patch_valid'], dtype=torch.float32) < 0.5
+    batch['keep_indices'] = torch.tensor([[32, 4, 1, 20], [9, 4, -1, 0], [3, -1, 5, -1]], device='cuda')
+    with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=backend == 'varlen'):
+        ref = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True)
+        model.set_attn_backend(backend)
+        out = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True)
+        features = model.forward_features(**batch)
+    valid = ref['patch_valid']
+    torch.testing.assert_close(features['patch_valid'], valid)
+    torch.testing.assert_close(out['patch_coord'], ref['patch_coord'])
+    torch.testing.assert_close(out['image_features'], features['patches'])
+    atol = 5e-2 if backend == 'varlen' else 1e-4
+    for actual, expected in zip(out['image_intermediates'], ref['image_intermediates']):
+        torch.testing.assert_close(actual[valid], expected[valid], atol=atol, rtol=0)
+    prefix = valid.new_ones(valid.shape[0], model.num_prefix_tokens)
+    valid = torch.cat([prefix, valid], dim=1)
+    torch.testing.assert_close(features['patches'][valid], ref['image_features'][valid], atol=atol, rtol=0)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('rope_type', ['', 'axial', 'mixed'])
+def test_naflexvit_patch_dropout_and_explicit_sampling(rope_type):
+    from timm.layers import sample_keep_indices
+
+    model = create_model(
+        'naflexvit_base_patch16_gap', mask_token=True, patch_drop_rate=0.5, rope_type=rope_type,
+        **_NAFLEX_MIM_KWARGS,
+    ).train()
+    batch = _naflex_mim_batch()
+    valid = batch['patch_valid']
+    B, N = valid.shape
+    mask = torch.rand(B, N) < 0.4
+    with torch.no_grad():
+        with pytest.raises(ValueError, match='patch dropout'):
+            model.forward_features(batch['patches'], batch['patch_coord'], valid, patch_mask=mask)
+
+        out = model.forward_intermediates(batch, indices=1, output_fmt='NLC', output_dict=True, patch_mask=mask)
+        keep = out['keep_indices']
+        K = keep.shape[1]
+        assert K == N // 2
+        torch.testing.assert_close(out['patch_valid'], valid.gather(1, keep))
+
+        # A task can request a consistent fraction of valid patches per sample.
+        selected = sample_keep_indices(B, N, 0.5, patch_valid=valid)
+        subset = model.forward_features(**batch, keep_indices=selected, patch_mask=mask)
+        assert subset['patch_valid'].sum(1).tolist() == [max(1, v * K // N) for v in valid.sum(1).tolist()]
+
+        # the returned indices reproduce the dropout forward
+        again = model.forward_intermediates(
+            batch, indices=1, output_fmt='NLC', output_dict=True, patch_mask=mask, keep_indices=keep)
+        torch.testing.assert_close(again['image_features'], out['image_features'])
+        torch.testing.assert_close(again['patch_valid'], out['patch_valid'])
+
+        # standard (B, C, H, W) input, rectangular dropout
+        out = model.forward_intermediates(torch.randn(2, 3, 64, 64), output_fmt='NLC', output_dict=True)
+        assert out['keep_indices'].shape == (2, 8)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('mask_token', [False, True])
+def test_naflexvit_mask_token_checkpoint_filter(mask_token):
+    from timm.models.naflexvit import checkpoint_filter_fn
+    model = create_model('naflexvit_base_patch16_gap', mask_token=mask_token, **_NAFLEX_MIM_KWARGS)
+    token = torch.randn(1, 64)  # original DINOv2 layout
+    out = checkpoint_filter_fn({'mask_token': token}, model)
+    if mask_token:
+        torch.testing.assert_close(out['embeds.mask_token'], token.reshape(1, 1, 64))
+    else:
+        assert not out
+
+
+@pytest.mark.base
+def test_naflexvit_mask_token_pretrained_transitions(tmp_path):
+    # through the pretrained factory path: plain <-> masked native checkpoints, and original ViT layout keys
+    kwargs = dict(_NAFLEX_MIM_KWARGS)
+    plain = create_model('naflexvit_base_patch16_gap', **kwargs)
+    masked = create_model('naflexvit_base_patch16_gap', mask_token=True, **kwargs)
+    with torch.no_grad():
+        masked.embeds.mask_token.normal_()
+    torch.save(plain.state_dict(), tmp_path / 'plain.pth')
+    torch.save(masked.state_dict(), tmp_path / 'masked.pth')
+
+    def _load(file, **load_kwargs):
+        return create_model(
+            'naflexvit_base_patch16_gap',
+            pretrained=True,
+            pretrained_cfg_overlay=dict(file=str(tmp_path / file)),
+            **kwargs,
+            **load_kwargs,
+        )
+
+    model = _load('plain.pth', mask_token=True)
+    assert torch.count_nonzero(model.embeds.mask_token) == 0  # initial value kept
+    model = _load('masked.pth', mask_token=True)
+    torch.testing.assert_close(model.embeds.mask_token, masked.embeds.mask_token)
+    model = _load('masked.pth')
+    assert model.embeds.mask_token is None
+    torch.testing.assert_close(model.embeds.proj.weight, masked.embeds.proj.weight)

@@ -504,7 +504,7 @@ def test_export_does_not_inherit_training_regularization(tmp_path, vit):
         elif isinstance(module, (DropPath, DropBlock2d)):
             assert module.drop_prob == 0
     if vit:
-        assert isinstance(restored.patch_drop, torch.nn.Identity)
+        assert restored.patch_drop.prob == 0
     else:
         assert restored.drop_rate == 0
 

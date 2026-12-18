@@ -100,6 +100,7 @@ from timm.layers import (
     DropPath,
     calculate_drop_path_rates,
     PatchDropout,
+    apply_patch_mask,
     trunc_normal_,
     lecun_normal_,
     resample_patch_embed,
@@ -113,10 +114,11 @@ from timm.layers import (
     LayerType,
     LayerScale,
 )
+from timm.layers.patch_dropout import _check_patch_selection
 from ._input import get_pretrained_grid_size, update_model_args, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
-from ._helpers import _load_npz_checkpoint
+from ._helpers import _filter_mask_token, _load_npz_checkpoint
 from ._manipulate import named_apply, checkpoint, checkpoint_seq, adapt_input_conv
 from ._registry import generate_default_cfgs, register_model, register_model_deprecations
 
@@ -124,6 +126,10 @@ __all__ = ['VisionTransformer']  # model_registry will add each entrypoint fn to
 
 
 _logger = logging.getLogger(__name__)
+
+# FX leaf called by name from this module, torch.fx.wrap on the definition only covers its own module
+torch.fx.wrap('apply_patch_mask')
+torch.fx.wrap('_check_patch_selection')
 
 
 class Block(nn.Module):
@@ -768,6 +774,8 @@ class VisionTransformer(nn.Module):
             attn_backend: Optional[str] = None,
             device=None,
             dtype=None,
+            *,
+            mask_token: bool = False,
     ) -> None:
         """
         Args:
@@ -785,6 +793,7 @@ class VisionTransformer(nn.Module):
             class_token: Use class token.
             no_embed_class: Don't include position embeddings for class (or reg) tokens.
             reg_tokens: Number of register tokens.
+            mask_token: Add a learnable mask token for masked image modelling (see `patch_mask` in forward_features).
             pre_norm: Enable norm after embeddings, before transformer blocks (standard in CLIP ViT).
             final_norm: Enable norm after transformer blocks, before head (standard in most ViT).
             fc_norm: Move final norm after pool (instead of before), if None, enabled when global_pool == 'avg'.
@@ -849,19 +858,15 @@ class VisionTransformer(nn.Module):
 
         self.cls_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd)) if class_token else None
         self.reg_token = nn.Parameter(torch.empty(1, reg_tokens, embed_dim, **dd)) if reg_tokens else None
+        self.mask_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd)) if mask_token else None
         embed_len = num_patches if no_embed_class else num_patches + self.num_prefix_tokens
         if not pos_embed or pos_embed == 'none':
             self.pos_embed = None
         else:
             self.pos_embed = nn.Parameter(torch.empty(1, embed_len, embed_dim, **dd))
         self.pos_drop = nn.Dropout(p=pos_drop_rate)
-        if patch_drop_rate > 0:
-            self.patch_drop = PatchDropout(
-                patch_drop_rate,
-                num_prefix_tokens=self.num_prefix_tokens,
-            )
-        else:
-            self.patch_drop = nn.Identity()
+        # always created (prob=0 when disabled), also applies caller keep_indices
+        self.patch_drop = PatchDropout(patch_drop_rate, num_prefix_tokens=self.num_prefix_tokens)
         self.norm_pre = norm_layer(embed_dim, **dd) if pre_norm else nn.Identity()
 
         if attn_backend is not None:
@@ -955,6 +960,8 @@ class VisionTransformer(nn.Module):
             nn.init.normal_(self.cls_token, std=1e-6)
         if self.reg_token is not None:
             nn.init.normal_(self.reg_token, std=1e-6)
+        if self.mask_token is not None:
+            nn.init.zeros_(self.mask_token)
 
         named_apply(get_init_weights_vit(mode, head_bias, needs_reset=needs_reset), self)
 
@@ -982,7 +989,7 @@ class VisionTransformer(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
         """Set of parameters that should not use weight decay."""
-        return {'pos_embed', 'cls_token', 'reg_token', 'dist_token'}
+        return {'pos_embed', 'cls_token', 'reg_token', 'dist_token', 'mask_token'}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Union[str, List]]:
@@ -995,7 +1002,7 @@ class VisionTransformer(nn.Module):
             Dictionary mapping group names to regex patterns.
         """
         return dict(
-            stem=r'^cls_token|reg_token|pos_embed|patch_embed|norm_pre',  # stem and embed
+            stem=r'^cls_token|reg_token|mask_token|pos_embed|patch_embed|norm_pre',  # stem and embed
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))]
         )
 
@@ -1126,6 +1133,8 @@ class VisionTransformer(nn.Module):
             output_dict: bool = False,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """ Forward features that returns intermediates.
 
@@ -1138,24 +1147,33 @@ class VisionTransformer(nn.Module):
             output_fmt: Shape of intermediate feature outputs
             intermediates_only: Only return intermediate features
             output_dict: Return outputs as a dictionary with 'image_features' and 'image_intermediates' keys
-            attn_mask: Optional attention mask for masked attention (e.g., for NaFlex)
+            attn_mask: Optional attention mask for masked attention (e.g., for NaFlex), sized for the kept
+                sequence if keep_indices is used
             is_causal: If True, use causal (autoregressive) masking in attention
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
+                With random patch dropout, use output_fmt='NLC' and output_dict=True to recover indices.
+            keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens, others are dropped
         Returns:
             A tuple with (final_features, intermediates), a list of intermediate features, or a dictionary containing
-            'image_features' and 'image_intermediates' (and optionally 'image_intermediates_prefix')
+            'image_features' and 'image_intermediates' (and optionally 'image_intermediates_prefix'). The
+            dictionary includes 'keep_indices' (B, K) when tokens were selected by keep_indices or patch dropout.
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        if reshape and self.patch_drop.training and getattr(self.patch_drop, 'prob', 0.) > 0:
-            raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
         intermediates = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
 
         # forward pass
         B, _, height, width = x.shape
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = self._pos_embed(x)
-        x = self.patch_drop(x)
+        drop_active = self.patch_drop.training and self.patch_drop.prob > 0
+        keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active, output_dict, reshape)
+        if output_dict and drop_active:
+            # Resolve once for the metadata while keeping the module's tensor output for hooks.
+            keep_indices = self.patch_drop.resolve_keep_indices(x, keep_indices)
+        x = self.patch_drop(x, keep_indices=keep_indices)
         x = self.norm_pre(x)
 
         if torch.jit.is_scripting() or not stop_early:  # can't slice blocks in torchscript
@@ -1188,11 +1206,13 @@ class VisionTransformer(nn.Module):
 
         # For dictionary output, handle prefix tokens separately
         if output_dict:
-            result_dict = {}
+            result_dict: Dict[str, Any] = {}
             # Intermediates are always included
             result_dict['image_intermediates'] = intermediates
             if prefix_tokens is not None and return_prefix_tokens:
                 result_dict['image_intermediates_prefix'] = prefix_tokens
+            if keep_indices is not None:
+                result_dict['keep_indices'] = keep_indices
 
             # Only include features if not intermediates_only
             if not intermediates_only:
@@ -1275,11 +1295,28 @@ class VisionTransformer(nn.Module):
             x: torch.Tensor,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Forward pass through feature layers (embeddings, transformer blocks, post-transformer norm)."""
+        """Forward pass through feature layers (embeddings, transformer blocks, post-transformer norm).
+
+        Args:
+            x: Input image tensor
+            attn_mask: Optional attention mask for masked attention, sized for the kept sequence if keep_indices
+                is used
+            is_causal: If True, use causal (autoregressive) masking in attention
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token
+                before the position embedding is added (BEiT, SimMIM, iBOT, DINOv2 style). Raises with active
+                patch dropout, see forward_intermediates(..., output_fmt='NLC', output_dict=True).
+            keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens, others are dropped
+                after the position embedding is added (MAE style). Overrides patch dropout.
+        """
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = self._pos_embed(x)
-        x = self.patch_drop(x)
+        if self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
+        x = self.patch_drop(x, keep_indices=keep_indices)
         x = self.norm_pre(x)
 
         if attn_mask is not None or is_causal:
@@ -1338,8 +1375,24 @@ class VisionTransformer(nn.Module):
             x: torch.Tensor,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        x = self.forward_features(x, attn_mask=attn_mask, is_causal=is_causal)
+        """Forward pass through feature extraction and the head.
+
+        Args:
+            x: Input image tensor.
+            attn_mask: Optional attention mask for masked attention.
+            is_causal: If True, use causal (autoregressive) masking in attention.
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
+            keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens. Overrides patch dropout.
+
+        Returns:
+            Output tensor.
+        """
+        x = self.forward_features(
+            x, attn_mask=attn_mask, is_causal=is_causal, patch_mask=patch_mask, keep_indices=keep_indices,
+        )
         x = self.forward_head(x)
         return x
 
@@ -1776,7 +1829,6 @@ def _convert_dinov2(
 ) -> Dict[str, torch.Tensor]:
     import re
     out_dict = {}
-    state_dict.pop("mask_token", None)
     if 'register_tokens' in state_dict:
         # convert dinov2 w/ registers to no_embed_class timm model (neither cls or reg tokens overlap pos embed)
         out_dict['reg_token'] = state_dict.pop('register_tokens')
@@ -1819,13 +1871,12 @@ def _convert_beit3(state_dict: dict, model):
     state_dict = state_dict.get("model", state_dict)  # unwrap if needed
 
     # Prune unused
-    for k in ("beit3.text_embed.weight", "beit3.vision_embed.mask_token"):
-        state_dict.pop(k, None)
+    state_dict.pop("beit3.text_embed.weight", None)
 
     # Key renaming rules
     rules = [
         (r"beit3\.", ""),
-        (r"vision_embed\.cls_token", "cls_token"),
+        (r"vision_embed\.(cls_token|mask_token)", r"\1"),
         (r"vision_embed\.",          "patch_embed."),
         (r"embed_positions\.",       "pos_embed."),
         (r"encoder\.", ""),
@@ -1940,7 +1991,8 @@ def checkpoint_filter_fn(
         state_dict = _convert_openai_clip(state_dict, model)
     elif 'module.visual.class_embedding' in state_dict:
         state_dict = _convert_openai_clip(state_dict, model, prefix='module.visual.')
-    elif "mask_token" in state_dict:
+    elif "mask_token" in state_dict and state_dict["mask_token"].ndim == 2:
+        # original DINOv2 checkpoint, (1, C) mask token. Native timm models w/ mask_token=True store (1, 1, C).
         state_dict = _convert_dinov2(state_dict, model)
     elif "vision_encoder.mask_token" in state_dict:
         # TIPSv2 multimodal checkpoint, vision encoder is DINOv2-style under a 'vision_encoder.' prefix
@@ -2016,6 +2068,8 @@ def checkpoint_filter_fn(
             # NOTE representation layer removed as not used in latest 21k/1k pretrained weights
             continue
         out_dict[k] = v
+
+    _filter_mask_token(out_dict, getattr(model, 'mask_token', None))
     return out_dict
 
 
