@@ -1312,7 +1312,8 @@ def main():
     if args.distributed:
         if utils.is_primary(args):
             _logger.info("Preparing task for distributed training")
-        task.prepare_distributed(device_ids=[device], broadcast_buffers=not args.no_ddp_bb)
+        ddp_kwargs = dict(broadcast_buffers=False) if args.no_ddp_bb else {}
+        task.prepare_distributed(device_ids=[device], **ddp_kwargs)
         model = task.get_trainable_module()
 
     # setup checkpoint saver and eval metric tracking
