@@ -635,7 +635,8 @@ def main():
     if args.distributed:
         if utils.is_primary(args):
             _logger.info("Using native Torch DistributedDataParallel.")
-        model = NativeDDP(model, device_ids=[device], broadcast_buffers=not args.no_ddp_bb)
+        ddp_kwargs = dict(broadcast_buffers=False) if args.no_ddp_bb else {}
+        model = NativeDDP(model, device_ids=[device], **ddp_kwargs)
         # NOTE: EMA model does not need to be wrapped by DDP
 
     if args.torchcompile:
