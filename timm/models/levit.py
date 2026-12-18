@@ -23,6 +23,7 @@ Modifications and additions for timm hacked together by / Copyright 2021, Ross W
 # Modified from
 # https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/vision_transformer.py
 # Copyright 2020 Ross Wightman, Apache-2.0 License
+import math
 from collections import OrderedDict
 from functools import partial
 from typing import Dict, List, Optional, Tuple, Type, Union
@@ -31,9 +32,13 @@ import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_STD, IMAGENET_DEFAULT_MEAN
-from timm.layers import to_ntuple, to_2tuple, get_act_layer, DropPath, trunc_normal_, ndgrid, get_device_dtype
+from timm.layers import (
+    to_ntuple, to_2tuple, get_act_layer, DropPath, trunc_normal_, ndgrid, get_device_dtype,
+    resize_rel_pos_bias_table_levit,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import get_pretrained_input_size
 from ._manipulate import checkpoint, checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -938,12 +943,51 @@ class LevitDistilled(Levit):
             return (x + x_dist) / 2
 
 
+def _attention_grids(model: Levit, img_size: Tuple[int, int]) -> Dict[str, Tuple[int, int]]:
+    """Map each attention module name to the (H, W) grid its bias table covers for an input of img_size."""
+    stride = model.feature_info[0]['reduction']
+    grid = tuple(s // stride for s in img_size)
+    grids = {}
+    for i, stage in enumerate(model.stages):
+        if isinstance(stage.downsample, LevitDownsample):
+            grids[f'stages.{i}.downsample.attn_downsample'] = grid
+            grid = tuple((g - 1) // 2 + 1 for g in grid)
+        for j in range(len(stage.blocks)):
+            grids[f'stages.{i}.blocks.{j}.attn'] = grid
+    return grids
+
+
 def checkpoint_filter_fn(state_dict, model):
     if 'model' in state_dict:
         state_dict = state_dict['model']
 
     # filter out attn biases, should not have been persistent
     state_dict = {k: v for k, v in state_dict.items() if 'attention_bias_idxs' not in k}
+
+    # Resample the attention biases when loading at a different img_size than the checkpoint. Each table holds one
+    # bias per absolute (dy, dx) offset in its stage grid, so it is resized as a 2D grid like TinyViT / EfficientViT.
+    source_grids = _attention_grids(model, get_pretrained_input_size(model))
+    for name, old_grid in source_grids.items():
+        key = f'{name}.attention_biases'
+        if key not in state_dict:
+            continue
+        v = state_dict[key]
+        new_grid = tuple(model.get_submodule(name).resolution)
+        if math.prod(old_grid) != v.shape[1]:
+            # the checkpoint size metadata doesn't describe this table (e.g. a custom fine-tune at another size),
+            # load a table that already fits the model as is, otherwise assume a square grid
+            side = math.isqrt(v.shape[1])
+            if v.shape[1] != math.prod(new_grid) and side * side == v.shape[1]:
+                old_grid = (side, side)
+            else:
+                old_grid = new_grid
+        if old_grid != new_grid:
+            state_dict[key] = resize_rel_pos_bias_table_levit(
+                v.T,
+                (math.prod(new_grid), v.shape[0]),
+                old_grid_size=old_grid,
+                new_grid_size=new_grid,
+            ).T.contiguous()
 
     # NOTE: old weight conversion code, disabled
     # D = model.state_dict()
