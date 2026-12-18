@@ -1709,6 +1709,7 @@ class NaFlexVit(nn.Module):
         keep_indices: Optional[torch.Tensor] = None
         if self.training and self.patch_drop is not None:
             x, keep_indices = self.patch_drop(x)
+        if keep_indices is not None:
             # keep_indices excludes prefix tokens, can use directly on patch_valid & rope embeds
             if patch_valid is not None:
                 patch_valid = patch_valid.gather(1, keep_indices)
@@ -1871,8 +1872,9 @@ class NaFlexVit(nn.Module):
 
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        if reshape and self.patch_drop is not None and self.patch_drop.training and self.patch_drop.prob > 0:
-            raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
+        drop_active = (
+            self.training and self.patch_drop is not None and self.patch_drop.training and self.patch_drop.prob > 0
+        )
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, dict):
             # Dictionary input from the NaFlex collator. Per-sample grids are variable
@@ -1887,7 +1889,7 @@ class NaFlexVit(nn.Module):
             attn_mask = x.get('attn_mask', attn_mask)
             patches = x['patches']
             H = W = None
-            if not output_dict and self.training and self.patch_drop is not None:
+            if not output_dict and drop_active:
                 # patch dropout gathers the token sequence, so the caller's input patch_valid no
                 # longer aligns with the returned tokens -- the gathered mask is only surfaced in
                 # dict output mode. Tuple mode is fine at eval / without patch dropout.
@@ -1895,6 +1897,8 @@ class NaFlexVit(nn.Module):
                     'NaFlex forward_intermediates with active patch dropout requires '
                     'output_dict=True to return the gathered patch_valid.')
         else:
+            if reshape and drop_active:
+                raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
             patches = x
             height, width = x.shape[-2:]
             H, W = self.embeds.dynamic_feat_size((height, width))
