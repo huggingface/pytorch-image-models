@@ -1146,6 +1146,8 @@ class VisionTransformer(nn.Module):
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
+        if reshape and self.patch_drop.training and getattr(self.patch_drop, 'prob', 0.) > 0:
+            raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
         intermediates = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
 
