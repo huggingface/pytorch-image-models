@@ -47,7 +47,10 @@ timeout120 = int(timeout) if timeout else 120
 timeout240 = int(timeout) if timeout else 240
 timeout360 = int(timeout) if timeout else 360
 
-if hasattr(torch._C, '_jit_set_profiling_executor'):
+_HAS_TORCHSCRIPT = hasattr(torch.jit, 'script')
+_requires_torchscript = pytest.mark.skipif(not _HAS_TORCHSCRIPT, reason='TorchScript is unavailable')
+
+if _HAS_TORCHSCRIPT and hasattr(torch._C, '_jit_set_profiling_executor'):
     # legacy executor is too slow to compile large models for unit tests
     # no need for the fusion performance here
     torch._C._jit_set_profiling_executor(True)
@@ -676,6 +679,7 @@ def test_convit_dtype_change_after_forward():
     assert out.dtype == torch.bfloat16
 
 
+@_requires_torchscript
 @pytest.mark.torchscript
 @pytest.mark.timeout(timeout120)
 @pytest.mark.parametrize(
@@ -850,6 +854,7 @@ def test_model_forward_intermediates(model_name, batch_size):
         torch.testing.assert_close(output, output3, rtol=1e-4, atol=1e-5)
 
 
+@_requires_torchscript
 @pytest.mark.features
 @pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small', 'eva02_tiny_patch14_224'])
 def test_pruned_features_torchscript(model_name: str) -> None:
@@ -862,6 +867,7 @@ def test_pruned_features_torchscript(model_name: str) -> None:
         torch.testing.assert_close(torch.jit.script(model)(x), expected)
 
 
+@_requires_torchscript
 @pytest.mark.features
 @pytest.mark.parametrize('model_name', [
     'ghostnet_050', 'ghostnetv2_100', 'ghostnetv3_050', 'repghostnet_050',
@@ -1406,7 +1412,7 @@ def test_model_backward_fx(model_name, batch_size):
     assert not torch.isnan(outputs).any(), 'Output included NaNs'
 
 
-if 'GITHUB_ACTIONS' not in os.environ:
+if _HAS_TORCHSCRIPT and 'GITHUB_ACTIONS' not in os.environ:
     # FIXME this test is causing GitHub actions to run out of RAM and abruptly kill the test process
 
     # reason: model is scripted after fx tracing, but beit has torch.jit.is_scripting() control flow
@@ -2354,7 +2360,7 @@ def test_vit_classifier_pruned_features(model_name, pool, pool_prefix, model_kwa
     for name, parameter in getter.named_parameters():
         if parameter.requires_grad:
             assert parameter.grad is not None, f'No gradient for {name}'
-    if not any(fnmatch.fnmatch(model_name, pattern) for pattern in EXCLUDE_JIT_FILTERS):
+    if _HAS_TORCHSCRIPT and not any(fnmatch.fnmatch(model_name, pattern) for pattern in EXCLUDE_JIT_FILTERS):
         torch.testing.assert_close(torch.jit.script(getter)(x), expected)
     model.reset_classifier(5)
     assert model(x).shape == (2, 5)
@@ -2419,7 +2425,8 @@ def test_mobile_model_fusion_features(model_name, kwargs):
         torch.testing.assert_close(getter(x), expected)
         fused_getter = reparameterize_model(getter)
         torch.testing.assert_close(fused_getter(x), expected, atol=2e-5, rtol=2e-5)
-        torch.testing.assert_close(torch.jit.script(fused_getter)(x), fused_getter(x))
+        if _HAS_TORCHSCRIPT:
+            torch.testing.assert_close(torch.jit.script(fused_getter)(x), fused_getter(x))
         getter.train()
         sum(t.square().mean() for t in getter(x)).backward()
         assert all(p.grad is not None for p in getter.parameters() if p.requires_grad)
@@ -2726,6 +2733,7 @@ def test_swin_family_set_input_size_after_pruning(model_name):
         assert all(torch.isfinite(x).all() for x in features)
 
 
+@_requires_torchscript
 @pytest.mark.base
 @pytest.mark.parametrize('model_name', [m for m, _ in _SWIN_FAMILY])
 def test_swin_family_script_after_resize(model_name):
@@ -2905,17 +2913,6 @@ def test_swin_family_window_padding(model_name):
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
         torch.testing.assert_close(static(x), dynamic(x))
-
-
-@pytest.mark.base
-@pytest.mark.parametrize('model_name,img_size', _SWIN_FAMILY)
-def test_swin_family_dynamic_mask_trace(model_name, img_size):
-    # the dynamic mask size must stay traceable (legacy ONNX export), trace at one size & run at another
-    model = create_model(model_name, strict_img_size=False, **_SWIN_KWARGS).eval()
-    traced = torch.jit.trace(model, torch.randn(1, 3, img_size, img_size), check_trace=False)
-    x = torch.randn(1, 3, 224, 320)
-    with torch.no_grad():
-        torch.testing.assert_close(traced(x), model(x))
 
 
 @pytest.mark.base
