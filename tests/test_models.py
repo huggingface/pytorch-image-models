@@ -1182,6 +1182,27 @@ def test_prune_to_stem_feature(model_name: str) -> None:
 
 
 @pytest.mark.features
+@pytest.mark.parametrize('model_name,patch_size', [
+    ('vit_tiny_patch16_224', 16),
+    ('eva02_tiny_patch14_224', 14),
+    ('naflexvit_base_patch16_gap', 16),
+])
+def test_patch_dropout_intermediates_require_nlc(model_name: str, patch_size: int) -> None:
+    size = 4 * patch_size
+    model = create_model(model_name, img_size=size, depth=1, embed_dim=64, num_heads=2, patch_drop_rate=0.5)
+    x = torch.randn(2, 3, size, size)
+    with torch.no_grad():
+        model.train()
+        with pytest.raises(ValueError, match='NLC'):
+            model.forward_intermediates(x, indices=1, output_fmt='NCHW')
+        _, taps = model.forward_intermediates(x, indices=1, output_fmt='NLC')
+        assert taps[0].shape == (2, 8, 64)
+        model.eval()
+        _, taps = model.forward_intermediates(x, indices=1, output_fmt='NCHW')
+        assert taps[0].shape == (2, 64, 4, 4)
+
+
+@pytest.mark.features
 @pytest.mark.parametrize('model_name,model_kwargs', [
     ('twins_svt_small', dict(embed_dims=(16, 32, 64, 128), num_heads=(1, 1, 1, 1), depths=(1, 1, 1, 1))),
     ('swin_tiny_patch4_window7_224', dict(embed_dim=16, depths=(1, 1, 1, 1), num_heads=(1, 1, 1, 1))),

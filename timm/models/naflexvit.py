@@ -1871,6 +1871,8 @@ class NaFlexVit(nn.Module):
 
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
+        if reshape and self.patch_drop is not None and self.patch_drop.training and self.patch_drop.prob > 0:
+            raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, dict):
             # Dictionary input from the NaFlex collator. Per-sample grids are variable
