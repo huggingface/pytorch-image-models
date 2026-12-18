@@ -2031,13 +2031,13 @@ def test_efficientvim_branch_features(model_name):
 
 @pytest.mark.base
 @pytest.mark.parametrize('model_name', ['levit_128s', 'tiny_vit_5m_224', 'efficientvit_m0', 'repvit_m0_9'])
-def test_reparameterize_model_device_dtype(model_name):
+def test_reparameterize_model_dtype(model_name: str) -> None:
     from timm.utils import reparameterize_model
 
-    # fused layers must stay on the device and in the dtype of the layers they replace
-    model = create_model(model_name).eval().to(device=torch_device, dtype=torch.float64)
+    # Keep this on CPU since some accelerators lack float64 support.
+    model = create_model(model_name).eval().double()
     fused = reparameterize_model(model)
-    x = torch.randn(1, 3, 224, 224, device=torch_device, dtype=torch.float64)
+    x = torch.randn(1, 3, 224, 224, dtype=torch.float64)
     with torch.no_grad():
         torch.testing.assert_close(fused(x), model(x))
 
