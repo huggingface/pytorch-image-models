@@ -1182,6 +1182,18 @@ def test_prune_to_stem_feature(model_name: str) -> None:
 
 
 @pytest.mark.features
+@pytest.mark.parametrize('patch_drop_rate', [0., 0.5])
+def test_eva_patch_dropout_features_torchscript(patch_drop_rate: float) -> None:
+    model = create_model(
+        'eva02_tiny_patch14_224', features_only=True, out_indices=(0,), depth=1, img_size=56,
+        patch_drop_rate=patch_drop_rate,
+    ).eval()
+    x = torch.randn(1, 3, 56, 56)
+    with torch.no_grad():
+        torch.testing.assert_close(torch.jit.script(model)(x), model(x))
+
+
+@pytest.mark.features
 @pytest.mark.parametrize('model_name,patch_size', [
     ('vit_tiny_patch16_224', 16),
     ('eva02_tiny_patch14_224', 14),
@@ -1936,8 +1948,19 @@ def test_naflexvit_forward_intermediates_dict_input():
     model_pd = create_model(
         'naflexvit_base_patch16_gap', embed_dim=64, depth=2, num_heads=2, patch_drop_rate=0.25)
     model_pd.train()
+    with pytest.raises(ValueError, match='Per-sample grids vary'):
+        model_pd.forward_intermediates(batch, output_fmt='NCHW')
     with pytest.raises(ValueError, match='patch dropout'):
         model_pd.forward_intermediates(batch, output_fmt='NLC')
+
+    # Dropout needs both the parent and the module in training mode.
+    model_pd.patch_drop.eval()
+    _, inter = model_pd.forward_intermediates(batch, output_fmt='NLC')
+    assert inter[-1].shape == (2, n + pad, 64)
+    model_pd.eval()
+    model_pd.patch_drop.train()
+    _, inter = model_pd.forward_intermediates(torch.randn(2, 3, 64, 64), output_fmt='NCHW')
+    assert inter[-1].shape == (2, 64, 4, 4)
 
 
 @pytest.mark.base
