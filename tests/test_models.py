@@ -1872,6 +1872,16 @@ def test_naflexvit_direct_grid_sample_export(ar_preserving):
 
 
 @pytest.mark.base
+def test_deit_distilled_patch_dropout_keeps_dist_token() -> None:
+    model = create_model('deit_tiny_distilled_patch16_224', depth=1, img_size=64, patch_drop_rate=0.5).train()
+    with torch.no_grad():
+        tokens = model._pos_embed(model.patch_embed(torch.randn(2, 3, 64, 64)))
+        out = model.patch_drop(tokens)
+    assert out.shape[1] == 2 + 8  # class and distillation tokens, half the 4x4 patch grid
+    torch.testing.assert_close(out[:, :2], tokens[:, :2])
+
+
+@pytest.mark.base
 def test_naflexvit_forward_intermediates_dict_input():
     """NaFlex (pre-patchified dict) inputs through forward_intermediates: NLC-only, final-feature
     parity with forward_features, patch_valid surfaced for downstream masking/scatter."""

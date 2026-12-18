@@ -17,7 +17,7 @@ import torch
 from torch import nn as nn
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import resample_abs_pos_embed, get_device_dtype
+from timm.layers import PatchDropout, resample_abs_pos_embed, get_device_dtype
 from timm.models.vision_transformer import VisionTransformer, trunc_normal_, checkpoint_filter_fn
 from ._builder import build_model_with_cfg
 from ._registry import generate_default_cfgs, register_model, register_model_deprecations
@@ -39,6 +39,9 @@ class VisionTransformerDistilled(VisionTransformer):
         dd = {'device': kwargs.get('device', None), 'dtype': kwargs.get('dtype', None)}
 
         self.num_prefix_tokens = 2
+        if isinstance(self.patch_drop, PatchDropout):
+            # The parent built patch dropout before the distillation token was added.
+            self.patch_drop.num_prefix_tokens = self.num_prefix_tokens
         self.dist_token = nn.Parameter(torch.empty(1, 1, self.embed_dim, **dd))
         self.pos_embed = nn.Parameter(
             torch.empty(1, self.patch_embed.num_patches + self.num_prefix_tokens, self.embed_dim, **dd))
