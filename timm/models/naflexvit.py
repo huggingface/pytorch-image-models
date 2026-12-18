@@ -1519,7 +1519,13 @@ class NaFlexVit(nn.Module):
         Returns:
             Set of parameter names to skip during weight decay
         """
-        skip_list = {'embeds.pos_embed', 'embeds.cls_token', 'embeds.reg_token'}
+        skip_list = {
+            'embeds.pos_embed',
+            'embeds.pos_embed_y',
+            'embeds.pos_embed_x',
+            'embeds.cls_token',
+            'embeds.reg_token',
+        }
         if self.rope and hasattr(self.rope, 'no_weight_decay'):
             skip_list.update(self.rope.no_weight_decay())
         return skip_list
