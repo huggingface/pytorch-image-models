@@ -461,6 +461,14 @@ class EdgeNeXt(nn.Module):
         named_apply(partial(_init_weights, head_init_scale=head_init_scale), self)
 
     @torch.jit.ignore
+    def no_weight_decay(self):
+        nwd = set()
+        for name, module in self.named_modules():
+            if module is not self and hasattr(module, 'no_weight_decay'):
+                nwd.update(f'{name}.{p}' for p in module.no_weight_decay())
+        return nwd
+
+    @torch.jit.ignore
     def group_matcher(self, coarse=False):
         return dict(
             stem=r'^stem',

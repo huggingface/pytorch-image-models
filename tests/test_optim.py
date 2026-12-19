@@ -566,6 +566,45 @@ def test_param_groups_layer_decay_trunk_layer(model_name, param_name, expected_n
     assert layer_map[param_name] == layer_map[expected_name] < max(layer_map.values())
 
 
+@pytest.mark.parametrize('model_name,kwargs', [
+    ('xcit_nano_12_p16_224', dict(depth=2, cls_attn_layers=1)),
+    ('edgenext_xx_small', dict(depths=(1, 1, 1, 1), global_block_counts=(0, 1, 1, 1))),
+])
+def test_no_weight_decay_xca_temperature(model_name, kwargs):
+    from timm.models import create_model
+
+    model = create_model(model_name, **kwargs)
+    temp_names = [name for name, _ in model.named_parameters() if name.endswith('.temperature')]
+    assert len(temp_names) > 0
+
+    no_weight_decay = model.no_weight_decay()
+    named_params = dict(model.named_parameters())
+
+    optimizer = create_optimizer_v2(model, 'adamw', lr=1e-3, weight_decay=0.05)
+    param_to_wd = {
+        id(param): group['weight_decay']
+        for group in optimizer.param_groups
+        for param in group['params']
+    }
+    for name in temp_names:
+        assert name in no_weight_decay
+        assert param_to_wd[id(named_params[name])] == 0., name
+
+    layer_groups = param_groups_layer_decay(
+        model,
+        weight_decay=0.05,
+        no_weight_decay_list=no_weight_decay,
+        layer_decay=0.75,
+    )
+    layer_param_to_wd = {
+        id(param): group['weight_decay']
+        for group in layer_groups
+        for param in group['params']
+    }
+    for name in temp_names:
+        assert layer_param_to_wd[id(named_params[name])] == 0., name
+
+
 def test_param_groups_weight_decay():
     model = torch.nn.Sequential(
         torch.nn.Linear(10, 5),

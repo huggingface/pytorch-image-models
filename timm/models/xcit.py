@@ -493,7 +493,11 @@ class Xcit(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self):
         # the positional encoding is a module (Fourier features + projection), exclude all of its params
-        return {'pos_embed.*', 'cls_token'}
+        nwd = {'pos_embed.*', 'cls_token'}
+        for name, module in self.named_modules():
+            if module is not self and hasattr(module, 'no_weight_decay'):
+                nwd.update(f'{name}.{p}' for p in module.no_weight_decay())
+        return nwd
 
     @torch.jit.ignore
     def group_matcher(self, coarse=False):
