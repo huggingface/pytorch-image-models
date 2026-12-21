@@ -28,7 +28,7 @@ except ImportError:
     from typing_extensions import Literal
 
 from timm import __version__
-from ._helpers import _torch_load, load_state_dict
+from ._helpers import _save_safetensors, _torch_load, load_state_dict
 from ._input import _get_global_pool, _validate_input_size, get_model_args, get_model_input_config
 from ._pretrained import filter_pretrained_cfg
 
@@ -480,8 +480,7 @@ def save_for_hf(
     # Save model weights, either safely (using safetensors), or using legacy pytorch approach or both.
     tensors = model.state_dict()
     if safe_serialization is True or safe_serialization == "both":
-        assert _has_safetensors, "`pip install safetensors` to use .safetensors"
-        safetensors.torch.save_file(tensors, save_directory / HF_SAFE_WEIGHTS_NAME)
+        _save_safetensors(tensors, save_directory / HF_SAFE_WEIGHTS_NAME)
     if safe_serialization is False or safe_serialization == "both":
         torch.save(tensors, save_directory / HF_WEIGHTS_NAME)
 

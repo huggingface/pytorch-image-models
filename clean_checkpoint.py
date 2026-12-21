@@ -14,11 +14,7 @@ import hashlib
 import shutil
 import tempfile
 from timm.models import load_state_dict
-try:
-    import safetensors.torch
-    _has_safetensors = True
-except ImportError:
-    _has_safetensors = False
+from timm.models._helpers import _save_safetensors
 
 parser = argparse.ArgumentParser(description='PyTorch Checkpoint Cleaner')
 parser.add_argument('--checkpoint', default='', type=str, metavar='PATH',
@@ -85,8 +81,7 @@ def clean_checkpoint(
 
         temp_filename = '__' + checkpoint_base
         if safe_serialization:
-            assert _has_safetensors, "`pip install safetensors` to use .safetensors"
-            safetensors.torch.save_file(new_state_dict, temp_filename)
+            _save_safetensors(new_state_dict, temp_filename)
         else:
             torch.save(new_state_dict, temp_filename)
 
