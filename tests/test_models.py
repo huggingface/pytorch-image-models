@@ -765,6 +765,22 @@ def test_model_features_space2depth_reduction(model_name):
 
 @pytest.mark.features
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    'model_name',
+    ['mobilenetv3_small_100', 'mobilenetv4_conv_small', 'mobilenetv4_hybrid_medium', 'efficientnet_x_b3'],
+)
+def test_model_features_stem_expansion_location(model_name):
+    """Models extracting stage 0 from stem must include hook_type when feature_location='expansion'."""
+    model = create_model(model_name, pretrained=False, features_only=True, feature_location='expansion')
+    model.eval()
+    outputs = model(torch.randn((1, 3, 224, 224)))
+    assert len(outputs) == len(model.feature_info)
+    assert [o.shape[1] for o in outputs] == model.feature_info.channels()
+    assert [o.shape[-1] for o in outputs] == [224 // r for r in model.feature_info.reduction()]
+
+
+@pytest.mark.features
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize('model_name', ['convnext_atto', 'inception_next_atto'])
 @pytest.mark.parametrize('output_stride', [8, 16])
 def test_model_features_output_stride(model_name, output_stride):
