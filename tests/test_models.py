@@ -2309,6 +2309,39 @@ _VIT_ENCODER_CASES = [
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('model_name, pool, model_kwargs', [(m, p, kw) for m, p, _, kw in _VIT_ENCODER_CASES])
+def test_vit_encoder_attn_backend(model_name: str, pool: str, model_kwargs: dict) -> None:
+    from timm.layers import AttentionFlex, AttentionRope, set_attn_backend
+    from timm.layers.attention_flex import has_flex, has_sdpa
+
+    kwargs = dict(embed_dim=32, depth=2, num_heads=4, patch_size=16, **model_kwargs)
+    ref = create_model(model_name + '_enc', **kwargs).eval()
+    model = create_model(model_name, encoder_pool=pool, attn_backend='eager', **kwargs).eval()
+    model.encoder.load_state_dict(ref.state_dict())
+    if model_name.startswith('gemma4'):
+        x = _naflex_attn_backend_inputs(grid=(4, 6), num_pad=(0, 12))
+    else:
+        x = torch.randn(2, 3, 96, 96)
+        assert isinstance(ref.blocks[0].attn, AttentionRope)
+        assert isinstance(model.encoder.blocks[0].attn, AttentionFlex)
+    ref.set_attn_backend('eager')
+    with torch.no_grad():
+        expected = ref(x)
+        assert all(b.attn.attn_backend == 'eager' for b in model.encoder.blocks)
+        torch.testing.assert_close(model.forward_features(x), expected)
+        for backend, available in [('sdpa', has_sdpa), ('flex', has_flex)]:
+            if available:
+                set_attn_backend(model, backend)
+                assert all(b.attn.attn_backend == backend for b in model.encoder.blocks)
+                torch.testing.assert_close(model.forward_features(x), expected, atol=2e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match='varlen'):
+        model.set_attn_backend('varlen')
+    with pytest.raises(ValueError, match='varlen'):
+        create_model(model_name + '_enc', attn_backend='varlen', **kwargs)
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name, pool, pool_prefix, model_kwargs', _VIT_ENCODER_CASES)
 @pytest.mark.parametrize('use_pool', [False, True])
 def test_vit_classifier_checkpoint(model_name, pool, pool_prefix, model_kwargs, use_pool):

@@ -40,14 +40,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from timm.layers import (
-    AttentionRope,
     DropPath,
     GluMlp,
     PatchEmbed,
     RmsNormFp32,
     RotaryEmbeddingCat,
+    apply_attn_backend,
     calculate_drop_path_rates,
+    create_self_attn,
     get_device_dtype,
+    resolve_attn_backend,
     trunc_normal_,
 )
 from ._builder import build_model_with_cfg, resolve_pretrained_cfg
@@ -76,12 +78,17 @@ class DeepseekVitBlock(nn.Module):
             norm_layer: Callable = RmsNormFp32,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
         self.norm1 = norm_layer(dim, **dd)
-        self.attn = AttentionRope(
-            dim,
+        self.attn = create_self_attn(
+            attn_type='rope',
+            dim=dim,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             num_heads=num_heads,
             qkv_bias=True,
             qkv_fused=True,
@@ -195,6 +202,8 @@ class DeepseekVitEncoder(nn.Module):
             dynamic_img_pad: bool = False,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         """
         Args:
@@ -216,6 +225,8 @@ class DeepseekVitEncoder(nn.Module):
             attn_drop_rate: Attention dropout.
             drop_path_rate: Stochastic depth rate.
             dynamic_img_pad: Zero-pad the bottom/right image edges to a multiple of the patch size.
+            attn_layer: Attention implementation override ('flex', 'legacy', or a callable).
+            attn_backend: 'auto', 'eager', 'sdpa', or 'flex' (uses SDPA for dense inputs).
         """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -258,6 +269,8 @@ class DeepseekVitEncoder(nn.Module):
             **dd,
         )
 
+        if attn_backend is not None:
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
         dpr = calculate_drop_path_rates(drop_path_rate, depth)
         self.blocks = nn.ModuleList([
             DeepseekVitBlock(
@@ -266,6 +279,8 @@ class DeepseekVitEncoder(nn.Module):
                 mlp_ratio=mlp_ratio,
                 proj_drop=proj_drop_rate,
                 attn_drop=attn_drop_rate,
+                attn_layer=attn_layer,
+                attn_backend=attn_backend,
                 drop_path=dpr[i],
                 norm_layer=norm_layer,
                 **dd,
@@ -311,6 +326,12 @@ class DeepseekVitEncoder(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
         return set()
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch block attention backends. Dense inputs use SDPA for the flex backend."""
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        apply_attn_backend(self.blocks.modules(), backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
@@ -458,6 +479,8 @@ class DeepseekVitClassifier(nn.Module):
             dynamic_img_pad: bool = False,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -482,6 +505,8 @@ class DeepseekVitClassifier(nn.Module):
             norm_eps=norm_eps,
             proj_drop_rate=proj_drop_rate,
             attn_drop_rate=attn_drop_rate,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             drop_path_rate=drop_path_rate,
             dynamic_img_pad=dynamic_img_pad,
             **dd,
@@ -516,6 +541,11 @@ class DeepseekVitClassifier(nn.Module):
             stem=r'^encoder\.(?:patch_embed|rope)',
             blocks=[(r'^encoder\.blocks\.(\d+)', None), (r'^encoder\.(?:norm|aligner)|^norm|^head', (99999,))],
         )
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch the vision encoder's attention backend."""
+        self.encoder.set_attn_backend(backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:

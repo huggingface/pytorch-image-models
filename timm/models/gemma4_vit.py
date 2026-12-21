@@ -22,13 +22,16 @@ import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import (
-    RmsNorm,
     DropPath,
+    RmsNorm,
+    apply_attn_backend,
+    calculate_drop_path_rates,
+    dispatch_attention,
+    get_device_dtype,
+    is_scriptable,
+    resolve_attn_backend,
     to_2tuple,
     trunc_normal_tf_,
-    use_fused_attn,
-    get_device_dtype,
-    calculate_drop_path_rates,
 )
 
 from ._builder import build_model_with_cfg
@@ -368,8 +371,6 @@ class Gemma4Attention(nn.Module):
     - Attention scale = 1.0 (since QK are normalized)
     """
 
-    fused_attn: torch.jit.Final[bool]
-
     def __init__(
             self,
             dim: int,
@@ -382,6 +383,7 @@ class Gemma4Attention(nn.Module):
             use_clipped_linears: bool = False,
             device=None,
             dtype=None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -389,7 +391,6 @@ class Gemma4Attention(nn.Module):
         self.head_dim = head_dim
         self.num_kv_heads = num_kv_heads or num_heads
         self.num_kv_groups = num_heads // self.num_kv_heads
-        self.fused_attn = use_fused_attn()
 
         self.q_proj = Gemma4ClippableLinear(dim, num_heads * head_dim, use_clipped=use_clipped_linears, **dd)
         self.k_proj = Gemma4ClippableLinear(dim, self.num_kv_heads * head_dim, use_clipped=use_clipped_linears, **dd)
@@ -403,6 +404,29 @@ class Gemma4Attention(nn.Module):
 
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj_drop = nn.Dropout(proj_drop)
+
+        self.set_attn_backend(attn_backend)
+
+    @property
+    def fused_attn(self) -> bool:
+        return self.attn_backend != 'eager'
+
+    @fused_attn.setter
+    def fused_attn(self, enabled: bool) -> None:
+        if not enabled:
+            self.attn_backend = 'eager'
+        elif self.attn_backend == 'eager':
+            self.attn_backend = 'sdpa'
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        if backend == 'flex':
+            if is_scriptable():
+                raise RuntimeError("attn_backend='flex' is not supported with TorchScript.")
+            if self.attn_drop.p > 0:
+                raise ValueError("attn_backend='flex' does not support attn_drop > 0.")
+        self.attn_backend = backend
 
     def forward(
             self,
@@ -437,14 +461,11 @@ class Gemma4Attention(nn.Module):
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
 
         if self.fused_attn:
-            x = F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_drop.p if self.training else 0.0,
-                scale=1.0,
-            )
+            dropout_p = self.attn_drop.p if self.training else 0.0
+            if torch.jit.is_scripting():
+                x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=1.0)
+            else:
+                x = dispatch_attention(self.attn_backend, q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=1.0)
         else:
             # Manual attention with scale=1.0
             attn = q @ k.transpose(-2, -1)
@@ -511,6 +532,7 @@ class Gemma4Block(nn.Module):
             use_clipped_linears: bool = False,
             device=None,
             dtype=None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -520,6 +542,7 @@ class Gemma4Block(nn.Module):
             num_heads=num_heads,
             head_dim=head_dim,
             num_kv_heads=num_kv_heads,
+            attn_backend=attn_backend,
             attn_drop=attn_drop,
             proj_drop=proj_drop,
             norm_eps=norm_eps,
@@ -641,6 +664,9 @@ class Gemma4VitEncoder(nn.Module):
     The pure encoder from Google's Gemma 4 multimodal model. Custom ViT with 2D
     RoPE, gated MLP, QKV normalization, and 4-norm sandwich blocks.
 
+    ``attn_backend`` selects 'auto', 'eager', 'sdpa', or 'flex'. Dense inputs and
+    padded patch batches use SDPA when 'flex' is selected.
+
     When ``standardize=True`` (31B variant), ``std_bias/std_scale`` are applied
     after the soft-token pooler (original contract). Other pool modes don't apply it.
     Output shape depends on ``global_pool``:
@@ -678,6 +704,7 @@ class Gemma4VitEncoder(nn.Module):
             weight_init: str = '',
             device=None,
             dtype=None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -729,6 +756,7 @@ class Gemma4VitEncoder(nn.Module):
                 intermediate_size=intermediate_size,
                 norm_eps=norm_eps,
                 attn_drop=attn_drop_rate,
+                attn_backend=attn_backend,
                 proj_drop=proj_drop_rate,
                 drop_path=dpr[i],
                 act_layer=act_layer,
@@ -803,6 +831,12 @@ class Gemma4VitEncoder(nn.Module):
             stem=r'^patch_embed|^rotary_emb',
             blocks=[(r'^blocks\.(\d+)', None), (r'^pooler|^std_', (99999,))],
         )
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch block attention backends. Dense inputs use SDPA for the flex backend."""
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        apply_attn_backend(self.blocks.modules(), backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
@@ -1067,6 +1101,7 @@ class Gemma4VitClassifier(nn.Module):
             weight_init: str = '',
             device=None,
             dtype=None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -1101,6 +1136,7 @@ class Gemma4VitClassifier(nn.Module):
             use_clipped_linears=use_clipped_linears,
             proj_drop_rate=proj_drop_rate,
             attn_drop_rate=attn_drop_rate,
+            attn_backend=attn_backend,
             drop_path_rate=drop_path_rate,
             act_layer=act_layer,
             weight_init=weight_init,
@@ -1140,6 +1176,11 @@ class Gemma4VitClassifier(nn.Module):
             stem=r'^encoder\.patch_embed|^encoder\.rotary_emb',
             blocks=[(r'^encoder\.blocks\.(\d+)', None)],
         )
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch the vision encoder's attention backend."""
+        self.encoder.set_attn_backend(backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:

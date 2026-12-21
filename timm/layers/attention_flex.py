@@ -243,7 +243,7 @@ def _expand_kv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> Tuple[torch
     return k.repeat_interleave(groups, dim=1), v.repeat_interleave(groups, dim=1)
 
 
-def resolve_attn_backend(backend: Optional[str] = None) -> str:
+def resolve_attn_backend(backend: Optional[str] = None, *, allow_varlen: bool = True) -> str:
     """Resolve None / '' / 'auto' via global config and validate backend availability."""
     if not backend or backend == 'auto':
         return 'sdpa' if use_fused_attn() else 'eager'
@@ -251,6 +251,8 @@ def resolve_attn_backend(backend: Optional[str] = None) -> str:
         raise ValueError(f"Unknown attn_backend {backend!r}, expected one of {ATTN_BACKENDS} or 'auto'.")
     if backend == 'sdpa' and not has_sdpa:
         raise RuntimeError("attn_backend='sdpa' requires PyTorch >= 2.0 (F.scaled_dot_product_attention).")
+    if backend == 'varlen' and not allow_varlen:
+        raise ValueError("attn_backend='varlen' requires a model that packs variable-length sequences.")
     if backend == 'varlen' and not has_varlen:
         raise RuntimeError(
             "attn_backend='varlen' requires torch.nn.attention.varlen.varlen_attn with "
