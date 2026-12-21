@@ -41,9 +41,11 @@ from timm.layers import (
     LayerNorm,
     PatchEmbed,
     RotaryEmbeddingCat,
+    apply_attn_backend,
     calculate_drop_path_rates,
     get_device_dtype,
     register_notrace_function,
+    resolve_attn_backend,
     trunc_normal_,
 )
 from timm.layers.trace_utils import _assert
@@ -148,6 +150,8 @@ class Qwen3VitEncoder(nn.Module):
             drop_path_rate: float = 0.0,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ):
         """
         Args:
@@ -170,6 +174,8 @@ class Qwen3VitEncoder(nn.Module):
             proj_drop_rate: Dropout on attention / MLP projections.
             attn_drop_rate: Attention dropout.
             drop_path_rate: Stochastic depth rate.
+            attn_layer: Attention implementation override ('flex', 'legacy', or a callable).
+            attn_backend: 'auto', 'eager', 'sdpa', or 'flex' (uses SDPA for dense inputs).
         """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -213,6 +219,8 @@ class Qwen3VitEncoder(nn.Module):
             **dd,
         )
 
+        if attn_backend is not None:
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
         dpr = calculate_drop_path_rates(drop_path_rate, depth)
         self.blocks = nn.ModuleList([
             EvaBlock(
@@ -226,6 +234,8 @@ class Qwen3VitEncoder(nn.Module):
                 rotate_half=True,
                 proj_drop=proj_drop_rate,
                 attn_drop=attn_drop_rate,
+                attn_layer=attn_layer,
+                attn_backend=attn_backend,
                 drop_path=dpr[i],
                 act_layer=act_layer,
                 norm_layer=norm_layer,
@@ -273,6 +283,12 @@ class Qwen3VitEncoder(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
         return {'pos_embed'}
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch block attention backends. Dense inputs use SDPA for the flex backend."""
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        apply_attn_backend(self.blocks.modules(), backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
@@ -423,6 +439,8 @@ class Qwen3VitClassifier(nn.Module):
             drop_path_rate: float = 0.0,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -449,6 +467,8 @@ class Qwen3VitClassifier(nn.Module):
             act_layer=act_layer,
             proj_drop_rate=proj_drop_rate,
             attn_drop_rate=attn_drop_rate,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             drop_path_rate=drop_path_rate,
             **dd,
         )
@@ -481,6 +501,11 @@ class Qwen3VitClassifier(nn.Module):
             stem=r'^encoder\.(?:patch_embed|pos_embed|rope)',
             blocks=[(r'^encoder\.blocks\.(\d+)', None), (r'^encoder\.merger|^norm|^head', (99999,))],
         )
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch the vision encoder's attention backend."""
+        self.encoder.set_attn_backend(backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
