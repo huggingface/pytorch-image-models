@@ -5,9 +5,9 @@ and regenerate. -->
 
 **Category:** Encoder · **Code:**
 [`timm/models/qwen3_vit.py`](https://github.com/huggingface/pytorch-image-models/blob/main/timm/models/qwen3_vit.py) ·
-**Architectures:** 9 · **Pretrained weights:** 39 (0 with ImageNet-1k results)
+**Architectures:** 9 · **Pretrained weights:** 42 (0 with ImageNet-1k results)
 
-The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 multimodal models, a pre-norm ViT with a learned absolute
+The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 multimodal models, a pre-norm ViT with a learned absolute
 position grid combined with axial 2D RoPE. Classifier variants add pooling and a linear head, the `_enc` variants keep
 the native projector that maps the tokens to the language model width.
 
@@ -57,9 +57,9 @@ the same. See the [Model API](../model_api) page for details.
 | `qwen3_vit_306m` | `Qwen3VitClassifier` | 305.46 | - | 768 | 4 |
 | `qwen3_vit_306m_enc` | `Qwen3VitEncoder` | 330.63 | - | 768 | 4 |
 | `qwen3_vit_306m_merge` | `Qwen3VitClassifier` | 330.63 | - | 768 | 4 |
-| `qwen3_vit_416m` | `Qwen3VitClassifier` | 415.01 | - | 768 | 8 |
-| `qwen3_vit_416m_enc` | `Qwen3VitEncoder` | 459.85 | - | 768 | 8 |
-| `qwen3_vit_416m_merge` | `Qwen3VitClassifier` | 459.85 | - | 768 | 8 |
+| `qwen3_vit_416m` | `Qwen3VitClassifier` | 415.01 | - | 768 | 9 |
+| `qwen3_vit_416m_enc` | `Qwen3VitEncoder` | 459.85 | - | 768 | 9 |
+| `qwen3_vit_416m_merge` | `Qwen3VitClassifier` | 459.85 | - | 768 | 9 |
 
 GMACs and parameter counts are for the default input size and classifier of each architecture, from the [benchmark
 results](https://github.com/huggingface/pytorch-image-models/tree/main/results).
@@ -204,3 +204,13 @@ Origin: [huggingface.co/Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwe
 | `qwen3_vit_416m.qwen3_8_flash_next` | 768 | - | - | none | qwen-community-1.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m.qwen3_8_flash_next) |
 | `qwen3_vit_416m_enc.qwen3_8_flash_next` | 768 | - | - | none | qwen-community-1.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m_enc.qwen3_8_flash_next) |
 | `qwen3_vit_416m_merge.qwen3_8_flash_next` | 768 | - | - | none | qwen-community-1.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m_merge.qwen3_8_flash_next) |
+
+### Qwen/Qwen4-35B-A3B
+
+Origin: [huggingface.co/Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+| Weight | Input size | Top-1 (%) | Eval size | Classes | License | Hub |
+|---|---:|---:|---:|---:|---|---|
+| `qwen3_vit_416m.qwen4_35b_a3b` | 768 | - | - | none | apache-2.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m.qwen4_35b_a3b) |
+| `qwen3_vit_416m_enc.qwen4_35b_a3b` | 768 | - | - | none | apache-2.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m_enc.qwen4_35b_a3b) |
+| `qwen3_vit_416m_merge.qwen4_35b_a3b` | 768 | - | - | none | apache-2.0 | [timm](https://huggingface.co/timm/qwen3_vit_416m_merge.qwen4_35b_a3b) |
