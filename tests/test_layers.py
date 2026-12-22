@@ -779,3 +779,91 @@ def test_flex_padding_mask_memory_and_many_shapes():
         assert peaks[(npt, 16, 1024)] < 16.0, f"Unexpected peak memory at npt={npt}, (16, 1024): {peaks[(npt, 16, 1024)]:.2f} MiB"
         assert peaks[(npt, 16, 4096)] < 32.0, f"Unexpected peak memory at npt={npt}, (16, 4096): {peaks[(npt, 16, 4096)]:.2f} MiB"
 
+
+def _padded_valid(num_valid, num_patches):
+    return torch.arange(num_patches)[None] < torch.tensor(num_valid)[:, None]
+
+
+@pytest.mark.parametrize('prob', [0.25, 0.5, 0.75, 0.9])
+def test_sample_keep_indices_valid_first(prob):
+    from timm.layers import sample_keep_indices, keep_indices_valid
+    torch.manual_seed(0)
+    N = 37
+    num_valid = [37, 20, 9, 1, 0]
+    valid = _padded_valid(num_valid, N)
+    keep = sample_keep_indices(len(num_valid), N, prob, patch_valid=valid)
+    assert keep.shape == (len(num_valid), max(1, int(N * (1 - prob))))
+    kept_valid = keep_indices_valid(keep, valid)
+    for b, v in enumerate(num_valid):
+        assert len(set(keep[b].tolist())) == keep.shape[1]  # unique, safe to scatter back
+        assert kept_valid[b].sum() == min(v, max(1, v * keep.shape[1] // N))
+        # empty slots point at padding, not at dropped valid patches
+        assert not valid[b].gather(0, keep[b][~kept_valid[b]]).any()
+
+    # without validity, the original patch dropout sampling (and RNG use)
+    torch.manual_seed(1)
+    keep = sample_keep_indices(2, N, prob)
+    torch.manual_seed(1)
+    torch.testing.assert_close(keep, torch.argsort(torch.randn(2, N), dim=-1)[:, :max(1, int(N * (1 - prob)))])
+
+
+def test_keep_indices_valid_and_scatter():
+    from timm.layers import keep_indices_valid, scatter_patch_tokens, select_patch_tokens
+    valid = _padded_valid([6, 4], 6)
+    keep = torch.tensor([[5, 0, 2], [3, -1, 5]])  # -1 empty slot, index 5 of sample 1 is padding
+    torch.testing.assert_close(
+        keep_indices_valid(keep, valid), torch.tensor([[True, True, True], [True, False, False]]))
+    torch.testing.assert_close(keep_indices_valid(keep), keep >= 0)
+
+    x = torch.randn(2, 6, 4)
+    fill = torch.full((1, 1, 4), -1.)
+    kept = select_patch_tokens(x, keep.clamp(min=0))
+    out = scatter_patch_tokens(kept, keep, 6, fill=fill, patch_valid=valid)
+    for b, idx in enumerate(keep.tolist()):
+        for i in range(6):
+            expected = x[b, i] if i in idx and keep_indices_valid(keep, valid)[b, idx.index(i)] else fill[0, 0]
+            torch.testing.assert_close(out[b, i], expected)
+
+    # inverse of select for a full rectangular keep set
+    perm = torch.rand(2, 6).argsort(dim=-1)
+    torch.testing.assert_close(scatter_patch_tokens(select_patch_tokens(x, perm), perm, 6), x)
+
+
+def test_apply_patch_mask_skips_padding():
+    from timm.layers import apply_patch_mask
+    x = torch.randn(2, 5, 3)
+    mask_token = torch.ones(1, 1, 3)
+    patch_mask = torch.ones(2, 5, dtype=torch.bool)
+    valid = _padded_valid([5, 2], 5)
+    assert apply_patch_mask(x, None, None) is x
+    out = apply_patch_mask(x, patch_mask, mask_token, valid)
+    torch.testing.assert_close(out[valid], mask_token[0].expand(int(valid.sum()), -1))
+    torch.testing.assert_close(out[~valid], x[~valid])
+    with pytest.raises(ValueError, match='mask_token'):
+        apply_patch_mask(x, patch_mask, None)
+
+
+def test_patch_dropout_with_indices_module():
+    from timm.layers import PatchDropoutWithIndices
+    m = PatchDropoutWithIndices(0.5, num_prefix_tokens=1).train()
+    x = torch.randn(2, 1 + 10, 4)
+    out, keep = m(x)
+    assert out.shape == (2, 1 + 5, 4)
+    torch.testing.assert_close(out[:, 0], x[:, 0])
+    # Passing a padding mask must not change ordinary dropout sampling.
+    valid = _padded_valid([10, 5], 10)
+    torch.manual_seed(23)
+    expected = m(x)
+    torch.manual_seed(23)
+    torch.testing.assert_close(m(x, patch_valid=valid), expected)
+    # caller keep_indices override dropout, in train and eval, and w/o dropout
+    for module in (m, m.eval(), PatchDropoutWithIndices(0.)):
+        out, keep_out = module(x, keep_indices=keep)
+        assert keep_out is keep
+        torch.testing.assert_close(out[:, 1:], x[:, 1:].gather(1, keep[..., None].expand(-1, -1, 4)))
+    # -1 empty slots need a validity mask (ragged keep sets), they fail loudly without one
+    ragged = torch.tensor([[0, -1], [3, 4]])
+    with pytest.raises(RuntimeError):
+        m(x, keep_indices=ragged)
+    out, _ = m(x, keep_indices=ragged, patch_valid=torch.ones(2, 10, dtype=torch.bool))
+    assert out.shape == (2, 1 + 2, 4)

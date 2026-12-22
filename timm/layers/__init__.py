@@ -121,7 +121,16 @@ from .norm_act import (
     unfreeze_batch_norm_2d,
 )
 from .padding import get_padding, get_same_padding, pad_same
-from .patch_dropout import PatchDropout, PatchDropoutWithIndices, patch_dropout_forward
+from .patch_dropout import (
+    PatchDropout,
+    PatchDropoutWithIndices,
+    apply_patch_mask,
+    keep_indices_valid,
+    patch_dropout_forward,
+    sample_keep_indices,
+    scatter_patch_tokens,
+    select_patch_tokens,
+)
 from .patch_embed import PatchEmbed, PatchEmbedWithSize, PatchEmbedInterpolator, resample_patch_embed
 from .pool1d import global_pool_nlc
 from .other_pool import LsePlus2d, LsePlus1d, SimPool2d, SimPool1d
