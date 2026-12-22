@@ -42,6 +42,7 @@ from timm.layers import (
     get_act_layer,
     get_norm_layer,
     RelPosBias,
+    resize_rel_pos_bias_table,
     _assert,
 )
 from ._builder import build_model_with_cfg
@@ -611,9 +612,30 @@ class GlobalContextVit(nn.Module):
         return x
 
 
+def checkpoint_filter_fn(state_dict, model):
+    """Resize the relative position bias tables when loading at a different img_size than the checkpoint.
+
+    The attention window size scales with img_size (window_ratio), so each window's bias table does too.
+    """
+    state_dict = state_dict.get('model', state_dict)
+    out_dict = {}
+    for k, v in state_dict.items():
+        if k.endswith('relative_position_bias_table'):
+            m = model.get_submodule(k.rsplit('.', 1)[0])
+            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
+                v = resize_rel_pos_bias_table(
+                    v,
+                    new_window_size=m.window_size,
+                    new_bias_shape=m.relative_position_bias_table.shape,
+                )
+        out_dict[k] = v
+    return out_dict
+
+
 def _create_gcvit(variant, pretrained=False, **kwargs):
     model = build_model_with_cfg(
         GlobalContextVit, variant, pretrained,
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(out_indices=(0, 1, 2, 3), flatten_sequential=True),
         **kwargs
     )
