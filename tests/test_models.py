@@ -1844,19 +1844,18 @@ def test_attention_flex_backend_switching(monkeypatch):
 
 @pytest.mark.base
 def test_attention_flex_unsupported_backends():
-    from timm.layers.attention_flex import has_flex, has_varlen
+    from timm.layers.attention_flex import has_flex
     from timm.models.eva import Eva
     from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
     from timm.models.vision_transformer import ParallelScalingBlock, VisionTransformer
 
     cfg = dict(embed_dim=64, depth=1, num_heads=4)
-    if has_varlen:
-        for cls in (VisionTransformer, Eva):
-            with pytest.raises(ValueError, match='varlen'):
-                cls(**cfg, attn_backend='varlen')
-            model = cls(**cfg, attn_layer='flex')
-            with pytest.raises(ValueError, match='varlen'):
-                model.set_attn_backend('varlen')
+    for cls in (VisionTransformer, Eva):
+        with pytest.raises(ValueError, match='varlen'):
+            cls(**cfg, attn_backend='varlen')
+        model = cls(**cfg, attn_layer='flex')
+        with pytest.raises(ValueError, match='varlen'):
+            model.set_attn_backend('varlen')
     if has_flex:
         with pytest.raises(ValueError, match='AttentionFlex'):
             VisionTransformer(**cfg, block_fn=ParallelScalingBlock, attn_backend='flex')
@@ -2314,6 +2313,7 @@ def test_vit_encoder_attn_backend(model_name: str, pool: str, model_kwargs: dict
     from timm.layers import AttentionFlex, AttentionRope, set_attn_backend
     from timm.layers.attention_flex import has_flex, has_sdpa
 
+    torch.manual_seed(0)
     kwargs = dict(embed_dim=32, depth=2, num_heads=4, patch_size=16, **model_kwargs)
     ref = create_model(model_name + '_enc', **kwargs).eval()
     model = create_model(model_name, encoder_pool=pool, attn_backend='eager', **kwargs).eval()

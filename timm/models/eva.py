@@ -814,9 +814,7 @@ class Eva(nn.Module):
         assert len(num_kv_heads) == depth, 'num_kv_heads sequence must have one entry per block'
 
         if attn_backend is not None:
-            attn_backend = resolve_attn_backend(attn_backend)
-            if attn_backend == 'varlen':
-                raise ValueError("attn_backend='varlen' is not supported by Eva (requires NaFlexVit).")
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
         resolved_attn_layer = get_self_attn(
             attn_type=attn_type,
             attn_layer=attn_layer,
@@ -940,9 +938,7 @@ class Eva(nn.Module):
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
         """Switch attention backend on transformer blocks (and attention pool if present)."""
-        backend = resolve_attn_backend(backend)
-        if backend == 'varlen':
-            raise ValueError("attn_backend='varlen' is not supported by Eva (requires NaFlexVit).")
+        backend = resolve_attn_backend(backend, allow_varlen=False)
         apply_attn_backend(self.blocks.modules(), backend, self.attn_pool)
 
     @torch.jit.ignore
