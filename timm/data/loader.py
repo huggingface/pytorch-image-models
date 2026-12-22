@@ -92,7 +92,7 @@ class PrefetchLoader:
             mean: Tuple[float, ...] = IMAGENET_DEFAULT_MEAN,
             std: Tuple[float, ...] = IMAGENET_DEFAULT_STD,
             channels: int = 3,
-            device: torch.device = torch.device('cuda'),
+            device: Union[str, torch.device] = torch.device('cuda'),
             img_dtype: Optional[torch.dtype] = None,
             fp16: bool = False,
             re_prob: float = 0.,
@@ -104,6 +104,7 @@ class PrefetchLoader:
         std = adapt_to_chs(std, channels)
         normalization_shape = (1, channels, 1, 1)
 
+        device = torch.device(device)
         self.loader = loader
         self.device = device
         if fp16:
@@ -253,7 +254,7 @@ def create_loader(
         pin_memory: bool = False,
         fp16: bool = False,  # deprecated, use img_dtype
         img_dtype: torch.dtype = torch.float32,
-        device: torch.device = torch.device('cuda'),
+        device: Union[str, torch.device] = torch.device('cuda'),
         use_prefetcher: bool = True,
         use_multi_epochs_loader: bool = False,
         persistent_workers: bool = True,
