@@ -15,6 +15,7 @@ Based on Apache 2.0 licensed code at https://github.com/snap-research/EfficientF
 
 Modifications and timm support by / Copyright 2022, Ross Wightman
 """
+import math
 from typing import Dict, List, Optional, Tuple, Type, Union
 
 import torch
@@ -28,12 +29,14 @@ from timm.layers import (
     LayerScale2d,
     Mlp,
     calculate_drop_path_rates,
+    resize_rel_pos_bias_table_levit,
     trunc_normal_,
     to_2tuple,
     ndgrid,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import _spatial_size, get_pretrained_input_size, update_model_input_size
 from ._manipulate import checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -51,6 +54,23 @@ EfficientFormer_depth = {
     'l3': (4, 4, 12, 6),
     'l7': (6, 6, 18, 8),
 }
+
+
+def _strided_size(size: Tuple[int, int], stride: int) -> Tuple[int, int]:
+    return (size[0] + stride - 1) // stride, (size[1] + stride - 1) // stride
+
+
+def _resize_attention_bias(
+        bias: torch.Tensor,
+        old_grid: Tuple[int, int],
+        new_grid: Tuple[int, int],
+) -> torch.Tensor:
+    return resize_rel_pos_bias_table_levit(
+        bias.T,
+        (math.prod(new_grid), bias.shape[0]),
+        old_grid_size=old_grid,
+        new_grid_size=new_grid,
+    ).T.contiguous()
 
 
 class Attention(torch.nn.Module):
@@ -79,16 +99,37 @@ class Attention(torch.nn.Module):
         self.qkv = nn.Linear(dim, self.key_attn_dim * 2 + self.val_attn_dim, **dd)
         self.proj = nn.Linear(self.val_attn_dim, dim, **dd)
 
-        resolution = to_2tuple(resolution)
+        self.resolution = to_2tuple(resolution)
+        self.attention_biases = torch.nn.Parameter(torch.zeros(num_heads, math.prod(self.resolution), **dd))
+        self.register_buffer('attention_bias_idxs', self._compute_attention_bias_idxs(device=device))
+        self.attention_bias_cache = {}  # per-device attention_biases cache (data-parallel compat)
+
+    def _compute_attention_bias_idxs(self, device=None):
         pos = torch.stack(ndgrid(
-            torch.arange(resolution[0], device=device, dtype=torch.long),
-            torch.arange(resolution[1], device=device, dtype=torch.long)
+            torch.arange(self.resolution[0], device=device, dtype=torch.long),
+            torch.arange(self.resolution[1], device=device, dtype=torch.long)
         )).flatten(1)
         rel_pos = (pos[..., :, None] - pos[..., None, :]).abs()
-        rel_pos = (rel_pos[0] * resolution[1]) + rel_pos[1]
-        self.attention_biases = torch.nn.Parameter(torch.zeros(num_heads, resolution[0] * resolution[1], **dd))
-        self.register_buffer('attention_bias_idxs', rel_pos)
-        self.attention_bias_cache = {}  # per-device attention_biases cache (data-parallel compat)
+        rel_pos = (rel_pos[0] * self.resolution[1]) + rel_pos[1]
+        return rel_pos
+
+    @torch.no_grad()
+    def set_resolution(self, resolution: Tuple[int, int]) -> None:
+        """Resize the attention biases and regenerate the bias index for a new input resolution.
+
+        Args:
+            resolution: New input feature resolution.
+        """
+        resolution = to_2tuple(resolution)
+        if resolution == self.resolution:
+            return
+        self.attention_biases = nn.Parameter(
+            _resize_attention_bias(self.attention_biases, self.resolution, resolution),
+            requires_grad=self.attention_biases.requires_grad,
+        )
+        self.resolution = resolution
+        self.attention_bias_idxs = self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
+        self.attention_bias_cache = {}
 
     @torch.no_grad()
     def train(self, mode=True):
@@ -253,13 +294,14 @@ class MetaBlock1d(nn.Module):
             proj_drop: float = 0.,
             drop_path: float = 0.,
             layer_scale_init_value: float = 1e-5,
+            resolution: Union[int, Tuple[int, int]] = 7,
             device=None,
             dtype=None,
     ):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
         self.norm1 = norm_layer(dim, **dd)
-        self.token_mixer = Attention(dim, **dd)
+        self.token_mixer = Attention(dim, resolution=resolution, **dd)
         self.ls1 = LayerScale(dim, layer_scale_init_value, **dd)
         self.drop_path1 = DropPath(drop_path) if drop_path > 0. else nn.Identity()
 
@@ -335,6 +377,7 @@ class EfficientFormerStage(nn.Module):
             proj_drop: float = .0,
             drop_path: float = 0.,
             layer_scale_init_value: float = 1e-5,
+            resolution: Union[int, Tuple[int, int]] = 7,
             device=None,
             dtype=None,
 ):
@@ -365,6 +408,7 @@ class EfficientFormerStage(nn.Module):
                         proj_drop=proj_drop,
                         drop_path=drop_path[block_idx],
                         layer_scale_init_value=layer_scale_init_value,
+                        resolution=resolution,
                         **dd,
                     ))
             else:
@@ -414,14 +458,13 @@ class EfficientFormer(nn.Module):
             drop_rate: float = 0.,
             proj_drop_rate: float = 0.,
             drop_path_rate: float = 0.,
-            img_size: Optional[Union[int, Tuple[int, int]]] = None,
+            img_size: Union[int, Tuple[int, int]] = 224,
             device=None,
             dtype=None,
     ):
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
-        # img_size is unused, accepted as the builder passes it for fixed_input_size models. The attention
-        # bias resolution is fixed at 7x7 (224x224 input).
+        img_size = to_2tuple(img_size)
         self.num_classes = num_classes
         self.in_chans = in_chans
         assert global_pool in ('', 'avg'), 'Only avg pooling (or none) is supported.'
@@ -429,6 +472,7 @@ class EfficientFormer(nn.Module):
 
         self.stem = Stem4(in_chans, embed_dims[0], norm_layer=norm_layer, **dd)
         prev_dim = embed_dims[0]
+        stride = self.stem.stride
 
         # stochastic depth decay rule
         self.num_stages = len(depths)
@@ -438,6 +482,8 @@ class EfficientFormer(nn.Module):
         stages = []
         self.feature_info = []
         for i in range(self.num_stages):
+            if downsamples[i]:
+                stride *= 2
             stage = EfficientFormerStage(
                 prev_dim,
                 embed_dims[i],
@@ -452,11 +498,12 @@ class EfficientFormer(nn.Module):
                 proj_drop=proj_drop_rate,
                 drop_path=dpr[i],
                 layer_scale_init_value=layer_scale_init_value,
+                resolution=_strided_size(img_size, stride),
                 **dd,
             )
             prev_dim = embed_dims[i]
             stages.append(stage)
-            self.feature_info += [dict(num_chs=embed_dims[i], reduction=2**(i+2), module=f'stages.{i}')]
+            self.feature_info += [dict(num_chs=embed_dims[i], reduction=stride, module=f'stages.{i}')]
         self.stages = nn.Sequential(*stages)
 
         # Classifier head
@@ -476,6 +523,24 @@ class EfficientFormer(nn.Module):
             trunc_normal_(m.weight, std=.02)
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.constant_(m.bias, 0)
+
+    @torch.jit.ignore
+    def set_input_size(self, img_size: Optional[Union[int, Tuple[int, int]]] = None) -> None:
+        """Resize the model to a fixed input resolution before fine-tuning or inference.
+
+        Resizing replaces the learned attention bias parameters. Call before creating the optimizer.
+
+        Args:
+            img_size: New image height and width, or a single size for square inputs.
+        """
+        if img_size is None:
+            return
+        img_size = _spatial_size(img_size)
+        resolution = _strided_size(img_size, self.feature_info[-1]['reduction'])
+        for m in self.modules():
+            if isinstance(m, Attention):
+                m.set_resolution(resolution)
+        update_model_input_size(self, img_size)
 
     @torch.jit.ignore
     def no_weight_decay(self):
@@ -559,7 +624,7 @@ class EfficientFormer(nn.Module):
             if feat_idx in take_indices:
                 if feat_idx == last_idx:
                     x_inter = self.norm(x) if norm else x
-                    intermediates.append(x_inter.reshape(B, H // 2, W // 2, -1).permute(0, 3, 1, 2))
+                    intermediates.append(x_inter.reshape(B, (H + 1) // 2, (W + 1) // 2, -1).permute(0, 3, 1, 2))
                 else:
                     intermediates.append(x)
 
@@ -617,7 +682,7 @@ class EfficientFormer(nn.Module):
         return x
 
 
-def checkpoint_filter_fn(state_dict, model):
+def _remap_checkpoint(state_dict):
     """ Remap original checkpoints -> timm """
     if 'stem.0.weight' in state_dict:
         return state_dict  # non-original checkpoint, no remapping needed
@@ -641,6 +706,28 @@ def checkpoint_filter_fn(state_dict, model):
         k = re.sub(r'layer_scale_([0-9])', r'ls\1.gamma', k)
         k = k.replace('dist_head', 'head_dist')
         out_dict[k] = v
+    return out_dict
+
+
+def checkpoint_filter_fn(state_dict, model):
+    """ Remap original checkpoints -> timm, resize attention biases to the model input size """
+    out_dict = dict(_remap_checkpoint(state_dict))
+    source_size = get_pretrained_input_size(model)
+    source_grid = _strided_size(source_size, model.feature_info[-1]['reduction'])
+    for name, m in model.named_modules():
+        key = f'{name}.attention_biases'
+        if not isinstance(m, Attention) or key not in out_dict:
+            continue
+        bias = out_dict[key]
+        if bias.shape[1] == math.prod(source_grid) and source_grid != m.resolution:
+            out_dict[key] = _resize_attention_bias(bias, source_grid, m.resolution)
+            out_dict[f'{name}.attention_bias_idxs'] = m.attention_bias_idxs
+        elif bias.shape != m.attention_biases.shape:
+            raise ValueError(
+                f'{key} has {bias.shape[1]} offsets, but checkpoint input size {tuple(source_size)} gives grid '
+                f'{source_grid}. Set the source (C, H, W) with pretrained_cfg_overlay["input_size"], or with '
+                f'model.pretrained_cfg["input_size"] for a directly constructed model.'
+            )
     return out_dict
 
 
