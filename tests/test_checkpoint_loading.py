@@ -892,3 +892,43 @@ def test_load_pretrained_url_loads_cached_weights_safely(tmp_path, monkeypatch):
     )
     assert torch.allclose(model.weight, expected['weight'])
     assert torch.allclose(model.bias, expected['bias'])
+
+
+@pytest.mark.parametrize('device', ['cpu', torch.device('cpu'), torch.device('cpu', 0)])
+def test_load_checkpoint_safetensors_device(tmp_path, device):
+    safetensors_torch = pytest.importorskip('safetensors.torch')
+    from timm.models._helpers import load_checkpoint
+
+    src_model = torch.nn.Linear(4, 2)
+    checkpoint_path = tmp_path / 'model.safetensors'
+    safetensors_torch.save_file(src_model.state_dict(), checkpoint_path)
+
+    dst_model = torch.nn.Linear(4, 2)
+    load_checkpoint(dst_model, str(checkpoint_path), device=device)
+
+    assert torch.equal(dst_model.weight, src_model.weight)
+    assert torch.equal(dst_model.bias, src_model.bias)
+
+
+@pytest.mark.parametrize('device,expected', [
+    (torch.device('cuda'), 'cuda'),
+    (torch.device('cuda', 1), 'cuda:1'),
+    (torch.device('cpu', 0), 'cpu'),
+    ('cpu', 'cpu'),
+    (0, 0),
+])
+def test_load_state_dict_safetensors_normalizes_device(tmp_path, monkeypatch, device, expected):
+    safetensors_torch = pytest.importorskip('safetensors.torch')
+
+    checkpoint_path = tmp_path / 'model.safetensors'
+    checkpoint_path.write_bytes(b'')
+    seen = []
+
+    def _fake_load_file(path, device='cpu'):
+        seen.append(device)
+        return {'weight': torch.zeros(2, 2)}
+
+    monkeypatch.setattr(safetensors_torch, 'load_file', _fake_load_file)
+    load_state_dict(str(checkpoint_path), device=device)
+
+    assert seen == [expected]
