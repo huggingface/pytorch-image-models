@@ -727,6 +727,117 @@ def test_efficientformerv2_bare_rectangular_checkpoint():
     torch.testing.assert_close(checkpoint_filter_fn(state, bare), state, rtol=0, atol=0)
 
 
+def test_mvitv2_checkpoint_resolution_transfer(tmp_path):
+    import timm
+
+    src_model = timm.create_model('mvitv2_tiny', pretrained=False, num_classes=4).eval()
+    checkpoint_path = tmp_path / 'mvitv2.pth'
+    torch.save(src_model.state_dict(), checkpoint_path)
+
+    # Rectangular (240, 320) exercises independent H/W rel_pos tables and odd stage grids (15 -> 8).
+    dst_model = timm.create_model(
+        'mvitv2_tiny',
+        pretrained=True,
+        num_classes=4,
+        img_size=(240, 320),
+        pretrained_cfg_overlay=dict(file=str(checkpoint_path), num_classes=4),
+    ).eval()
+
+    src_sd = src_model.state_dict()
+    dst_sd = dst_model.state_dict()
+    rel_pos_keys = [k for k in src_sd if 'rel_pos' in k]
+    assert rel_pos_keys
+    assert any(dst_sd[k].shape != src_sd[k].shape for k in rel_pos_keys)
+    for k, v in src_sd.items():
+        if 'rel_pos' not in k:
+            assert torch.equal(dst_sd[k], v), k
+    with torch.no_grad():
+        x = torch.randn(1, 3, 240, 320)
+        assert dst_model(x).shape == (1, 4)
+        _, inters = dst_model.forward_intermediates(x)
+        assert [f.shape[-2:] for f in inters] == [(60, 80), (30, 40), (15, 20), (8, 10)]
+
+    # Non-multiple-of-32 square resolution (300 -> 75 -> 38 -> 19 -> 10) must not overflow rel_pos indexing.
+    odd_model = timm.create_model('mvitv2_tiny', pretrained=False, num_classes=4, img_size=300).eval()
+    with torch.no_grad():
+        assert odd_model(torch.randn(1, 3, 300, 300)).shape == (1, 4)
+
+
+def test_mvitv2_remapped_meta_checkpoint_and_dtype():
+    from timm.models.mvitv2 import MultiScaleVit, MultiScaleVitCfg, checkpoint_filter_fn
+
+    cfg = MultiScaleVitCfg(depths=(1, 1, 1, 1), embed_dim=16, num_heads=1)
+    src_model = MultiScaleVit(cfg, img_size=224, num_classes=4).eval()
+    dst_model = MultiScaleVit(cfg, img_size=(240, 320), num_classes=4).eval()
+
+    src_sd = src_model.state_dict()
+    meta_sd = {}
+    block_idx = 0
+    for s_idx, d in enumerate(src_model.depths):
+        for b_idx in range(d):
+            timm_prefix = f'stages.{s_idx}.blocks.{b_idx}.'
+            meta_prefix = f'blocks.{block_idx}.'
+            for k, v in src_sd.items():
+                if k.startswith(timm_prefix):
+                    mk = meta_prefix + k[len(timm_prefix):]
+                    mk = mk.replace('shortcut_proj_attn', 'proj')
+                    meta_sd[mk] = v.clone()
+            block_idx += 1
+    for k, v in src_sd.items():
+        if not k.startswith('stages.'):
+            meta_sd[k.replace('head.fc', 'head.projection')] = v.clone()
+
+    meta_orig = {k: v.clone() for k, v in meta_sd.items()}
+    filtered = checkpoint_filter_fn({'model_state': meta_sd}, dst_model)
+    for k in meta_sd:
+        assert torch.equal(meta_sd[k], meta_orig[k]), k
+    dst_model.load_state_dict(filtered, strict=True)
+    with torch.no_grad():
+        assert dst_model(torch.randn(1, 3, 240, 320)).shape == (1, 4)
+
+    # Low-precision rel_pos tensors interpolate in float32 and preserve original dtype.
+    for dt in (torch.float16, torch.bfloat16):
+        low_sd = {k: (v.to(dt) if v.is_floating_point() else v.clone()) for k, v in src_sd.items()}
+        low_filtered = checkpoint_filter_fn(low_sd, dst_model)
+        for k, v in low_filtered.items():
+            if 'rel_pos' in k:
+                assert v.dtype == dt, k
+
+
+def test_mvitv2_checkpoint_resizes_abs_pos_embed():
+    from timm.models.mvitv2 import MultiScaleVit, MultiScaleVitCfg, checkpoint_filter_fn
+
+    cfg = MultiScaleVitCfg(
+        depths=(1, 1, 1, 1),
+        embed_dim=16,
+        num_heads=1,
+        use_abs_pos=True,
+        use_cls_token=True,
+    )
+    src_model = MultiScaleVit(cfg, img_size=224, num_classes=4).eval()
+    src_sd = src_model.state_dict()
+    src_orig = {k: v.clone() for k, v in src_sd.items()}
+
+    # Different token count + rectangular grid.
+    dst_rect = MultiScaleVit(cfg, img_size=(240, 320), num_classes=4).eval()
+    filtered_rect = checkpoint_filter_fn(src_sd, dst_rect)
+    for k in src_sd:
+        assert torch.equal(src_sd[k], src_orig[k]), k
+    assert filtered_rect['pos_embed'].shape == dst_rect.pos_embed.shape
+    dst_rect.load_state_dict(filtered_rect, strict=True)
+    with torch.no_grad():
+        assert dst_rect(torch.randn(1, 3, 240, 320)).shape == (1, 4)
+
+    # Equal token count (56 * 56 == 112 * 28) with different aspect ratio must still resample.
+    dst_eq = MultiScaleVit(cfg, img_size=(448, 112), num_classes=4).eval()
+    filtered_eq = checkpoint_filter_fn(src_sd, dst_eq)
+    assert filtered_eq['pos_embed'].shape == src_sd['pos_embed'].shape
+    assert not torch.equal(filtered_eq['pos_embed'], src_sd['pos_embed'])
+    dst_eq.load_state_dict(filtered_eq, strict=True)
+    with torch.no_grad():
+        assert dst_eq(torch.randn(1, 3, 448, 112)).shape == (1, 4)
+
+
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm
     from timm.models.vision_transformer import VisionTransformer
