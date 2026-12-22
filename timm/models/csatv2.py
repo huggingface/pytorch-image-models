@@ -13,7 +13,7 @@ Refined for timm by Ross Wightman
 import math
 import warnings
 from functools import partial, reduce
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -658,6 +658,13 @@ class CSATv2(nn.Module):
             **dd,
         )
         self.head_hidden_size = self.head.num_features
+
+    @torch.jit.ignore
+    def group_matcher(self, coarse: bool = False) -> Dict[str, Union[str, List]]:
+        return dict(
+            stem=r'^stem_dct',
+            blocks=r'^stages\.(\d+)' if coarse else r'^stages\.(\d+)\.(\d+)',
+        )
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
