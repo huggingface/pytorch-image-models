@@ -28,7 +28,6 @@ from timm.layers import (
     calculate_drop_path_rates,
     dispatch_attention,
     get_device_dtype,
-    is_scriptable,
     resolve_attn_backend,
     to_2tuple,
     trunc_normal_tf_,
@@ -405,27 +404,33 @@ class Gemma4Attention(nn.Module):
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj_drop = nn.Dropout(proj_drop)
 
-        self.set_attn_backend(attn_backend)
+        self.attn_backend = attn_backend
+
+    @property
+    def attn_backend(self) -> str:
+        return self._attn_backend
+
+    @attn_backend.setter
+    def attn_backend(self, backend: Optional[str]) -> None:
+        resolved = resolve_attn_backend(backend, allow_varlen=False)
+        if resolved == 'flex' and self.attn_drop.p > 0:
+            raise ValueError("attn_backend='flex' does not support attn_drop > 0.")
+        self._attn_backend = resolved
 
     @property
     def fused_attn(self) -> bool:
-        return self.attn_backend != 'eager'
+        """Compat with the fused_attn flag of other timm attention modules (False == 'eager')."""
+        return self._attn_backend != 'eager'
 
     @fused_attn.setter
-    def fused_attn(self, enabled: bool) -> None:
-        if not enabled:
+    def fused_attn(self, value: bool) -> None:
+        if not value:
             self.attn_backend = 'eager'
-        elif self.attn_backend == 'eager':
+        elif self._attn_backend == 'eager':
             self.attn_backend = 'sdpa'
 
-    @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
-        backend = resolve_attn_backend(backend, allow_varlen=False)
-        if backend == 'flex':
-            if is_scriptable():
-                raise RuntimeError("attn_backend='flex' is not supported with TorchScript.")
-            if self.attn_drop.p > 0:
-                raise ValueError("attn_backend='flex' does not support attn_drop > 0.")
+        """Switch attention backend at runtime."""
         self.attn_backend = backend
 
     def forward(
@@ -462,10 +467,7 @@ class Gemma4Attention(nn.Module):
 
         if self.fused_attn:
             dropout_p = self.attn_drop.p if self.training else 0.0
-            if torch.jit.is_scripting():
-                x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=1.0)
-            else:
-                x = dispatch_attention(self.attn_backend, q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=1.0)
+            x = dispatch_attention(self._attn_backend, q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=1.0)
         else:
             # Manual attention with scale=1.0
             attn = q @ k.transpose(-2, -1)

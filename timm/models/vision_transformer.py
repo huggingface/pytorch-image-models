@@ -865,9 +865,7 @@ class VisionTransformer(nn.Module):
         self.norm_pre = norm_layer(embed_dim, **dd) if pre_norm else nn.Identity()
 
         if attn_backend is not None:
-            attn_backend = resolve_attn_backend(attn_backend)
-            if attn_backend == 'varlen':
-                raise ValueError("attn_backend='varlen' is not supported by VisionTransformer (requires NaFlexVit).")
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
         resolved_attn_layer = get_self_attn(attn_layer=attn_layer, attn_backend=attn_backend)
 
         dpr = calculate_drop_path_rates(drop_path_rate, depth)  # stochastic depth decay rule
@@ -1013,9 +1011,7 @@ class VisionTransformer(nn.Module):
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
         """Switch attention backend on transformer blocks (and attention pool if present)."""
-        backend = resolve_attn_backend(backend)
-        if backend == 'varlen':
-            raise ValueError("attn_backend='varlen' is not supported by VisionTransformer (requires NaFlexVit).")
+        backend = resolve_attn_backend(backend, allow_varlen=False)
         apply_attn_backend(self.blocks.modules(), backend, self.attn_pool)
 
     @torch.jit.ignore
