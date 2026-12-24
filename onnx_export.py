@@ -79,7 +79,7 @@ def main():
     model = timm.create_model(
         args.model,
         num_classes=args.num_classes,
-        in_chans=3,
+        in_chans=3 if args.input_size is None else args.input_size[0],
         pretrained=args.pretrained,
         checkpoint_path=args.checkpoint,
         exportable=True,
@@ -96,7 +96,7 @@ def main():
     # runtime shapes; a larger example does not remove other model/exporter constraints.
     if args.input_size is not None:
         assert len(args.input_size) == 3, 'input-size should be N H W (channels, height, width)'
-        input_size = args.input_size
+        input_size = tuple(args.input_size)
     elif args.img_size is not None:
         input_size = (3, args.img_size, args.img_size)
     else:
