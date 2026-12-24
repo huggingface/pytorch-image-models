@@ -1233,6 +1233,34 @@ def test_forward_intermediates_stop_early_final_norm(model_name: str, model_kwar
 
 @pytest.mark.features
 @pytest.mark.parametrize('model_name,model_kwargs', [
+    ('test_vit_relpos', dict()),
+    ('test_vit_relpos', dict(class_token=True)),
+    ('eva02_tiny_patch14_224', dict(img_size=56, depth=2, embed_dim=64, num_heads=2, class_token=False)),
+    ('eva02_tiny_patch14_224', dict(img_size=56, depth=2, embed_dim=64, num_heads=2, class_token=True)),
+])
+def test_forward_intermediates_return_prefix_tokens(model_name: str, model_kwargs: dict) -> None:
+    """return_prefix_tokens=True matches VisionTransformer when a model has no prefix tokens."""
+    model = create_model(model_name, **model_kwargs).eval()
+    h, w = model.patch_embed.img_size
+    x = torch.randn(1, 3, h, w)
+    with torch.no_grad():
+        for output_fmt in ('NCHW', 'NLC'):
+            _, baseline = model.forward_intermediates(x, indices=1, output_fmt=output_fmt)
+            _, intermediates = model.forward_intermediates(
+                x, indices=1, return_prefix_tokens=True, output_fmt=output_fmt,
+            )
+            if model.num_prefix_tokens:
+                assert isinstance(intermediates[0], tuple) and len(intermediates[0]) == 2
+                spatial, prefix = intermediates[0]
+                torch.testing.assert_close(spatial, baseline[0], rtol=0, atol=0)
+                assert prefix.shape == (1, model.num_prefix_tokens, model.embed_dim)
+            else:
+                assert isinstance(intermediates[0], torch.Tensor)
+                torch.testing.assert_close(intermediates[0], baseline[0], rtol=0, atol=0)
+
+
+@pytest.mark.features
+@pytest.mark.parametrize('model_name,model_kwargs', [
     ('resnetv2_18', dict()),
     ('resnetv2_18', dict(stem_type='fixed')),
     ('resnetv2_50', dict(stem_type='deep', preact=False)),
