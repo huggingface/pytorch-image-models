@@ -77,7 +77,8 @@ from .gather_excite import GatherExcite
 from .global_context import GlobalContext
 from .grid import ndgrid, meshgrid
 from .helpers import (
-    get_device_dtype, to_ntuple, to_2tuple, to_3tuple, to_4tuple, make_divisible, extend_tuple, is_exporting
+    get_device_dtype, to_ntuple, to_2tuple, to_3tuple, to_4tuple, make_divisible, extend_tuple, is_exporting,
+    is_compiling,
 )
 from .hybrid_embed import HybridEmbed, HybridEmbedWithSize
 from .inplace_abn import InplaceAbn

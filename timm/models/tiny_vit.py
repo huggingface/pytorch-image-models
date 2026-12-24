@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import LayerNorm2d, NormMlpClassifierHead, DropPath,\
-    trunc_normal_, resize_rel_pos_bias_table_levit, use_fused_attn, calculate_drop_path_rates, get_device_dtype
+    trunc_normal_, resize_rel_pos_bias_table_levit, use_fused_attn, calculate_drop_path_rates, get_device_dtype, is_compiling
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_module
@@ -266,7 +266,7 @@ class Attention(torch.nn.Module):
         return super()._apply(fn, *args, **kwargs)
 
     def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
+        if torch.jit.is_tracing() or is_compiling() or self.training or torch.is_grad_enabled():
             # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
             self.attention_bias_cache.clear()
             return self.attention_biases[:, self.attention_bias_idxs]

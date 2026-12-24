@@ -21,6 +21,7 @@ from timm.layers import (
     SelectAdaptivePool2d,
     trunc_normal_,
     get_device_dtype,
+    is_compiling,
     to_2tuple,
     resize_rel_pos_bias_table_levit,
 )
@@ -273,7 +274,7 @@ class CascadedGroupAttention(torch.nn.Module):
         return super()._apply(fn, *args, **kwargs)
 
     def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
+        if torch.jit.is_tracing() or is_compiling() or self.training or torch.is_grad_enabled():
             # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
             self.attention_bias_cache.clear()
             return self.attention_biases[:, self.attention_bias_idxs]

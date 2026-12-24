@@ -31,7 +31,7 @@ import torch.nn as nn
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import (
     DropPath, calculate_drop_path_rates, trunc_normal_, PatchEmbed, Mlp, LayerNorm, HybridEmbed, get_device_dtype,
-    resample_abs_pos_embed,
+    resample_abs_pos_embed, is_compiling,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -80,20 +80,25 @@ class GPSA(nn.Module):
 
     def forward(self, x):
         B, N, C = x.shape
-        if self.rel_indices is None or self.rel_indices.shape[1] != N:
-            self.rel_indices = self.get_rel_indices(N)
-        attn = self.get_attention(x)
+        rel_indices = self.rel_indices
+        if rel_indices is None or rel_indices.shape[1] != N:
+            rel_indices = self.get_rel_indices(N)
+            if not is_compiling():
+                self.rel_indices = rel_indices
+        attn = self.get_attention(x, rel_indices)
         v = self.v(x).reshape(B, N, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
 
-    def get_attention(self, x):
+    def get_attention(self, x, rel_indices: Optional[torch.Tensor] = None):
         B, N, C = x.shape
+        if rel_indices is None:
+            rel_indices = self.rel_indices
         qk = self.qk(x).reshape(B, N, 2, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k = qk[0], qk[1]
-        pos_score = self.rel_indices.expand(B, -1, -1, -1)
+        pos_score = rel_indices.expand(B, -1, -1, -1)
         pos_score = self.pos_proj(pos_score).permute(0, 3, 1, 2)
         patch_score = (q @ k.transpose(-2, -1)) * self.scale
         patch_score = patch_score.softmax(dim=-1)

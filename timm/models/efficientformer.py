@@ -23,6 +23,7 @@ import torch.nn as nn
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import (
     get_device_dtype,
+    is_compiling,
     DropPath,
     LayerScale,
     LayerScale2d,
@@ -101,7 +102,7 @@ class Attention(torch.nn.Module):
         return super()._apply(fn, *args, **kwargs)
 
     def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
+        if torch.jit.is_tracing() or is_compiling() or self.training or torch.is_grad_enabled():
             # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
             self.attention_bias_cache.clear()
             return self.attention_biases[:, self.attention_bias_idxs]

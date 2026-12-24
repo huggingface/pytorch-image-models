@@ -8,6 +8,7 @@ import collections.abc
 import torch
 
 _HAS_COMPILER_IS_EXPORTING = hasattr(torch, 'compiler') and hasattr(torch.compiler, 'is_exporting')  # PyTorch >= 2.7
+_HAS_COMPILER_IS_COMPILING = hasattr(torch, 'compiler') and hasattr(torch.compiler, 'is_compiling')  # PyTorch >= 2.3
 
 
 # From PyTorch internals
@@ -115,3 +116,19 @@ def is_exporting() -> bool:
     if torch.jit.is_scripting():
         return False
     return _compiler_is_exporting()
+
+
+@torch.jit.unused
+def _compiler_is_compiling() -> bool:
+    return _HAS_COMPILER_IS_COMPILING and torch.compiler.is_compiling()
+
+
+def is_compiling() -> bool:
+    """Return True while the model is being traced by torch.compile or torch.export.
+
+    Use to skip caching tensors computed in forward on the module: under torch.compile they would be
+    graph outputs, which CUDA graphs overwrite on the next replay. Always False when scripting.
+    """
+    if torch.jit.is_scripting():
+        return False
+    return _compiler_is_compiling()
