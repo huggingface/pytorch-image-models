@@ -47,7 +47,7 @@ Hacked together by / Copyright 2021 Ross Wightman
 """
 import math
 from functools import partial
-from typing import Any, Dict, List, Optional, Type, Union, Tuple
+from typing import Any, Dict, List, Optional, Set, Type, Union, Tuple
 
 import torch
 import torch.nn as nn
@@ -368,6 +368,11 @@ class MlpMixer(nn.Module):
         """
         head_bias = -math.log(self.num_classes) if nlhb else 0.
         named_apply(partial(_init_weights, head_bias=head_bias), module=self)  # depth-first
+
+    @torch.jit.ignore
+    def no_weight_decay(self) -> Set[str]:
+        """Return the scale and shift of Affine norms (ResMLP), they have shape (1, 1, C)."""
+        return {'*.alpha', '*.beta'}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
