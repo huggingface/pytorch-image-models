@@ -30,7 +30,7 @@ def diff(base_df, test_csv):
     
     for rank, model in enumerate(test_models):
         if model in base_models:            
-            base_rank = int(np.where(base_models == model)[0])
+            base_rank = int(np.where(base_models == model)[0].item())
             top1_d = test_df['top1'][rank] - base_df['top1'][base_rank]
             top5_d = test_df['top5'][rank] - base_df['top5'][base_rank]
             
