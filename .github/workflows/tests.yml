@@ -33,6 +33,22 @@ jobs:
             torch: {base: '1.13.0', vision: '0.14.0'}
           - python: '3.14'
             torch: {base: '2.16.0', vision: '0.29.2'}
+            workers: 4
+          # pytest-xdist workers where they help and fit in the runner's memory: torch 1.13 allocates real
+          # weights where 2.x uses the meta device, so its cfg legs run out of memory in parallel, and its
+          # backward leg gains nothing; those stay serial
+          - python: '3.10'
+            testmarker: '-k "not test_models"'
+            workers: 4
+          - python: '3.10'
+            testmarker: '-m torchscript'
+            workers: 4
+          - python: '3.10'
+            testmarker: '-m features'
+            workers: 4
+          - python: '3.10'
+            testmarker: '-m forward'
+            workers: 2
         exclude:
           # PyTorch 2.16 removed torch.jit.script.
           - python: '3.14'
@@ -43,6 +59,10 @@ jobs:
           - python: '3.10'
             testmarker: '-m fxbackward'
     runs-on: ${{ matrix.os }}
+    env:
+      # the runners have 4 CPUs: one thread per worker with 4 workers
+      OMP_NUM_THREADS: ${{ matrix.workers == 4 && 1 || 2 }}
+      MKL_NUM_THREADS: ${{ matrix.workers == 4 && 1 || 2 }}
 
     permissions:
       contents: read
@@ -105,4 +125,4 @@ jobs:
         LD_PRELOAD: /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
         PYTHONDONTWRITEBYTECODE: 1
       run: |
-        pytest -vv --forked --durations=0 ${{ matrix.testmarker }} tests
+        pytest -vv --forked ${{ matrix.workers && format('-n {0}', matrix.workers) || '' }} --durations=0 ${{ matrix.testmarker }} tests
