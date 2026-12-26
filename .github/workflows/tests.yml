@@ -11,7 +11,52 @@ env:
   MKL_NUM_THREADS: 2
 
 jobs:
+  # Test impact: the tests a pull request can affect, picked by Auryn
+  # (https://github.com/FalkorDB/auryn-test-impact) from the code each test case ran on main, as
+  # recorded by test-impact.yml. This job only parses the change and never runs its code.
+  # Every test runs when it can't tell (a dependency or build file change, no recording yet,
+  # or it fails). Off for one pull request with [all tests] in the commit message, for all with
+  # the repository variable TEST_IMPACT=off.
+  test_impact:
+    name: Test impact
+    if: github.event_name == 'pull_request' && vars.TEST_IMPACT != 'off'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write  # replaces the pull request's cache entry instead of piling them up
+    outputs:
+      # no plugin (the step failed): every test runs
+      run-all: ${{ steps.auryn.outputs.pytest-plugin-dir == '' || steps.auryn.outputs.run-all != 'false' }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 2  # the pull request's merge commit and both its parents
+    - name: Check the commit message
+      id: message
+      run: |
+        if grep -qF '[all tests]' <<< "$(git log -1 --format=%B HEAD^2)"; then
+          echo "all=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Select tests
+      id: auryn
+      if: steps.message.outputs.all != 'true'
+      uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
+      continue-on-error: true
+      with:
+        auryn-version: 1.9.13
+        comment: false
+    - name: Upload the selection
+      if: steps.auryn.outputs.pytest-plugin-dir != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: test-impact
+        path: ${{ steps.auryn.outputs.pytest-plugin-dir }}
+        retention-days: 1
+
   test:
+    needs: test_impact
+    # also when test_impact is skipped (pushes) or fails: every test runs then
+    if: ${{ !cancelled() }}
     name: Run tests on ${{ matrix.os }} with Python ${{ matrix.python }}
     strategy:
       matrix:
@@ -119,10 +164,25 @@ jobs:
         PYTHONDONTWRITEBYTECODE: 1
       run: |
         pytest -vv tests
+    - name: Download the tests the change can reach
+      if: needs.test_impact.result == 'success' && needs.test_impact.outputs.run-all == 'false'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: test-impact
+        path: ${{ runner.temp }}/auryn-select
     - name: Run '${{ matrix.testmarker }}' tests on Linux / Mac
       if: ${{ !startsWith(matrix.os, 'windows') }}
       env:
         LD_PRELOAD: /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
         PYTHONDONTWRITEBYTECODE: 1
+        ALL: ${{ needs.test_impact.result != 'success' || needs.test_impact.outputs.run-all != 'false' }}
+        SELECT: ${{ runner.temp }}/auryn-select
       run: |
-        pytest -vv --forked ${{ matrix.workers && format('-n {0}', matrix.workers) || '' }} --durations=0 ${{ matrix.testmarker }} tests
+        if [ "$ALL" = true ]; then
+          pytest -vv --forked ${{ matrix.workers && format('-n {0}', matrix.workers) || '' }} --durations=0 ${{ matrix.testmarker }} tests
+        elif [ -s "$SELECT/auryn_tests.txt" ]; then
+          # the plugin collects the selected test files and keeps the selected tests
+          PYTHONPATH="$SELECT" pytest -vv --forked ${{ matrix.workers && format('-n {0}', matrix.workers) || '' }} --durations=0 ${{ matrix.testmarker }} -p auryn_select
+        else
+          echo "Test impact: no test runs the changed code"
+        fi

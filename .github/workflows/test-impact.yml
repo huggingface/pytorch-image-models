@@ -1,0 +1,102 @@
+name: Test impact
+
+# Records which code each test case runs, in shards like the test matrix in tests.yml and merged
+# into one recording. On a pull request, the test_impact job in tests.yml then picks the cases the
+# change can reach, and the test jobs run only those. The first run records every test; later
+# pushes re-record only the tests a push affects. Off with the repository variable TEST_IMPACT=off.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # one recording at a time: each starts from the last one's
+  group: test-impact
+  cancel-in-progress: false
+
+jobs:
+  shard:
+    name: Record ${{ matrix.name }}
+    if: github.repository == 'huggingface/pytorch-image-models' && vars.TEST_IMPACT != 'off'
+    strategy:
+      fail-fast: false
+      matrix:
+        # together, every test tests.yml runs; the TorchScript tests where they run
+        include:
+          - {name: other, args: '-k "not test_models"'}
+          - {name: base, args: '-m base'}
+          - {name: forward, args: '-m forward'}
+          - {name: backward, args: '-m backward'}
+          - {name: cfg, args: '-m "cfg and not cfg_nonstd"'}
+          - {name: cfg_nonstd, args: '-m cfg_nonstd'}
+          - {name: torchscript, args: '-m torchscript', python: '3.10', torch: '1.13.0', vision: '0.14.0'}
+          - {name: features, args: '-m features'}
+          - {name: fxforward, args: '-m fxforward'}
+          - {name: fxbackward, args: '-m fxbackward'}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+    permissions:
+      contents: read
+      id-token: write  # mint an OIDC token to exchange for a short-lived HF Hub token
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v6
+      with:
+        python-version: ${{ matrix.python || '3.14' }}
+    - name: Install
+      run: |
+        sudo sed -i 's/azure\.//' /etc/apt/sources.list
+        sudo apt update
+        sudo apt install -y libgoogle-perftools4t64
+        python -m pip install --upgrade pip
+        pip install -r requirements-dev.txt pytest-cov
+        pip install --no-cache-dir torch==${{ matrix.torch || '2.16.0' }}+cpu torchvision==${{ matrix.vision || '0.29.2' }}+cpu --index-url https://download.pytorch.org/whl/cpu
+        pip install -r requirements.txt
+    - name: Force old numpy for old torch
+      if: ${{ matrix.torch == '1.13.0' }}
+      run: pip install --upgrade 'numpy<2.0'
+    - name: Cache HF hub downloads
+      if: matrix.name == 'base'  # only test_model_inference downloads weights
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/huggingface/hub
+        key: hf-hub-test-impact-${{ github.run_id }}
+        restore-keys: hf-hub-test-impact-
+    - name: Authenticate to HF hub (Trusted Publishers / OIDC)
+      run: |
+        if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+          echo "HF_OIDC_RESOURCE=rwightman" >> "$GITHUB_ENV"
+        fi
+    - name: Record test coverage
+      uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
+      env:
+        LD_PRELOAD: /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+        TIMEOUT: 600  # the per-test timeouts in test_models.py, with room for the coverage tracer
+      with:
+        auryn-version: 1.9.13
+        shard: ${{ matrix.name }}
+        # each test in a forked child, as in tests.yml: the workers would otherwise keep the memory
+        # of every model they built; two at a time, as more run out of memory
+        shard-args: --forked ${{ matrix.args }}
+        jobs: 2
+
+  merge:
+    name: Merge the recording
+    needs: shard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write  # keeps the recording in the Actions cache, replacing the previous entry
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
+      with:
+        auryn-version: 1.9.13
+        merge: true
+        shards: 10
