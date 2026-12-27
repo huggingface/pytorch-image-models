@@ -450,6 +450,9 @@ def save_config_for_hf(
         # maps label names -> descriptions
         hf_config['label_descriptions'] = label_descriptions
 
+    # num_classes is stored at the root (and in pretrained_cfg), where loaders take it from. Keeping it in model_args
+    # too breaks loaders that pass num_classes explicitly along with model_args (e.g. transformers TimmWrapper).
+    current_args.pop('num_classes', None)
     if current_args:
         hf_config['model_args'] = current_args
 
