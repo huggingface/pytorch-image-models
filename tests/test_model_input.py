@@ -407,6 +407,19 @@ def test_export_tracks_reset_pool_and_omits_in_memory_weight_source(tmp_path):
     torch.testing.assert_close(restored.fc.weight, model.fc.weight, rtol=0, atol=0)
 
 
+def test_export_num_classes_only_at_config_root(tmp_path):
+    # transformers TimmWrapper calls create_model(architecture, num_classes=..., **model_args)
+    model = timm.create_model('test_resnet', num_classes=7)
+    save_for_hf(model, tmp_path)
+    cfg = json.loads((tmp_path / 'config.json').read_text())
+    assert cfg['num_classes'] == 7
+    assert 'num_classes' not in cfg['model_args']
+    wrapped = timm.create_model(cfg['architecture'], num_classes=cfg['num_classes'], **cfg['model_args'])
+    assert wrapped.num_classes == 7
+    restored = timm.create_model('local-dir:' + str(tmp_path), pretrained=True)
+    assert restored.num_classes == 7
+
+
 @pytest.mark.parametrize('model_name,num_classes,pool', [
     ('test_byobnet', 3, 'max'),  # ClassifierHead pools, the model level global_pool str is not reset
     ('test_byobnet', 0, ''),
