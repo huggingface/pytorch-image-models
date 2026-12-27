@@ -739,7 +739,6 @@ class Gemma4VitEncoder(nn.Module):
             position_embedding_size=position_embedding_size,
             **dd,
         )
-        # flattened patch layout of the linear patch embed, used to adapt pretrained weights to other in_chans
         self._traits = dict(
             first_conv_linear_patch=dict(
                 patch_size=self.patch_size,
