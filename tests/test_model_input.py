@@ -363,7 +363,6 @@ def test_efficientformerv2_rectangular_resize_roundtrip(tmp_path):
     downsample_attn = model.stages[-1].downsample.attn
     with torch.no_grad():
         downsample_attn.attention_biases.normal_()
-        # Fill the cached eval biases before changing the key and query grids.
         model(torch.randn(1, 3, 224, 224))
     downsample_attn.attention_biases.requires_grad_(False)
     from_checkpoint = timm.create_model(

@@ -10,7 +10,7 @@ __all__ = ['TinyVit']
 
 import itertools
 from functools import partial
-from typing import Dict, List, Optional, Tuple, Union, Type, Any
+from typing import List, Optional, Tuple, Union, Type, Any
 
 import torch
 import torch.nn as nn
@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import LayerNorm2d, NormMlpClassifierHead, DropPath,\
     trunc_normal_, resize_rel_pos_bias_table_levit, use_fused_attn, calculate_drop_path_rates, get_device_dtype
+from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_module
@@ -214,7 +215,6 @@ class NormMlp(nn.Module):
 
 class Attention(torch.nn.Module):
     fused_attn: torch.jit.Final[bool]
-    attention_bias_cache: Dict[str, torch.Tensor]
 
     def __init__(
             self,
@@ -250,34 +250,12 @@ class Attention(torch.nn.Module):
             torch.empty((N, N), device=device, dtype=torch.long),
             persistent=False,
         )
-        self.attention_bias_cache = {}
 
         # TODO: skip init when on meta device when safe to do so
         self.reset_parameters()
 
-    @torch.no_grad()
-    def train(self, mode=True):
-        super().train(mode)
-        if self.attention_bias_cache:
-            self.attention_bias_cache = {}  # clear ab cache
-
-    def _apply(self, fn, *args, **kwargs):
-        self.attention_bias_cache = {}
-        return super()._apply(fn, *args, **kwargs)
-
-    def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
-            # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
-            self.attention_bias_cache.clear()
-            return self.attention_biases[:, self.attention_bias_idxs]
-        else:
-            device_key = str(device)
-            if device_key not in self.attention_bias_cache:
-                self.attention_bias_cache[device_key] = self.attention_biases[:, self.attention_bias_idxs]
-            return self.attention_bias_cache[device_key]
-
     def forward(self, x):
-        attn_bias = self.get_attention_biases(x.device)
+        attn_bias = get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
         B, N, _ = x.shape
         # Normalization
         x = self.norm(x)
@@ -320,7 +298,6 @@ class Attention(torch.nn.Module):
                     attention_offsets[offset] = len(attention_offsets)
                 idxs.append(attention_offsets[offset])
         self.attention_bias_idxs.copy_(torch.tensor(idxs, device=device, dtype=torch.long).view(N, N))
-        self.attention_bias_cache = {}
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""

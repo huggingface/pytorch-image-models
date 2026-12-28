@@ -122,6 +122,14 @@ def resize_rel_pos_bias_table_simple(
     return rel_pos_bias
 
 
+def get_rel_pos_bias_levit(bias_table: torch.Tensor, bias_index: torch.Tensor) -> torch.Tensor:
+    """Expand a LeViT-style (heads, offsets) table to (heads, queries, keys)."""
+    # index_select is faster on CPU than bias_table[:, bias_index].
+    return bias_table.index_select(1, bias_index.flatten()).view(
+        bias_table.size(0), bias_index.size(0), bias_index.size(1),
+    )
+
+
 def resize_rel_pos_bias_table_levit(
         position_bias_table,
         new_size,
