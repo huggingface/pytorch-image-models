@@ -15,7 +15,7 @@ Based on Apache 2.0 licensed code at https://github.com/snap-research/EfficientF
 
 Modifications and timm support by / Copyright 2022, Ross Wightman
 """
-from typing import Dict, List, Optional, Tuple, Type, Union
+from typing import List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -32,6 +32,7 @@ from timm.layers import (
     to_2tuple,
     ndgrid,
 )
+from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._manipulate import checkpoint_seq
@@ -54,7 +55,6 @@ EfficientFormer_depth = {
 
 
 class Attention(torch.nn.Module):
-    attention_bias_cache: Dict[str, torch.Tensor]
 
     def __init__(
             self,
@@ -88,28 +88,6 @@ class Attention(torch.nn.Module):
         rel_pos = (rel_pos[0] * resolution[1]) + rel_pos[1]
         self.attention_biases = torch.nn.Parameter(torch.zeros(num_heads, resolution[0] * resolution[1], **dd))
         self.register_buffer('attention_bias_idxs', rel_pos)
-        self.attention_bias_cache = {}  # per-device attention_biases cache (data-parallel compat)
-
-    @torch.no_grad()
-    def train(self, mode=True):
-        super().train(mode)
-        if self.attention_bias_cache:
-            self.attention_bias_cache = {}  # clear ab cache
-
-    def _apply(self, fn, *args, **kwargs):
-        self.attention_bias_cache = {}
-        return super()._apply(fn, *args, **kwargs)
-
-    def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
-            # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
-            self.attention_bias_cache.clear()
-            return self.attention_biases[:, self.attention_bias_idxs]
-        else:
-            device_key = str(device)
-            if device_key not in self.attention_bias_cache:
-                self.attention_bias_cache[device_key] = self.attention_biases[:, self.attention_bias_idxs]
-            return self.attention_bias_cache[device_key]
 
     def forward(self, x):  # x (B,N,C)
         B, N, C = x.shape
@@ -118,7 +96,7 @@ class Attention(torch.nn.Module):
         q, k, v = qkv.split([self.key_dim, self.key_dim, self.val_dim], dim=3)
 
         attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn + self.get_attention_biases(x.device)
+        attn = attn + get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
 
         attn = attn.softmax(dim=-1)
         x = (attn @ v).transpose(1, 2).reshape(B, N, self.val_attn_dim)

@@ -660,24 +660,29 @@ def test_pruned_efficientnet_in_chans(model_name):
 @pytest.mark.parametrize('img_size', [(448, 112), (224, 320)])
 def test_convit_rectangular_gpsa(img_size: tuple[int, int]) -> None:
     model = create_model('convit_tiny', img_size=img_size).eval()
-    with torch.no_grad():
-        model(torch.randn(1, 3, *img_size))
-
+    attn = model.blocks[0].attn
     width = model.patch_embed.grid_size[1]
-    offsets = model.blocks[0].attn.rel_indices[0, 0]
+    offsets = attn.rel_indices[0, 0]
     # (dx, dy, squared distance) from the first patch to its right and lower neighbors.
     torch.testing.assert_close(offsets[[1, width]], torch.tensor([[1., 0., 1.], [0., 1., 1.]]))
+
+    # Rebuilding non-persistent buffers after loading must restore the configured grid.
+    x = torch.randn(1, 3, *img_size)
+    with torch.no_grad():
+        expected = model(x)
+        attn.rel_indices.fill_(float('nan'))
+        attn.init_non_persistent_buffers()
+        torch.testing.assert_close(model(x), expected)
 
 
 @pytest.mark.base
 def test_convit_dtype_change_after_forward():
-    """GPSA.rel_indices is cached on the first forward; a dtype change afterwards must
-    still be picked up since the cached tensor's shape doesn't change."""
+    """GPSA relative positions follow the model dtype across forwards."""
     model = create_model('convit_tiny', pretrained=False)
     model.eval()
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
-        model(x)  # populate the rel_indices cache in float32
+        model(x)
     model.to(torch.bfloat16)
     with torch.no_grad():
         out = model(x.to(torch.bfloat16))
@@ -2983,59 +2988,23 @@ def test_swin_family_window_padding(model_name):
 
 
 @pytest.mark.base
-@pytest.mark.parametrize('model_name', [
-    'levit_128s', 'levit_conv_128s', 'efficientformer_l1', 'efficientformerv2_s0', 'tiny_vit_5m_224', 'efficientvit_m0',
-])
-def test_eval_refreshes_attention_bias_cache(model_name):
-    # A model that stays in eval mode while its weights change (e.g. an EMA copy between validation runs)
-    # must not keep using the attention biases cached from the previous weights once eval() is called again.
-    model = create_model(model_name).eval()
-    attn_modules = [m for m in model.modules() if hasattr(m, 'attention_bias_cache')]
-    assert attn_modules
-    x = torch.randn(1, *model.pretrained_cfg['input_size'])
-    with torch.no_grad():
-        model(x)
-        for m in attn_modules:
-            m.attention_biases.normal_()
-        model.eval()
-        model(x)
-        for m in attn_modules:
-            torch.testing.assert_close(
-                m.get_attention_biases(x.device),
-                m.attention_biases[:, m.attention_bias_idxs],
-            )
+def test_eval_attention_bias_after_weight_reload() -> None:
+    from timm.models.efficientformer import Attention
 
-
-@pytest.mark.base
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize('module_name, class_name, kwargs', [
-    ('efficientformer', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientformer_v2', 'Attention2d', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientformer_v2', 'Attention2dDownsample', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientvit_msra', 'CascadedGroupAttention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2,
-                                                       kernels=(3, 3))),
-    ('levit', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('levit', 'AttentionDownsample', dict(in_dim=16, out_dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('tiny_vit', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=(2, 2))),
-])
-def test_eval_attention_bias_cache_after_dtype_change(module_name, class_name, kwargs, dtype):
-    module = importlib.import_module(f'timm.models.{module_name}')
-    attention = getattr(module, class_name)(**kwargs)
+    # Reuse an eval model across checkpoints without calling eval() between loads.
+    kwargs = dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)
+    attention = Attention(**kwargs)
     attention.eval()
-    device = torch.device('cpu')
+    reference = Attention(**kwargs)
+    reference.eval()
+    x = torch.randn(1, 4, 16)
     with torch.no_grad():
-        cached = attention.get_attention_biases(device)
-        assert cached.dtype == torch.float32
-        attention.to(dtype=dtype)
-        refreshed = attention.get_attention_biases(device)
-        assert refreshed.dtype == dtype
-        torch.testing.assert_close(refreshed, attention.attention_biases[:, attention.attention_bias_idxs])
-        assert attention.get_attention_biases(device) is refreshed
-
-        attention.to(dtype=torch.float32)
-        restored = attention.get_attention_biases(device)
-        assert restored.dtype == torch.float32
-        torch.testing.assert_close(restored, attention.attention_biases[:, attention.attention_bias_idxs])
+        attention(x)
+        state = attention.state_dict()
+        state['attention_biases'] = torch.randn_like(state['attention_biases'])
+        attention.load_state_dict(state)
+        reference.load_state_dict(state)
+        torch.testing.assert_close(attention(x), reference(x))
 
 
 @pytest.mark.base
@@ -3053,7 +3022,6 @@ def test_eval_attention_bias_gradients(module_name, class_name, kwargs):
     module = importlib.import_module(f'timm.models.{module_name}')
     attention = getattr(module, class_name)(**kwargs)
     attention.eval()
-    device = torch.device('cpu')
     spatial = module_name in ('efficientformer_v2', 'efficientvit_msra')
     x = torch.randn((2, 16, 2, 2) if spatial else (2, 4, 16))
     # Independent attribution passes need fresh graphs, including after a no-grad inference pass.
@@ -3064,13 +3032,9 @@ def test_eval_attention_bias_gradients(module_name, class_name, kwargs):
         assert torch.isfinite(attention.attention_biases.grad).all()
     with torch.no_grad():
         attention(x)
-        cached = attention.get_attention_biases(device)
-        assert attention.get_attention_biases(device) is cached
     attention.zero_grad(set_to_none=True)
     attention(x).square().mean().backward()
     assert attention.attention_biases.grad is not None
-    # A grad-enabled forward drops the cache, the biases may be updated before the next no-grad forward.
-    assert not attention.attention_bias_cache
 
 
 @pytest.mark.base
@@ -3085,24 +3049,7 @@ def test_eval_attention_forward_after_dtype_change():
         attention.attention_biases.normal_()
         reference = deepcopy(attention).to(dtype=torch.bfloat16)
         expected = reference(x.to(dtype=torch.bfloat16))
-        attention(x)  # populate the float32 eval cache
+        attention(x)
         attention.to(dtype=torch.bfloat16)
         actual = attention(x.to(dtype=torch.bfloat16))
         torch.testing.assert_close(actual, expected)
-
-
-@pytest.mark.base
-def test_attention_bias_cache_apply_preserves_recurse_argument():
-    from inspect import signature
-    from timm.models.efficientformer import Attention
-
-    if 'recurse' not in signature(torch.nn.Module._apply).parameters:
-        pytest.skip('This PyTorch version does not support the recurse argument')
-
-    attention = Attention(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)
-    attention.eval()
-    attention.get_attention_biases(torch.device('cpu'))
-    attention._apply(lambda tensor: tensor.double() if tensor.is_floating_point() else tensor, recurse=False)
-    assert not attention.attention_bias_cache
-    assert attention.attention_biases.dtype == torch.float64
-    assert attention.qkv.weight.dtype == torch.float32
