@@ -32,7 +32,7 @@ import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_STD, IMAGENET_DEFAULT_MEAN
 from timm.layers import to_ntuple, to_2tuple, get_act_layer, DropPath, trunc_normal_, ndgrid, get_device_dtype
-from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._manipulate import checkpoint, checkpoint_seq
@@ -218,7 +218,7 @@ class Downsample(nn.Module):
         return x.reshape(B, -1, C)
 
 
-class Attention(nn.Module):
+class Attention(LevitAttentionBias):
 
     def __init__(
             self,
@@ -283,10 +283,11 @@ class Attention(nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     def forward(self, x):  # x (B,C,H,W)
-        attn_bias = get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn_bias = self.get_attention_biases()
         if self.use_conv:
             B, C, H, W = x.shape
             q, k, v = self.qkv(x).view(
@@ -312,7 +313,7 @@ class Attention(nn.Module):
         return x
 
 
-class AttentionDownsample(nn.Module):
+class AttentionDownsample(LevitAttentionBias):
 
     def __init__(
             self,
@@ -397,10 +398,11 @@ class AttentionDownsample(nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     def forward(self, x):
-        attn_bias = get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn_bias = self.get_attention_biases()
         if self.use_conv:
             B, C, H, W = x.shape
             HH, WW = (H - 1) // self.stride + 1, (W - 1) // self.stride + 1

@@ -231,8 +231,13 @@ def unfreeze(root_module, submodules=[], include_bn_running_stats=True):
     _freeze_unfreeze(root_module, submodules, include_bn_running_stats=include_bn_running_stats, mode="unfreeze")
 
 
-def reparameterize_model(model: torch.nn.Module, inplace=False) -> torch.nn.Module:
+def reparameterize_model(
+        model: torch.nn.Module,
+        inplace: bool = False,
+        *,
+        materialize_attention_bias: bool = False,
+) -> torch.nn.Module:
     """Fuse / re-parameterize a model for inference, see ``timm.models.reparameterize_model``."""
     # local import to avoid a circular import (timm.utils -> timm.models)
     from timm.models._manipulate import reparameterize_model as _reparameterize_model
-    return _reparameterize_model(model, inplace=inplace)
+    return _reparameterize_model(model, inplace=inplace, materialize_attention_bias=materialize_attention_bias)

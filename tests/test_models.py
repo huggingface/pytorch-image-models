@@ -2443,6 +2443,32 @@ def test_reparameterize_model_dtype(model_name: str) -> None:
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('model_name', [
+    'levit_128s', 'efficientformer_l1', 'efficientformerv2_s0', 'efficientvit_m0', 'tiny_vit_5m_224',
+])
+@torch.no_grad()
+def test_materialize_attention_bias(model_name: str) -> None:
+    from timm.utils import reparameterize_model
+
+    model = create_model(model_name).eval()
+    for module in model.modules():
+        if hasattr(module, 'attention_biases'):
+            module.attention_biases.normal_()
+    fused = reparameterize_model(model)
+    deployed = reparameterize_model(model, materialize_attention_bias=True)
+    x = torch.randn(1, 3, 224, 224)
+    expected = fused(x)
+    torch.testing.assert_close(deployed(x), expected, rtol=0, atol=0)
+
+    biases = {k: v for k, v in deployed.named_buffers() if k.endswith('attention_biases')}
+    assert biases and all(b.ndim == 3 for b in biases.values())
+    assert biases.keys() <= dict(fused.named_parameters()).keys()
+    assert not any(k.endswith('attention_bias_idxs') for k, _ in deployed.named_buffers())
+    reparameterize_model(deployed, inplace=True, materialize_attention_bias=True)
+    torch.testing.assert_close(deployed(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name, kwargs', [
     ('efficientvim_m1', dict(embed_dim=(16, 24, 32), depths=(1, 1, 1), state_dim=(4, 4, 4))),
     ('efficientvim_m1_dist', dict(embed_dim=(16, 24, 32), depths=(1, 1, 1), state_dim=(4, 4, 4))),

@@ -41,7 +41,7 @@ from timm.layers import (
     ndgrid,
     resize_rel_pos_bias_table_levit,
 )
-from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._input import _spatial_size, get_pretrained_input_size, update_model_input_size
@@ -128,7 +128,7 @@ class ConvNorm(nn.Module):
         return x
 
 
-class Attention2d(torch.nn.Module):
+class Attention2d(LevitAttentionBias):
 
     def __init__(
             self,
@@ -209,7 +209,8 @@ class Attention2d(torch.nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     @torch.no_grad()
     def set_resolution(self, resolution: Tuple[int, int]) -> None:
@@ -223,6 +224,8 @@ class Attention2d(torch.nn.Module):
             resolution = _strided_size(resolution, self.stride)
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.attention_biases = nn.Parameter(
             _resize_attention_bias(self.attention_biases, self.resolution, resolution),
             requires_grad=self.attention_biases.requires_grad,
@@ -243,7 +246,7 @@ class Attention2d(torch.nn.Module):
         v = v.reshape(B, self.num_heads, -1, self.N).permute(0, 1, 3, 2)
 
         attn = (q @ k) * self.scale
-        attn = attn + get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn = attn + self.get_attention_biases()
         attn = self.talking_head1(attn)
         attn = attn.softmax(dim=-1)
         attn = self.talking_head2(attn)
@@ -280,7 +283,7 @@ class LocalGlobalQuery(torch.nn.Module):
         return q
 
 
-class Attention2dDownsample(torch.nn.Module):
+class Attention2dDownsample(LevitAttentionBias):
 
     def __init__(
             self,
@@ -356,7 +359,8 @@ class Attention2dDownsample(torch.nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     @torch.no_grad()
     def set_resolution(self, resolution: Tuple[int, int]) -> None:
@@ -367,6 +371,8 @@ class Attention2dDownsample(torch.nn.Module):
         """
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.attention_biases = nn.Parameter(
             _resize_attention_bias(self.attention_biases, self.resolution, resolution),
             requires_grad=self.attention_biases.requires_grad,
@@ -387,7 +393,7 @@ class Attention2dDownsample(torch.nn.Module):
         v = v.reshape(B, self.num_heads, -1, self.N).permute(0, 1, 3, 2)
 
         attn = (q @ k) * self.scale
-        attn = attn + get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn = attn + self.get_attention_biases()
         attn = attn.softmax(dim=-1)
 
         x = (attn @ v).transpose(2, 3)

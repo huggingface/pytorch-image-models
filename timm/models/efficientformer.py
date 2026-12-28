@@ -32,7 +32,7 @@ from timm.layers import (
     to_2tuple,
     ndgrid,
 )
-from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._manipulate import checkpoint_seq
@@ -54,7 +54,7 @@ EfficientFormer_depth = {
 }
 
 
-class Attention(torch.nn.Module):
+class Attention(LevitAttentionBias):
 
     def __init__(
             self,
@@ -96,7 +96,7 @@ class Attention(torch.nn.Module):
         q, k, v = qkv.split([self.key_dim, self.key_dim, self.val_dim], dim=3)
 
         attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn + get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn = attn + self.get_attention_biases()
 
         attn = attn.softmax(dim=-1)
         x = (attn @ v).transpose(1, 2).reshape(B, N, self.val_attn_dim)

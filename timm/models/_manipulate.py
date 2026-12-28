@@ -408,7 +408,12 @@ def reinit_non_persistent_buffers(model: nn.Module) -> List[str]:
     return reinitialized
 
 
-def reparameterize_model(model: nn.Module, inplace: bool = False) -> nn.Module:
+def reparameterize_model(
+        model: nn.Module,
+        inplace: bool = False,
+        *,
+        materialize_attention_bias: bool = False,
+) -> nn.Module:
     """Fuse / re-parameterize a model for inference.
 
     Walks the module tree and, for each child that supports it, replaces it with ``child.fuse()`` or calls
@@ -417,6 +422,9 @@ def reparameterize_model(model: nn.Module, inplace: bool = False) -> nn.Module:
     Args:
         model: Model to re-parameterize.
         inplace: Modify the model directly, otherwise a deep copy is converted and returned.
+        materialize_attention_bias: Expand LeViT-style bias tables into fixed buffers for eager inference.
+            Apply after loading weights and setting the final resolution. This changes the state dict
+            and can substantially increase memory use at larger resolutions.
 
     Returns:
         The re-parameterized model.
@@ -424,7 +432,9 @@ def reparameterize_model(model: nn.Module, inplace: bool = False) -> nn.Module:
     if not inplace:
         model = deepcopy(model)
 
-    def _fuse(m):
+    def _fuse(m: nn.Module) -> None:
+        if materialize_attention_bias and hasattr(m, 'materialize_attention_bias'):
+            m.materialize_attention_bias()
         for child_name, child in m.named_children():
             if hasattr(child, 'fuse'):
                 setattr(m, child_name, child.fuse())
