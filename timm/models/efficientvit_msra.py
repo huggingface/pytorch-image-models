@@ -24,7 +24,7 @@ from timm.layers import (
     to_2tuple,
     resize_rel_pos_bias_table_levit,
 )
-from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._input import update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -162,7 +162,7 @@ class ConvMlp(torch.nn.Module):
         return x
 
 
-class CascadedGroupAttention(torch.nn.Module):
+class CascadedGroupAttention(LevitAttentionBias):
     r""" Cascaded Group Attention.
 
     Args:
@@ -238,7 +238,8 @@ class CascadedGroupAttention(torch.nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     def set_resolution(self, resolution: int) -> None:
         """Update the (window) resolution, resize the attention biases & regenerate the bias index.
@@ -248,6 +249,8 @@ class CascadedGroupAttention(torch.nn.Module):
         """
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.resolution = resolution
         N = resolution * resolution
         with torch.no_grad():
@@ -263,7 +266,7 @@ class CascadedGroupAttention(torch.nn.Module):
         feats_in = x.chunk(len(self.qkvs), dim=1)
         feats_out = []
         feat = feats_in[0]
-        attn_bias = get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn_bias = self.get_attention_biases()
         for head_idx, (qkv, dws) in enumerate(zip(self.qkvs, self.dws)):
             if head_idx > 0:
                 feat = feat + feats_in[head_idx]

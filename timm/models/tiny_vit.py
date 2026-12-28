@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import LayerNorm2d, NormMlpClassifierHead, DropPath,\
     trunc_normal_, resize_rel_pos_bias_table_levit, use_fused_attn, calculate_drop_path_rates, get_device_dtype
-from timm.layers.pos_embed_rel import get_rel_pos_bias_levit
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_module
@@ -213,7 +213,7 @@ class NormMlp(nn.Module):
         return x
 
 
-class Attention(torch.nn.Module):
+class Attention(LevitAttentionBias):
     fused_attn: torch.jit.Final[bool]
 
     def __init__(
@@ -255,7 +255,7 @@ class Attention(torch.nn.Module):
         self.reset_parameters()
 
     def forward(self, x):
-        attn_bias = get_rel_pos_bias_levit(self.attention_biases, self.attention_bias_idxs)
+        attn_bias = self.get_attention_biases()
         B, N, _ = x.shape
         # Normalization
         x = self.norm(x)
@@ -301,7 +301,8 @@ class Attention(torch.nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
 
 class TinyVitBlock(nn.Module):

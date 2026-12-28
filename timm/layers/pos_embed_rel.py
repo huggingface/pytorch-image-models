@@ -122,12 +122,27 @@ def resize_rel_pos_bias_table_simple(
     return rel_pos_bias
 
 
-def get_rel_pos_bias_levit(bias_table: torch.Tensor, bias_index: torch.Tensor) -> torch.Tensor:
-    """Expand a LeViT-style (heads, offsets) table to (heads, queries, keys)."""
-    # index_select is faster on CPU than bias_table[:, bias_index].
-    return bias_table.index_select(1, bias_index.flatten()).view(
-        bias_table.size(0), bias_index.size(0), bias_index.size(1),
-    )
+class LevitAttentionBias(nn.Module):
+    """Base for attention layers with a LeViT-style (heads, offsets) bias table."""
+
+    def get_attention_biases(self) -> torch.Tensor:
+        index = self.attention_bias_idxs
+        if index is None:
+            return self.attention_biases
+        # index_select is faster on CPU than bias_table[:, bias_index].
+        return self.attention_biases.index_select(1, index.flatten()).view(
+            self.attention_biases.size(0), index.size(0), index.size(1),
+        )
+
+    @torch.no_grad()
+    def materialize_attention_bias(self) -> None:
+        """Replace the learned table and indices with a fixed inference buffer."""
+        if self.attention_bias_idxs is None:
+            return
+        expanded = self.get_attention_biases()
+        del self.attention_biases
+        self.register_buffer('attention_biases', expanded)
+        self.attention_bias_idxs = None
 
 
 def resize_rel_pos_bias_table_levit(
