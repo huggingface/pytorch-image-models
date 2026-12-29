@@ -1,74 +1,65 @@
 # Installation
 
-Before you start, you'll need to set up your environment and install the appropriate packages. `timm` requires **Python 3.10 or newer**.
+`timm` requires **Python 3.10 or newer**.
 
 ## Virtual Environment
 
-You should install `timm` in a [virtual environment](https://docs.python.org/3/library/venv.html) to keep things tidy and avoid dependency conflicts.
+A [virtual environment](https://docs.python.org/3/library/venv.html) keeps your project's dependencies separate
+from other Python packages. The following commands use a Bash shell.
 
-1. Create and navigate to your project directory:
+1. Create a project directory and enter it.
 
    ```bash
    mkdir ~/my-project
    cd ~/my-project
    ```
 
-2. Start a virtual environment inside your directory:
+2. Create a virtual environment inside the directory.
 
    ```bash
    python -m venv .env
    ```
 
-3. Activate and deactivate the virtual environment with the following commands:
+3. Activate the environment.
 
    ```bash
-   # Activate the virtual environment
    source .env/bin/activate
-   
-   # Deactivate the virtual environment
-   source .env/bin/deactivate
    ```
 
-Once you've created your virtual environment, you can install `timm` in it.
+Keep the environment active while installing and using `timm`. Run `deactivate` when you're finished.
 
 ## Using pip
 
-The most straightforward way to install `timm` is with pip:
+Install the latest release from PyPI.
 
 ```bash
-pip install timm
+python -m pip install timm
 ```
 
-Alternatively, you can install `timm` from GitHub directly to get the latest, bleeding-edge version:
+To try changes on the `main` branch before the next release, install directly from GitHub.
 
 ```bash
-pip install git+https://github.com/rwightman/pytorch-image-models.git
-```
-
-Run the following command to check if `timm` has been properly installed:
-
-```bash
-python -c "from timm import list_models; print(list_models(pretrained=True)[:5])"
-```
-
-This command lists the first five pretrained models available in `timm` (which are sorted alphebetically). You should see the following output:
-
-```python
-['adv_inception_v3', 'bat_resnext26ts', 'beit_base_patch16_224', 'beit_base_patch16_224_in22k', 'beit_base_patch16_384']
+python -m pip install git+https://github.com/huggingface/pytorch-image-models.git
 ```
 
 ## From Source
 
-Building `timm` from source lets you make changes to the code base. To install from the source, clone the repository and install with the following commands:
+To modify `timm` or run the [training, validation and inference scripts](training_script), clone the
+repository and install it in editable mode.
 
 ```bash
-git clone https://github.com/rwightman/pytorch-image-models.git
+git clone https://github.com/huggingface/pytorch-image-models.git
 cd pytorch-image-models
-pip install -e .
+python -m pip install -e .
 ```
 
-Again, you can check if `timm` was properly installed with the following command:
+## Check the installation
+
+Run this command to print the installed version and a few model names with pretrained weights.
+The list varies by release. This check doesn't download any weights.
 
 ```bash
-python -c "from timm import list_models; print(list_models(pretrained=True)[:5])"
+python -c "import timm; print(timm.__version__); print(timm.list_models(pretrained=True)[:5])"
 ```
+
+See the [Quickstart](quickstart) to load a model and classify an image.
