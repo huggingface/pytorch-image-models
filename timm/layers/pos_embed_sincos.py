@@ -527,6 +527,25 @@ def apply_keep_indices_nlc(
     return pos_embed.gather(-2, keep_indices)
 
 
+@register_notrace_function
+@torch.fx.wrap
+def _select_rope_tokens(
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        keep_indices: Optional[torch.Tensor],
+        pos_embed_has_batch: bool = False,
+) -> torch.Tensor:
+    """Align RoPE with selected patches, preserving depth for mixed EVA and heads for NaFlex."""
+    if keep_indices is None:
+        return rope
+    rope = apply_keep_indices_nlc(x, rope, keep_indices.clamp_min(0), pos_embed_has_batch=pos_embed_has_batch)
+    if rope.ndim == 3:  # shared axial positions, add the head axis
+        return rope.unsqueeze(1)
+    if rope.ndim == 5:  # EVA stores all mixed RoPE blocks with depth first
+        return rope.transpose(0, 1)
+    return rope  # per-block (B, heads, N, C)
+
+
 def build_rotary_pos_embed(
         feat_shape: List[int],
         bands: Optional[torch.Tensor] = None,

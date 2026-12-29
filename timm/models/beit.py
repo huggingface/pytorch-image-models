@@ -55,6 +55,7 @@ from timm.layers import (
     get_device_dtype,
     PatchEmbed,
     Mlp,
+    apply_patch_mask,
     SwiGLU,
     LayerNorm,
     DropPath,
@@ -71,10 +72,14 @@ from timm.layers import (
 from ._input import update_model_args, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._helpers import _filter_mask_token
 from ._manipulate import checkpoint
 from ._registry import generate_default_cfgs, register_model
 
 __all__ = ['Beit']
+
+# FX leaf called by name from this module, torch.fx.wrap on the definition only covers its own module
+torch.fx.wrap('apply_patch_mask')
 
 
 def gen_relative_position_index(window_size: Tuple[int, int], device=None) -> torch.Tensor:
@@ -551,6 +556,8 @@ class Beit(nn.Module):
             use_fc_norm: Optional[bool] = None,
             device=None,
             dtype=None,
+            *,
+            mask_token: bool = False,
     ):
         """Initialize BEiT model.
 
@@ -577,6 +584,7 @@ class Beit(nn.Module):
             use_abs_pos_emb: If True, use absolute position embeddings.
             use_rel_pos_bias: If True, use relative position bias in attention.
             use_shared_rel_pos_bias: If True, share relative position bias across layers.
+            mask_token: Add a learnable mask token for masked image modelling (see `patch_mask` in forward_features).
             head_init_scale: Scale factor for head initialization.
             use_fc_norm: Normalize after pooling instead of before, if None, enabled when global_pool == 'avg'.
         """
@@ -601,7 +609,7 @@ class Beit(nn.Module):
         r = self.patch_embed.feat_ratio() if hasattr(self.patch_embed, 'feat_ratio') else patch_size
 
         self.cls_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd))
-        # self.mask_token = nn.Parameter(torch.empty(1, 1, embed_dim))
+        self.mask_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd)) if mask_token else None
         self.pos_embed = nn.Parameter(torch.empty(1, num_patches + 1, embed_dim, **dd)) if use_abs_pos_emb else None
         self.pos_drop = nn.Dropout(p=pos_drop_rate)
 
@@ -656,6 +664,8 @@ class Beit(nn.Module):
         if self.pos_embed is not None:
             trunc_normal_(self.pos_embed, std=.02)
         trunc_normal_(self.cls_token, std=.02)
+        if self.mask_token is not None:
+            nn.init.zeros_(self.mask_token)
 
         self.fix_init_weight()
 
@@ -730,7 +740,7 @@ class Beit(nn.Module):
         Returns:
             Set of parameter names to exclude from weight decay.
         """
-        nwd = {'pos_embed', 'cls_token'}
+        nwd = {'pos_embed', 'cls_token', 'mask_token'}
         for n, _ in self.named_parameters():
             if 'relative_position_bias_table' in n:
                 nwd.add(n)
@@ -756,7 +766,7 @@ class Beit(nn.Module):
             Dictionary mapping group names to regex patterns.
         """
         matcher = dict(
-            stem=r'^cls_token|pos_embed|patch_embed|rel_pos_bias',  # stem and embed
+            stem=r'^cls_token|mask_token|pos_embed|patch_embed|rel_pos_bias',  # stem and embed
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))],
         )
         return matcher
@@ -796,6 +806,7 @@ class Beit(nn.Module):
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
         """Forward pass that returns intermediate feature maps.
 
@@ -807,6 +818,7 @@ class Beit(nn.Module):
             stop_early: If True, stop at last selected intermediate.
             output_fmt: Output format ('NCHW' or 'NLC').
             intermediates_only: If True, only return intermediate features.
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
 
         Returns:
             If intermediates_only is True, returns list of intermediate tensors.
@@ -820,6 +832,7 @@ class Beit(nn.Module):
         # forward pass
         B, _, height, width = x.shape
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
         if self.pos_embed is not None:
             x = x + self.pos_embed
@@ -884,16 +897,23 @@ class Beit(nn.Module):
             self.reset_classifier(0, '')
         return take_indices
 
-    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_features(
+            self,
+            x: torch.Tensor,
+            patch_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Forward pass through feature extraction layers.
 
         Args:
             x: Input tensor of shape (batch_size, channels, height, width).
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token
+                before the position embedding is added (BEiT, SimMIM style).
 
         Returns:
             Feature tensor of shape (batch_size, num_tokens, embed_dim).
         """
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
         if self.pos_embed is not None:
             x = x + self.pos_embed
@@ -924,16 +944,17 @@ class Beit(nn.Module):
         x = self.head_drop(x)
         return x if pre_logits else self.head(x)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, patch_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Forward pass through the model.
 
         Args:
             x: Input tensor of shape (batch_size, channels, height, width).
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
 
         Returns:
             Logits tensor of shape (batch_size, num_classes).
         """
-        x = self.forward_features(x)
+        x = self.forward_features(x, patch_mask=patch_mask)
         x = self.forward_head(x)
         return x
 
@@ -1078,6 +1099,8 @@ def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: nn.Module, 
                     new_bias_shape=m.relative_position_bias_table.shape,
                 )
         out_dict[k] = v
+
+    _filter_mask_token(out_dict, getattr(model, 'mask_token', None))
     return out_dict
 
 

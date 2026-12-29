@@ -114,6 +114,21 @@ def _load_npz_checkpoint(
     return weights
 
 
+def _filter_mask_token(
+        state_dict: Dict[str, torch.Tensor],
+        mask_token: Optional[torch.Tensor],
+        key: str = 'mask_token',
+) -> None:
+    """Adapt optional mask tokens in the converted model state dict for strict loading."""
+    if mask_token is None:
+        state_dict.pop(key, None)
+    elif key in state_dict:
+        # Original DINOv2 uses (1, C), native checkpoints use (1, 1, C).
+        state_dict[key] = state_dict[key].reshape_as(mask_token)
+    else:
+        state_dict[key] = mask_token.detach().clone()
+
+
 if hasattr(str, 'removeprefix'):
     _remove_prefix = str.removeprefix
 else:

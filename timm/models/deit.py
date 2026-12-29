@@ -61,7 +61,7 @@ class VisionTransformerDistilled(VisionTransformer):
     @torch.jit.ignore
     def group_matcher(self, coarse=False):
         return dict(
-            stem=r'^cls_token|pos_embed|patch_embed|dist_token',
+            stem=r'^cls_token|mask_token|pos_embed|patch_embed|dist_token',
             blocks=[
                 (r'^blocks\.(\d+)', None),
                 (r'^norm', (99999,))]  # final norm w/ last block

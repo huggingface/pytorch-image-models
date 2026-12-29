@@ -46,14 +46,18 @@ from timm.layers import (
     to_2tuple,
     get_act_layer,
     get_norm_layer,
-    apply_keep_indices_nlc,
+    apply_patch_mask,
+    keep_indices_valid,
     disable_compiler,
     calculate_drop_path_rates,
 )
+from timm.layers.patch_dropout import _check_patch_selection
+from timm.layers.pos_embed_sincos import _select_rope_tokens
 from ._input import update_model_args
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function, register_notrace_module
+from ._helpers import _filter_mask_token
 from ._manipulate import checkpoint, named_apply
 from ._registry import register_model, generate_default_cfgs
 from .eva import EvaBlock
@@ -63,6 +67,51 @@ __all__ = ['NaFlexVitCfg', 'NaFlexVit']
 
 
 _logger = logging.getLogger(__name__)
+
+# FX leaf called by name from this module, torch.fx.wrap on the definition only covers its own module
+torch.fx.wrap('apply_patch_mask')
+torch.fx.wrap('_check_patch_selection')
+torch.fx.wrap('_select_rope_tokens')
+
+
+@register_notrace_function
+@torch.fx.wrap
+def _resolve_dense_attn_mask(
+        attn_mask: Optional[torch.Tensor],
+        patch_valid: Optional[torch.Tensor],
+        num_prefix_tokens: int,
+        key_only: bool,
+        dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Resolve an optional mask at runtime, including when FX traces it as a placeholder."""
+    if attn_mask is not None:
+        return attn_mask
+    return create_attention_mask(
+        patch_valid, num_prefix_tokens=num_prefix_tokens, symmetric=not key_only,
+        q_len=1 if key_only else None, dtype=dtype,
+    )
+
+
+@register_notrace_function
+@torch.fx.wrap
+def _select_naflex_patch_info(
+        keep_indices: Optional[torch.Tensor],
+        patch_valid: Optional[torch.Tensor],
+        patch_coord: Optional[torch.Tensor],
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Select patch validity and coordinates of the kept tokens, a no-op when keep_indices is None.
+
+    The kept validity follows the shared rule for ragged keep sets (`keep_indices_valid`), empty slots (-1 or
+    pointing at padding) are invalid.
+    """
+    if keep_indices is None:
+        return patch_valid, patch_coord
+    if patch_valid is not None:
+        patch_valid = keep_indices_valid(keep_indices, patch_valid)
+    if patch_coord is not None:
+        index = keep_indices.clamp(min=0).unsqueeze(-1).expand(-1, -1, patch_coord.shape[-1])
+        patch_coord = patch_coord.gather(1, index)
+    return patch_valid, patch_coord
 
 
 @dataclass
@@ -172,6 +221,9 @@ class NaFlexVitCfg:
 
     # Variable patch size support
     enable_patch_interpolator: bool = False  # Enable dynamic patch size support
+
+    # Masked image modeling
+    mask_token: bool = False  # Add embeds.mask_token for patch_mask inputs
 
 
 def _overlay_kwargs(cfg: NaFlexVitCfg, **kwargs) -> NaFlexVitCfg:
@@ -465,6 +517,8 @@ class NaFlexEmbeds(nn.Module):
             channels_last: bool = True,
             device=None,
             dtype=None,
+            *,
+            mask_token: bool = False,
     ) -> None:
         """Initialize NaFlexEmbeds module.
 
@@ -476,6 +530,7 @@ class NaFlexEmbeds(nn.Module):
             proj_bias: Whether to use bias in projection layers.
             class_token: Whether to include a class token.
             reg_tokens: Number of register tokens to include.
+            mask_token: Whether to include a learnable mask token for masked image modelling (patch_mask).
             dynamic_img_pad: Whether to enable dynamic padding for variable resolution.
             default_img_size: Default image size for position embedding grid calculation.
             pos_embed: Type of position embedding ('learned', 'factorized', 'none').
@@ -514,6 +569,7 @@ class NaFlexEmbeds(nn.Module):
         # Create class and register tokens
         self.cls_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd)) if class_token else None
         self.reg_token = nn.Parameter(torch.empty(1, reg_tokens, embed_dim, **dd)) if reg_tokens else None
+        self.mask_token = nn.Parameter(torch.empty(1, 1, embed_dim, **dd)) if mask_token else None
 
         # Calculate grid size and number of patches
         self.default_img_size: Optional[Tuple[int, int]] = None
@@ -612,6 +668,8 @@ class NaFlexEmbeds(nn.Module):
             nn.init.normal_(self.cls_token, std=1e-6)
         if self.reg_token is not None:
             nn.init.normal_(self.reg_token, std=1e-6)
+        if self.mask_token is not None:
+            nn.init.zeros_(self.mask_token)
         if self.pos_embed is not None:
             nn.init.normal_(self.pos_embed, std=.02)
         if self.pos_embed_y is not None:
@@ -957,6 +1015,7 @@ class NaFlexEmbeds(nn.Module):
             x: torch.Tensor,
             patch_coord: Optional[torch.Tensor] = None,
             patch_valid: Optional[torch.Tensor] = None,
+            patch_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[int, int]]]:
         """Forward pass for patch embedding with position encoding.
 
@@ -967,6 +1026,8 @@ class NaFlexEmbeds(nn.Module):
                 - [B, N, Ph, Pw, C] for pre-patchified linear mode (variable patch size)
             patch_coord: Optional patch coordinates [B, N, 2] for NaFlex mode.
             patch_valid: Optional validity mask for patches [B, N] for NaFlex mode.
+            patch_mask: Optional bool mask [B, N] (or [B, H, W] in standard mode), True replaces the patch embedding
+                with mask_token before the position embedding is added. Padding patches are never replaced.
 
         Returns:
             Tuple of (embedded_tensor, grid_size) where:
@@ -1023,6 +1084,9 @@ class NaFlexEmbeds(nn.Module):
 
         # Apply normalization after flattening
         x = self.norm(x)
+
+        # Replace masked patches w/ mask token, before the position embedding so mask tokens carry position
+        x = apply_patch_mask(x, patch_mask, self.mask_token, patch_valid)
 
         if self.pos_embed_type == 'learned':
             if grid_size is not None:
@@ -1303,6 +1367,7 @@ class NaFlexVit(nn.Module):
             proj_bias=not cfg.pre_norm,  # disable bias if pre-norm is used (e.g. CLIP)
             class_token=cfg.class_token,
             reg_tokens=cfg.reg_tokens,
+            mask_token=cfg.mask_token,
             default_img_size=img_size,
             dynamic_img_pad=cfg.dynamic_img_pad,
             pos_embed=cfg.pos_embed,
@@ -1393,14 +1458,8 @@ class NaFlexVit(nn.Module):
             else:
                 raise ValueError(f"Unknown rope_type: {cfg.rope_type}")
 
-        # Patch dropout
-        if cfg.patch_drop_rate > 0:
-            self.patch_drop = PatchDropoutWithIndices(
-                cfg.patch_drop_rate,
-                num_prefix_tokens=self.num_prefix_tokens,
-            )
-        else:
-            self.patch_drop = None
+        # Patch dropout, always created (prob=0 when disabled), also applies caller keep_indices
+        self.patch_drop = PatchDropoutWithIndices(cfg.patch_drop_rate, num_prefix_tokens=self.num_prefix_tokens)
 
         # Transformer blocks
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)  # stochastic depth decay rule
@@ -1519,7 +1578,7 @@ class NaFlexVit(nn.Module):
         Returns:
             Set of parameter names to skip during weight decay
         """
-        skip_list = {'embeds.pos_embed', 'embeds.cls_token', 'embeds.reg_token'}
+        skip_list = {'embeds.pos_embed', 'embeds.cls_token', 'embeds.reg_token', 'embeds.mask_token'}
         if self.rope and hasattr(self.rope, 'no_weight_decay'):
             skip_list.update(self.rope.no_weight_decay())
         return skip_list
@@ -1678,22 +1737,24 @@ class NaFlexVit(nn.Module):
 
     def _forward_embeds(
             self,
-            x,
-            patch_coord,
-            patch_valid,
-            attn_mask,
+            x: torch.Tensor,
+            patch_coord: Optional[torch.Tensor],
+            patch_valid: Optional[torch.Tensor],
+            attn_mask: Optional[torch.Tensor],
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Embed patches and prepare attention after patch dropout."""
         naflex_mode = patch_coord is not None
 
-        # patch embed, abs pos embed, returns global grid size as calculated from 'standard' NCHW batches
         x, grid_size = self.embeds(
             x,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
+            patch_mask=patch_mask,
         )
 
-        # Generate ROPE embeddings at model level
+        # Generate ROPE embeddings at model level, from the full patch coordinates (grid sizes) before selection
         rope_embeds = None
         if self.rope is not None:
             if patch_coord is not None:
@@ -1705,27 +1766,19 @@ class NaFlexVit(nn.Module):
             else:
                 assert False, 'Expected one of patch_coord or grid_size to be valid'
 
-        # Apply patch dropout with coordinated updates
-        keep_indices: Optional[torch.Tensor] = None
-        if self.training and self.patch_drop is not None:
-            x, keep_indices = self.patch_drop(x)
-        if keep_indices is not None:
-            # keep_indices excludes prefix tokens, can use directly on patch_valid & rope embeds
-            if patch_valid is not None:
-                patch_valid = patch_valid.gather(1, keep_indices)
-            if rope_embeds is not None and not self.rope_is_mixed:
-                # Update ROPE embeddings to match dropped tokens (only for axial mode)
-                # Batch dim already present in NaFlex mode, but will be added in standard mode.
-                rope_embeds = apply_keep_indices_nlc(x, rope_embeds, keep_indices, pos_embed_has_batch=naflex_mode)
-                if not naflex_mode:
-                    # B, N, dim -> B, 1, N, dim. Need head dim added for standard mode, already added in NaFlex.
-                    rope_embeds = rope_embeds.unsqueeze(1)
+        # Select before building attention masks or packing tokens.
+        if self.training or keep_indices is not None:
+            x, keep_indices = self.patch_drop(x, keep_indices=keep_indices, patch_valid=patch_valid)
+        patch_valid, patch_coord = _select_naflex_patch_info(keep_indices, patch_valid, patch_coord)
+        if rope_embeds is not None and not self.rope_is_mixed:
+            rope_embeds = _select_rope_tokens(x, rope_embeds, keep_indices, pos_embed_has_batch=naflex_mode)
 
         x = self.norm_pre(x)
         x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(x, attn_mask, patch_valid, rope_embeds)
         return {
             'patches': x,
             'patch_valid': patch_valid,
+            'patch_coord': patch_coord,
             'rope_embeds': rope_embeds,
             'attn_mask': attn_mask,
             'keep_indices': keep_indices,
@@ -1757,17 +1810,20 @@ class NaFlexVit(nn.Module):
             rope_embeds: Optional[Any],
     ):
         """Prepare the attention mask and pack valid tokens and axial RoPE for varlen attention."""
-        if attn_mask is not None or patch_valid is None:
+        # Symbolic inputs have no concrete device or optional masks. Use the
+        # dense path so the FX leaf resolves padding and explicit masks at runtime.
+        backend = 'sdpa' if isinstance(x, torch.fx.Proxy) else self.attn_backend
+        if backend in ('flex', 'varlen') and (attn_mask is not None or patch_valid is None):
             return x, attn_mask, rope_embeds, None
 
-        if self.attn_backend == 'flex' and _flex_supported(x):
+        if backend == 'flex' and _flex_supported(x):
             block_mask = build_flex_padding_mask(
                 patch_valid,
                 num_prefix_tokens=self.num_prefix_tokens,
                 symmetric=not self.use_key_only_attn_mask,
             )
             return x, block_mask, rope_embeds, None
-        if self.attn_backend == 'varlen' and _varlen_supported(x):
+        if backend == 'varlen' and _varlen_supported(x):
             valid = patch_valid
             if self.num_prefix_tokens:
                 valid = torch.cat([valid.new_ones(valid.shape[0], self.num_prefix_tokens), valid], dim=1)
@@ -1777,12 +1833,8 @@ class NaFlexVit(nn.Module):
                 rope_embeds = self._pack_rope(rope_embeds, varlen_meta)
             return x, varlen_meta, rope_embeds, varlen_meta
 
-        attn_mask = create_attention_mask(
-            patch_valid,
-            num_prefix_tokens=self.num_prefix_tokens,
-            symmetric=not self.use_key_only_attn_mask,
-            q_len=1 if self.use_key_only_attn_mask else None,
-            dtype=x.dtype,
+        attn_mask = _resolve_dense_attn_mask(
+            attn_mask, patch_valid, self.num_prefix_tokens, self.use_key_only_attn_mask, x.dtype,
         )
         return x, attn_mask, rope_embeds, None
 
@@ -1814,9 +1866,9 @@ class NaFlexVit(nn.Module):
         intermediates = []
         for i, blk in enumerate(blocks):
             if mixed_rope is not None:
-                rope = next(mixed_rope)
-                if keep_indices is not None:
-                    rope = apply_keep_indices_nlc(x, rope, keep_indices, pos_embed_has_batch=embeds['naflex_mode'])
+                rope = _select_rope_tokens(
+                    x, next(mixed_rope), keep_indices, pos_embed_has_batch=embeds['naflex_mode'],
+                )
                 if varlen_meta is not None:
                     rope = self._pack_rope(rope, varlen_meta)
             if rope is not None:
@@ -1846,6 +1898,8 @@ class NaFlexVit(nn.Module):
             patch_coord: Optional[torch.Tensor] = None,
             patch_valid: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """ Forward features that returns intermediates.
 
@@ -1860,10 +1914,16 @@ class NaFlexVit(nn.Module):
             output_dict: Return outputs as a dictionary with 'image_features' and 'image_intermediates' keys
             patch_coord: Optional patch coordinates [B, N, 2] for NaFlex mode
             patch_valid: Optional patch type indicators (1=patch, 0=padding) for NaFlex
-            attn_mask: Optional attention mask for masked attention
+            attn_mask: Optional attention mask for masked attention, sized for the kept sequence if keep_indices
+                is used
+            patch_mask: Optional bool mask [B, N] (or [B, H, W] in standard mode), True replaces the patch embedding
+                w/ the mask token. Raises with active patch dropout unless output_dict is set.
+            keep_indices: Optional patch indices [B, K] to keep, excluding prefix tokens. In NaFlex mode keep sets
+                with patch_valid may use -1 or padding for empty slots (see timm.layers.keep_indices_valid).
         Returns:
             A tuple with (final_features, intermediates), a list of intermediate features, or a dictionary containing
-            'image_features' and 'image_intermediates' (and optionally 'image_intermediates_prefix').
+            'image_features' and 'image_intermediates' (and optionally 'image_intermediates_prefix'). The
+            dictionary includes 'keep_indices' when tokens were selected, and 'patch_coord' in NaFlex mode.
 
         NaFlex (dict / pre-patchified) inputs: NLC output only (per-sample grids are variable, a single
         spatial reshape is undefined); with ``output_dict=True`` the result also carries 'patch_valid'
@@ -1872,24 +1932,23 @@ class NaFlexVit(nn.Module):
 
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        drop_active = (
-            self.training and self.patch_drop is not None and self.patch_drop.training and self.patch_drop.prob > 0
-        )
+        drop_active = self.training and self.patch_drop.training and self.patch_drop.prob > 0
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, dict):
-            # Dictionary input from the NaFlex collator. Per-sample grids are variable
-            # (native aspect) and padding tokens belong to no grid, so a single spatial
-            # reshape is undefined -- NLC output only.
-            if reshape:
-                raise ValueError(
-                    'output_fmt="NCHW" is not supported for NaFlex (dict) inputs, use "NLC". '
-                    'Per-sample grids vary; reconstruct spatial maps downstream via patch_coord.')
             patch_coord = x['patch_coord']
             patch_valid = x.get('patch_valid', patch_valid)
             attn_mask = x.get('attn_mask', attn_mask)
-            patches = x['patches']
+            patch_mask = x.get('patch_mask', patch_mask)
+            keep_indices = x.get('keep_indices', keep_indices)
+            x = x['patches']
+        if patch_coord is not None:
+            if reshape:
+                raise ValueError(
+                    'output_fmt="NCHW" is not supported for NaFlex inputs, use "NLC". '
+                    'Per-sample grids vary; reconstruct spatial maps downstream via patch_coord.'
+                )
             H = W = None
-            if not output_dict and drop_active:
+            if not output_dict and keep_indices is None and drop_active:
                 # patch dropout gathers the token sequence, so the caller's input patch_valid no
                 # longer aligns with the returned tokens -- the gathered mask is only surfaced in
                 # dict output mode. Tuple mode is fine at eval / without patch dropout.
@@ -1897,19 +1956,20 @@ class NaFlexVit(nn.Module):
                     'NaFlex forward_intermediates with active patch dropout requires '
                     'output_dict=True to return the gathered patch_valid.')
         else:
-            if reshape and drop_active:
-                raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
-            patches = x
             height, width = x.shape[-2:]
             H, W = self.embeds.dynamic_feat_size((height, width))
 
-        # Forward pass through patch and abs position embedding
+        keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active, output_dict, reshape)
         embeds = self._forward_embeds(
-            patches,
+            x,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
             attn_mask=attn_mask,
+            patch_mask=patch_mask,
+            keep_indices=keep_indices,
         )
+        keep_indices = embeds['keep_indices']
+        patch_coord = embeds['patch_coord']
         patch_valid = embeds['patch_valid']
         varlen_meta = embeds['varlen_meta']
         blocks = self.blocks
@@ -1949,6 +2009,10 @@ class NaFlexVit(nn.Module):
                 # NaFlex mode: patch-only validity aligned with the (spatial) intermediates,
                 # padding excluded -- consumers need this to mask or scatter tokens
                 result_dict['patch_valid'] = patch_valid
+            if patch_coord is not None:
+                result_dict['patch_coord'] = patch_coord
+            if keep_indices is not None:
+                result_dict['keep_indices'] = keep_indices
 
             # Only include features if not intermediates_only
             if not intermediates_only:
@@ -1997,13 +2061,33 @@ class NaFlexVit(nn.Module):
             patch_coord: Optional[torch.Tensor] = None,
             patch_valid: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Return normalized token features and the aligned validity mask for NaFlex inputs."""
+        """Forward pass through embeddings, transformer blocks and final norm.
+
+        Args:
+            patches: Input image tensor or pre-patchified NaFlex patches
+            patch_coord: Optional patch coordinates [B, N, 2] for NaFlex mode
+            patch_valid: Optional patch validity mask [B, N] for NaFlex mode
+            attn_mask: Optional attention mask, built from patch_valid if None
+            patch_mask: Optional bool mask [B, N] (or [B, H, W] in standard mode), True replaces the patch embedding
+                with the mask token. With random patch dropout use
+                forward_intermediates(..., output_fmt='NLC', output_dict=True).
+            keep_indices: Optional patch indices [B, K] to keep, excluding prefix tokens. Overrides patch dropout.
+
+        Returns:
+            Feature tensor, or a dict of 'patches' and the kept 'patch_valid' in NaFlex mode.
+        """
+        if self.training and self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
         embeds = self._forward_embeds(
             patches,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
             attn_mask=attn_mask,
+            patch_mask=patch_mask,
+            keep_indices=keep_indices,
         )
         x, _ = self._forward_blocks(self.blocks, embeds)
         x = self.norm(x)
@@ -2062,6 +2146,8 @@ class NaFlexVit(nn.Module):
             patch_coord: Optional[torch.Tensor] = None,
             patch_valid: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward pass with optional NaFlex support.
 
@@ -2074,6 +2160,8 @@ class NaFlexVit(nn.Module):
             patch_coord: Optional patch coordinates [B, N, 2] for NaFlex mode.
             patch_valid: Optional patch validity indicators for NaFlex.
             attn_mask: Optional attn mask to override defaults generated from patch_valid
+            patch_mask: Optional bool mask [B, N] (or [B, H, W]), True replaces the patch embedding w/ mask token.
+            keep_indices: Optional patch indices [B, K] to keep, excluding prefix tokens. Overrides patch dropout.
 
         Returns:
             Model output tensor.
@@ -2087,6 +2175,8 @@ class NaFlexVit(nn.Module):
                 patch_valid = x.get('patch_valid', patch_valid)
                 patch_coord = x.get('patch_coord', patch_coord)
                 attn_mask = x.get('attn_mask', attn_mask)
+                patch_mask = x.get('patch_mask', patch_mask)
+                keep_indices = x.get('keep_indices', keep_indices)
             else:
                 patches = x
             _assert(patch_coord is not None, "patch_coord is required in naflex mode")
@@ -2096,12 +2186,14 @@ class NaFlexVit(nn.Module):
                 patch_valid=patch_valid,
                 patch_coord=patch_coord,
                 attn_mask=attn_mask,
+                patch_mask=patch_mask,
+                keep_indices=keep_indices,
             )
 
             # Pass patches & patch_valid to forward_head for masked pooling
             x = self.forward_head(**features)
         else:
-            x = self.forward_features(x)
+            x = self.forward_features(x, attn_mask=attn_mask, patch_mask=patch_mask, keep_indices=keep_indices)
             x = self.forward_head(x)
         return x
 
@@ -2205,6 +2297,8 @@ def checkpoint_filter_fn(state_dict: Dict[str, Any], model: NaFlexVit) -> Dict[s
         elif k.startswith('attn_pool.') and getattr(model, 'attn_pool', None) is None:
             # attention pooling disabled in the model (e.g. global_pool=''), drop pretrained pooling params
             continue
+        elif k == 'mask_token':
+            out_dict['embeds.mask_token'] = v
         # Convert patch_embed.X to embeds.patch_embed.X
         elif k.startswith('patch_embed.'):
             suffix = k[12:]
@@ -2215,6 +2309,7 @@ def checkpoint_filter_fn(state_dict: Dict[str, Any], model: NaFlexVit) -> Dict[s
         else:
             out_dict[k] = v
 
+    _filter_mask_token(out_dict, getattr(model.embeds, 'mask_token', None), 'embeds.mask_token')
     return out_dict
 
 
