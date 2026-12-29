@@ -275,6 +275,14 @@ def _assert_model_api_contract(model, model_name, cfg_device):
     """Check parts of the model API the optimizer factory and model creation rely on, for every model."""
     from timm.models._manipulate import group_parameters
 
+    # An entrypoint can build the right model but select another variant's pretrained weights.
+    registered = timm.models.get_pretrained_cfg(model_name)
+    cfg = model.pretrained_cfg
+    assert cfg['architecture'] == registered.architecture
+    assert cfg.get('tag') == registered.tag
+    assert cfg['input_size'] == registered.input_size
+    assert cfg.get('hf_hub_id') == registered.hf_hub_id
+
     # unknown constructor args must raise, not be silently ignored
     with torch.device(cfg_device) if _HAS_DEVICE_CONTEXT else nullcontext():
         with pytest.raises(TypeError):
