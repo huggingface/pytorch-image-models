@@ -172,6 +172,8 @@ def load_state_dict(
     if checkpoint_path and os.path.isfile(checkpoint_path):
         # Check if safetensors or not and load weights accordingly
         if str(checkpoint_path).endswith(".safetensors"):
+            if isinstance(device, torch.device):
+                device = 'cpu' if device.type == 'cpu' else str(device)
             checkpoint = safetensors.torch.load_file(checkpoint_path, device=device)
         else:
             checkpoint = _torch_load(checkpoint_path, map_location=device, weights_only=weights_only)
