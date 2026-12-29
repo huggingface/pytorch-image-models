@@ -363,7 +363,6 @@ def test_efficientformerv2_rectangular_resize_roundtrip(tmp_path):
     downsample_attn = model.stages[-1].downsample.attn
     with torch.no_grad():
         downsample_attn.attention_biases.normal_()
-        # Fill the cached eval biases before changing the key and query grids.
         model(torch.randn(1, 3, 224, 224))
     downsample_attn.attention_biases.requires_grad_(False)
     from_checkpoint = timm.create_model(
@@ -405,6 +404,19 @@ def test_export_tracks_reset_pool_and_omits_in_memory_weight_source(tmp_path):
     assert restored.global_pool.pool_type == 'catavgmax'
     assert restored.num_classes == 3
     torch.testing.assert_close(restored.fc.weight, model.fc.weight, rtol=0, atol=0)
+
+
+def test_export_omits_num_classes_from_model_args(tmp_path):
+    # transformers TimmWrapper calls create_model(architecture, num_classes=..., **model_args)
+    model = timm.create_model('test_resnet', num_classes=7)
+    save_for_hf(model, tmp_path)
+    cfg = json.loads((tmp_path / 'config.json').read_text())
+    assert cfg['num_classes'] == cfg['pretrained_cfg']['num_classes'] == 7
+    assert 'num_classes' not in cfg['model_args']
+    wrapped = timm.create_model(cfg['architecture'], num_classes=cfg['num_classes'], **cfg['model_args'])
+    assert wrapped.num_classes == 7
+    restored = timm.create_model('local-dir:' + str(tmp_path), pretrained=True)
+    assert restored.num_classes == 7
 
 
 @pytest.mark.parametrize('model_name,num_classes,pool', [

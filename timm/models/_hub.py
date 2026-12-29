@@ -414,15 +414,19 @@ def save_config_for_hf(
             pretrained_cfg[key] = (current_input['input_size'][0], *pretrained_cfg[key][1:])
     if current_input['fixed_input_size']:
         pretrained_cfg.pop('test_input_size', None)
-    if model.num_classes != pretrained_cfg.get('num_classes'):
+
+    # Transformers passes num_classes explicitly alongside **model_args.
+    num_classes = current_args.pop('num_classes')
+    if model_config.pop('num_classes', num_classes) != num_classes:
+        raise ValueError('Export num_classes must match the current model.')
+    if num_classes != pretrained_cfg.get('num_classes'):
         for key in ('label_names', 'label_descriptions', 'label_offset'):
             pretrained_cfg.pop(key, None)
-    pretrained_cfg['num_classes'] = model.num_classes
+    pretrained_cfg['num_classes'] = num_classes
+
     # set some values at root config level
     hf_config['architecture'] = pretrained_cfg.pop('architecture')
-    hf_config['num_classes'] = model_config.pop('num_classes', model.num_classes)
-    if hf_config['num_classes'] != model.num_classes:
-        raise ValueError('Export num_classes must match the current model.')
+    hf_config['num_classes'] = num_classes
 
     # NOTE these attr saved for informational purposes, do not impact model build
     hf_config['num_features'] = model_config.pop('num_features', model.num_features)

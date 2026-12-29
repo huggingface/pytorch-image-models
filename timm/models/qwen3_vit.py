@@ -1,6 +1,6 @@
 """Qwen3 Vision Transformer
 
-Vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 multimodal models from Alibaba Qwen team, and of the
+Vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 multimodal models from Alibaba Qwen team, and of the
 driving-domain Qwen-Drive-1.0 built on that same tower.
 
 Papers:
@@ -24,7 +24,7 @@ Weights are native timm remaps of the source VLM vision tensors. The Conv3d patc
 (mathematically identical, verified against the transformers reference).
 
 Reference: https://github.com/QwenLM/Qwen3-VL, https://github.com/QwenLM/Qwen-Drive-1.0,
-transformers `Qwen3VLVisionModel` / `Qwen3_5VisionModel`.
+transformers `Qwen3VLVisionModel` / `Qwen3_5VisionModel` / `Qwen4MoeVisionModel`.
 Weights are released under Apache-2.0 by the Qwen team, except Qwen3.8-Flash-Next (Qwen Community License 1.0).
 
 Copyright 2026 Yonghye Kwon
@@ -41,9 +41,11 @@ from timm.layers import (
     LayerNorm,
     PatchEmbed,
     RotaryEmbeddingCat,
+    apply_attn_backend,
     calculate_drop_path_rates,
     get_device_dtype,
     register_notrace_function,
+    resolve_attn_backend,
     trunc_normal_,
 )
 from timm.layers.trace_utils import _assert
@@ -115,7 +117,7 @@ class Qwen3VitPatchMerger(nn.Module):
 
 
 class Qwen3VitEncoder(nn.Module):
-    """Qwen3-VL / Qwen3.5 / Qwen3.8 vision encoder.
+    """Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 vision encoder.
 
     `forward_features` returns the un-normalized patch tokens as (B, H, W, C) (`output_fmt='NHWC'`, matches the
     reference `last_hidden_state` up to the reference's spatial-merge token ordering). Output of `forward` depends
@@ -148,6 +150,8 @@ class Qwen3VitEncoder(nn.Module):
             drop_path_rate: float = 0.0,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ):
         """
         Args:
@@ -170,6 +174,8 @@ class Qwen3VitEncoder(nn.Module):
             proj_drop_rate: Dropout on attention / MLP projections.
             attn_drop_rate: Attention dropout.
             drop_path_rate: Stochastic depth rate.
+            attn_layer: Attention implementation override ('flex', 'legacy', or a callable).
+            attn_backend: 'auto', 'eager', 'sdpa', or 'flex' (uses SDPA for dense inputs).
         """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -213,6 +219,8 @@ class Qwen3VitEncoder(nn.Module):
             **dd,
         )
 
+        if attn_backend is not None:
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
         dpr = calculate_drop_path_rates(drop_path_rate, depth)
         self.blocks = nn.ModuleList([
             EvaBlock(
@@ -226,6 +234,8 @@ class Qwen3VitEncoder(nn.Module):
                 rotate_half=True,
                 proj_drop=proj_drop_rate,
                 attn_drop=attn_drop_rate,
+                attn_layer=attn_layer,
+                attn_backend=attn_backend,
                 drop_path=dpr[i],
                 act_layer=act_layer,
                 norm_layer=norm_layer,
@@ -273,6 +283,12 @@ class Qwen3VitEncoder(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
         return {'pos_embed'}
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch block attention backends. Dense inputs use SDPA for the flex backend."""
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        apply_attn_backend(self.blocks.modules(), backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
@@ -423,6 +439,8 @@ class Qwen3VitClassifier(nn.Module):
             drop_path_rate: float = 0.0,
             device=None,
             dtype=None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
     ) -> None:
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -449,6 +467,8 @@ class Qwen3VitClassifier(nn.Module):
             act_layer=act_layer,
             proj_drop_rate=proj_drop_rate,
             attn_drop_rate=attn_drop_rate,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             drop_path_rate=drop_path_rate,
             **dd,
         )
@@ -481,6 +501,11 @@ class Qwen3VitClassifier(nn.Module):
             stem=r'^encoder\.(?:patch_embed|pos_embed|rope)',
             blocks=[(r'^encoder\.blocks\.(\d+)', None), (r'^encoder\.merger|^norm|^head', (99999,))],
         )
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch the vision encoder's attention backend."""
+        self.encoder.set_attn_backend(backend)
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True) -> None:
@@ -576,7 +601,7 @@ def checkpoint_filter_fn_encoder(
         state_dict: Dict[str, torch.Tensor],
         model: Qwen3VitEncoder,
 ) -> Dict[str, torch.Tensor]:
-    """Remap `model.visual.*` tensors of a Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen-Drive checkpoint to timm keys.
+    """Remap `model.visual.*` tensors of a Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 / Qwen-Drive checkpoint to timm keys.
 
     Every non-vision tensor (the LLM) is dropped, so a raw VLM shard can be passed directly.
     """
@@ -692,7 +717,7 @@ def _cfg(url: str = '', **kwargs) -> Dict[str, Any]:
 
 
 _SOURCE_CFGS = {
-    # Upstream checkpoints for conversion (the shard holding `model.visual.*`).
+    # Upstream checkpoints for conversion (the shard holding `model.visual.*`, or the index for multiple shards).
     # `out_features` is the LLM hidden size of the encoder projector, independent of classifier labels.
     'qwen3_vit_88m.qwen3_5_0_8b': _cfg(
         hf_hub_id='Qwen/Qwen3.5-0.8B',
@@ -724,6 +749,12 @@ _SOURCE_CFGS = {
         out_features=2560,
         origin_url='https://huggingface.co/Qwen/Qwen3.8-Flash-Next',
         license='qwen-community-1.0',
+    ),
+    'qwen3_vit_416m.qwen4_35b_a3b': _cfg(
+        hf_hub_id='Qwen/Qwen4-35B-A3B',
+        hf_hub_filename='model.safetensors.index.json',
+        out_features=2048,
+        origin_url='https://huggingface.co/Qwen/Qwen4-35B-A3B',
     ),
     'qwen3_vit_416m.qwen3_5_27b': _cfg(
         hf_hub_id='Qwen/Qwen3.5-27B',
@@ -825,7 +856,7 @@ def qwen3_vit_306m_merge(pretrained: bool = False, **kwargs) -> Qwen3VitClassifi
 
 @register_model
 def qwen3_vit_416m(pretrained: bool = False, **kwargs) -> Qwen3VitClassifier:
-    """Qwen3.5 / Qwen3.8 vision classifier, 27 x 1152 (416M w/o projector). Source: Qwen3.5-9B / 27B, Qwen3.8."""
+    """Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 vision classifier, 27 x 1152 (416M w/o projector)."""
     model_args = dict(embed_dim=1152, depth=27, num_heads=16, mlp_ratio=4304 / 1152)
     return _create_qwen3_vit_classifier('qwen3_vit_416m', pretrained=pretrained, **dict(model_args, **kwargs))
 

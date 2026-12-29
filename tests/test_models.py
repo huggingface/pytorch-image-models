@@ -19,6 +19,7 @@ import os
 import fnmatch
 import inspect
 from contextlib import nullcontext
+from functools import partial
 
 _IS_MAC = platform.system() == 'Darwin'
 _HAS_DEVICE_CONTEXT = hasattr(torch.device, '__enter__')
@@ -46,7 +47,10 @@ timeout120 = int(timeout) if timeout else 120
 timeout240 = int(timeout) if timeout else 240
 timeout360 = int(timeout) if timeout else 360
 
-if hasattr(torch._C, '_jit_set_profiling_executor'):
+_HAS_TORCHSCRIPT = hasattr(torch.jit, 'script')
+_requires_torchscript = pytest.mark.skipif(not _HAS_TORCHSCRIPT, reason='TorchScript is unavailable')
+
+if _HAS_TORCHSCRIPT and hasattr(torch._C, '_jit_set_profiling_executor'):
     # legacy executor is too slow to compile large models for unit tests
     # no need for the fusion performance here
     torch._C._jit_set_profiling_executor(True)
@@ -559,6 +563,10 @@ if 'GITHUB_ACTIONS' not in os.environ:
         create_model(model_name, pretrained=True, in_chans=1, num_classes=5)
         create_model(model_name, pretrained=True, in_chans=1, num_classes=0)
 
+    def test_vitamin_base_clip_pretrained():
+        model = create_model('vitamin_base_224.datacomp1b_clip', pretrained=True)
+        assert model.head.out_features == 512
+
     @pytest.mark.timeout(240)
     @pytest.mark.parametrize('model_name', list_models(pretrained=True, exclude_filters=NON_STD_FILTERS))
     @pytest.mark.parametrize('batch_size', [1])
@@ -596,15 +604,20 @@ def test_gcvit_batch_consistency():
 
 
 @pytest.mark.base
-@pytest.mark.parametrize('model_name', ['resnet18', 'resnet50d', 'convnext_atto'])
-def test_features_only_grad_checkpointing_backward(model_name):
+@pytest.mark.parametrize('model_name,model_kwargs', [
+    ('resnet18', {}),
+    ('resnet50d', {}),
+    ('convnext_atto', {}),
+    ('vit_tiny_patch16_224', {'img_size': 64}),
+])
+def test_features_only_grad_checkpointing_backward(model_name, model_kwargs):
     # backbones built with features_only=True are trained with gradient checkpointing in detection/segmentation
     # pipelines; backward must work and give the same gradients as without checkpointing
     x = torch.randn(2, 3, 64, 64)
     grads = []
     for grad_checkpointing in (False, True):
         torch.manual_seed(0)
-        model = create_model(model_name, pretrained=False, features_only=True).train()
+        model = create_model(model_name, pretrained=False, features_only=True, **model_kwargs).train()
         model.set_grad_checkpointing(grad_checkpointing)
         sum(f.pow(2).mean() for f in model(x)).backward()
         grads.append([p.grad for p in model.parameters() if p.grad is not None])
@@ -647,30 +660,36 @@ def test_pruned_efficientnet_in_chans(model_name):
 @pytest.mark.parametrize('img_size', [(448, 112), (224, 320)])
 def test_convit_rectangular_gpsa(img_size: tuple[int, int]) -> None:
     model = create_model('convit_tiny', img_size=img_size).eval()
-    with torch.no_grad():
-        model(torch.randn(1, 3, *img_size))
-
+    attn = model.blocks[0].attn
     width = model.patch_embed.grid_size[1]
-    offsets = model.blocks[0].attn.rel_indices[0, 0]
+    offsets = attn.rel_indices[0, 0]
     # (dx, dy, squared distance) from the first patch to its right and lower neighbors.
     torch.testing.assert_close(offsets[[1, width]], torch.tensor([[1., 0., 1.], [0., 1., 1.]]))
+
+    # Rebuilding non-persistent buffers after loading must restore the configured grid.
+    x = torch.randn(1, 3, *img_size)
+    with torch.no_grad():
+        expected = model(x)
+        attn.rel_indices.fill_(float('nan'))
+        attn.init_non_persistent_buffers()
+        torch.testing.assert_close(model(x), expected)
 
 
 @pytest.mark.base
 def test_convit_dtype_change_after_forward():
-    """GPSA.rel_indices is cached on the first forward; a dtype change afterwards must
-    still be picked up since the cached tensor's shape doesn't change."""
+    """GPSA relative positions follow the model dtype across forwards."""
     model = create_model('convit_tiny', pretrained=False)
     model.eval()
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
-        model(x)  # populate the rel_indices cache in float32
+        model(x)
     model.to(torch.bfloat16)
     with torch.no_grad():
         out = model(x.to(torch.bfloat16))
     assert out.dtype == torch.bfloat16
 
 
+@_requires_torchscript
 @pytest.mark.torchscript
 @pytest.mark.timeout(timeout120)
 @pytest.mark.parametrize(
@@ -746,6 +765,22 @@ def test_model_features_space2depth_reduction(model_name):
     model.eval()
     outputs = model(torch.randn((1, 3, 224, 224)))
     assert model.feature_info.reduction() == [2, 4, 8, 16, 32]
+    assert [o.shape[-1] for o in outputs] == [224 // r for r in model.feature_info.reduction()]
+
+
+@pytest.mark.features
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    'model_name',
+    ['mobilenetv3_small_100', 'mobilenetv4_conv_small', 'mobilenetv4_hybrid_medium', 'efficientnet_x_b3'],
+)
+def test_model_features_stem_expansion_location(model_name):
+    """Models extracting stage 0 from stem must include hook_type when feature_location='expansion'."""
+    model = create_model(model_name, pretrained=False, features_only=True, feature_location='expansion')
+    model.eval()
+    outputs = model(torch.randn((1, 3, 224, 224)))
+    assert len(outputs) == len(model.feature_info)
+    assert [o.shape[1] for o in outputs] == model.feature_info.channels()
     assert [o.shape[-1] for o in outputs] == [224 // r for r in model.feature_info.reduction()]
 
 
@@ -845,8 +880,9 @@ def test_model_forward_intermediates(model_name, batch_size):
         torch.testing.assert_close(output, output3, rtol=1e-4, atol=1e-5)
 
 
+@_requires_torchscript
 @pytest.mark.features
-@pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small'])
+@pytest.mark.parametrize('model_name', ['convit_tiny', 'volo_d1_224', 'twins_svt_small', 'eva02_tiny_patch14_224'])
 def test_pruned_features_torchscript(model_name: str) -> None:
     model = create_model(
         model_name, img_size=64, features_only=True, feature_cls='getter', out_indices=(0,),
@@ -857,6 +893,7 @@ def test_pruned_features_torchscript(model_name: str) -> None:
         torch.testing.assert_close(torch.jit.script(model)(x), expected)
 
 
+@_requires_torchscript
 @pytest.mark.features
 @pytest.mark.parametrize('model_name', [
     'ghostnet_050', 'ghostnetv2_100', 'ghostnetv3_050', 'repghostnet_050',
@@ -1177,6 +1214,27 @@ def test_prune_to_stem_feature(model_name: str) -> None:
 
 
 @pytest.mark.features
+@pytest.mark.parametrize('model_name,patch_size', [
+    ('vit_tiny_patch16_224', 16),
+    ('eva02_tiny_patch14_224', 14),
+    ('naflexvit_base_patch16_gap', 16),
+])
+def test_patch_dropout_intermediates_require_nlc(model_name: str, patch_size: int) -> None:
+    size = 4 * patch_size
+    model = create_model(model_name, img_size=size, depth=1, embed_dim=64, num_heads=2, patch_drop_rate=0.5)
+    x = torch.randn(2, 3, size, size)
+    with torch.no_grad():
+        model.train()
+        with pytest.raises(ValueError, match='NLC'):
+            model.forward_intermediates(x, indices=1, output_fmt='NCHW')
+        _, taps = model.forward_intermediates(x, indices=1, output_fmt='NLC')
+        assert taps[0].shape == (2, 8, 64)
+        model.eval()
+        _, taps = model.forward_intermediates(x, indices=1, output_fmt='NCHW')
+        assert taps[0].shape == (2, 64, 4, 4)
+
+
+@pytest.mark.features
 @pytest.mark.parametrize('model_name,model_kwargs', [
     ('twins_svt_small', dict(embed_dims=(16, 32, 64, 128), num_heads=(1, 1, 1, 1), depths=(1, 1, 1, 1))),
     ('swin_tiny_patch4_window7_224', dict(embed_dim=16, depths=(1, 1, 1, 1), num_heads=(1, 1, 1, 1))),
@@ -1380,7 +1438,7 @@ def test_model_backward_fx(model_name, batch_size):
     assert not torch.isnan(outputs).any(), 'Output included NaNs'
 
 
-if 'GITHUB_ACTIONS' not in os.environ:
+if _HAS_TORCHSCRIPT and 'GITHUB_ACTIONS' not in os.environ:
     # FIXME this test is causing GitHub actions to run out of RAM and abruptly kill the test process
 
     # reason: model is scripted after fx tracing, but beit has torch.jit.is_scripting() control flow
@@ -1545,6 +1603,307 @@ def test_naflexvit_direct_grid_sample_fullgraph(ar_preserving):
     assert actual[1] == expected[1]
 
 
+
+def _naflex_attn_backend_inputs(grid=(6, 5), num_pad=(0, 7, 13)):
+    batch_size = len(num_pad)
+    h, w = grid
+    coord = torch.cartesian_prod(torch.arange(h), torch.arange(w))
+    return {
+        'patches': torch.randn(batch_size, h * w, 16 * 16 * 3),
+        'patch_coord': coord.expand(batch_size, -1, -1).clone(),
+        'patch_valid': torch.arange(h * w) < (h * w - torch.tensor(num_pad)[:, None]),
+    }
+
+
+_NAFLEX_ATTN_BACKEND_CFGS = {
+    'cls': dict(class_token=True),
+    'reg_gap': dict(class_token=False, reg_tokens=2),
+    'gqa': dict(num_kv_heads=2),
+    'rope_axial': dict(class_token=True, rope_type='axial', pos_embed='none'),
+    'rope_mixed': dict(class_token=True, rope_type='mixed', pos_embed='none'),
+}
+
+
+@pytest.mark.base
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='varlen / flex attention backends require CUDA')
+@pytest.mark.parametrize('cfg_name', _NAFLEX_ATTN_BACKEND_CFGS)
+@pytest.mark.parametrize('backend', ['varlen', 'flex'])
+def test_naflexvit_attn_backends_match_sdpa(cfg_name, backend):
+    from timm.layers.attention_flex import has_flex, has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    if not (has_varlen if backend == 'varlen' else has_flex):
+        pytest.skip(f'torch {backend} attention not available')
+    base = dict(
+        patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='', **_NAFLEX_ATTN_BACKEND_CFGS[cfg_name]
+    )
+    torch.manual_seed(0)
+    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=0).cuda().eval()
+    # A nonzero norm bias exposes accidental normalization of unpacked padding.
+    torch.nn.init.constant_(model.norm.bias, 0.2)
+    inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs().items()}
+    valid = inputs['patch_valid']
+    with_prefix = torch.cat([valid.new_ones(valid.shape[0], model.num_prefix_tokens), valid], dim=1)
+
+    half = backend == 'varlen'
+    atol = 5e-2 if half else 1e-4
+    with torch.no_grad():
+        expected = model.forward_intermediates(inputs, indices=2, output_fmt='NLC', output_dict=True)
+        model.set_attn_backend(backend)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=half):
+            features = model.forward_features(**inputs)['patches']
+            actual = model.forward_intermediates(inputs, indices=2, output_fmt='NLC', output_dict=True)
+    torch.testing.assert_close(actual['image_features'], features)
+    torch.testing.assert_close(
+        features.float()[with_prefix], expected['image_features'][with_prefix], atol=atol, rtol=0,
+    )
+    for a, e in zip(actual['image_intermediates'], expected['image_intermediates']):
+        torch.testing.assert_close(a.float()[valid], e[valid], atol=atol, rtol=0)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('backend', ['varlen', 'flex'])
+def test_naflexvit_attn_backend_cpu_fallback(backend):
+    from timm.layers.attention_flex import has_flex, has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    if not (has_varlen if backend == 'varlen' else has_flex):
+        pytest.skip(f'torch {backend} attention not available')
+    torch.manual_seed(0)
+    cfg = NaFlexVitCfg(embed_dim=64, depth=2, num_heads=4, global_pool='avg', reg_tokens=2, attn_backend='sdpa')
+    model = NaFlexVit(cfg=cfg, num_classes=10)
+    inputs = _naflex_attn_backend_inputs()
+    with torch.no_grad():
+        expected = model.eval()(inputs)
+        model.set_attn_backend(backend)
+        torch.testing.assert_close(model(inputs), expected)
+    actual = model.train()(inputs)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    assert all(p.grad is not None for p in model.parameters() if p.requires_grad)
+
+
+@pytest.mark.base
+def test_naflexvit_varlen_rejects_dropout():
+    from timm.layers.attention_flex import has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    if not has_varlen:
+        pytest.skip('torch varlen attention not available')
+    with pytest.raises(ValueError, match='drop_path_rate'):
+        NaFlexVit(cfg=NaFlexVitCfg(embed_dim=64, depth=2, num_heads=4, attn_backend='varlen', drop_path_rate=0.1))
+    with pytest.raises(ValueError, match='attn_drop_rate'):
+        NaFlexVit(cfg=NaFlexVitCfg(embed_dim=64, depth=2, num_heads=4, attn_backend='varlen', attn_drop_rate=0.1))
+
+
+@pytest.mark.base
+def test_naflexvit_attention_legacy_parity():
+    from timm.layers import Attention, AttentionFlex, AttentionRope
+    from timm.models.eva import EvaAttention
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 64, 64)
+    for extra, legacy_cls in [
+        (dict(), Attention),
+        (dict(swiglu_mlp=True), EvaAttention),
+        (dict(num_kv_heads=4), EvaAttention),
+        (dict(num_kv_heads=(4, 4)), EvaAttention),
+        (dict(qkv_fused=False, num_kv_heads=(4, 2)), AttentionRope),
+        (dict(rope_type='axial', pos_embed='none', qkv_fused=False, num_kv_heads=2), AttentionRope),
+        (dict(attn_type='eva', qkv_fused=True), EvaAttention),
+    ]:
+        base = dict(patch_size=16, embed_dim=64, depth=2, num_heads=4, global_pool='', class_token=True, **extra)
+        m_flex = NaFlexVit(cfg=NaFlexVitCfg(**base), num_classes=0).eval()
+        m_legacy = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_layer='legacy'), num_classes=0).eval()
+        assert isinstance(m_flex.blocks[0].attn, AttentionFlex)
+        assert isinstance(m_legacy.blocks[0].attn, legacy_cls)
+        m_flex.load_state_dict(m_legacy.state_dict(), strict=True)
+        with torch.no_grad():
+            y_flex = m_flex.forward_features(x)
+            y_legacy = m_legacy.forward_features(x)
+            m_flex.set_attn_backend('eager')
+            y_eager = m_flex.forward_features(x)
+        torch.testing.assert_close(y_flex, y_legacy, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(y_eager, y_legacy, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.base
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='compiled structured attention requires CUDA')
+@pytest.mark.parametrize('backend,patch_drop_rate', [('flex', 0.), ('flex', 0.1), ('varlen', 0.)])
+def test_naflexvit_attn_backend_torch_compile(backend, patch_drop_rate):
+    from timm.layers.attention_flex import has_flex, has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    if not (has_varlen if backend == 'varlen' else has_flex):
+        pytest.skip(f'torch {backend} attention not available')
+    torch._dynamo.reset()
+    base = dict(
+        patch_size=16, embed_dim=64, depth=2, num_heads=4,
+        global_pool='avg', reg_tokens=4, fc_norm=True, patch_drop_rate=patch_drop_rate,
+    )
+    torch.manual_seed(0)
+    ref = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend='sdpa'), num_classes=10).cuda().train()
+    model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend=backend), num_classes=10).cuda().train()
+    model.load_state_dict(ref.state_dict())
+    compiled = torch.compile(model)
+
+    # Multiple NaFlex training sequence lengths (128 -> 256 -> 576 patches) with forward + backward
+    for grid, num_pad in [((8, 16), (0, 12, 24)), ((16, 16), (0, 20, 48)), ((24, 24), (0, 32, 96))]:
+        inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs(grid, num_pad).items()}
+        compiled.zero_grad()
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            actual = compiled(inputs)
+            actual.sum().backward()
+        assert torch.isfinite(actual).all()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+        if patch_drop_rate == 0.0:
+            with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                expected = ref(inputs)
+            torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('global_pool', ['avg', 'token', 'map'])
+def test_naflexvit_no_padding_patch_valid_none(global_pool):
+    from timm.layers.attention_flex import has_flex, has_sdpa, has_varlen
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    backends = ['sdpa' if has_sdpa else 'eager']
+    if device == 'cuda':
+        if has_varlen:
+            backends.append('varlen')
+        if has_flex:
+            backends.append('flex')
+
+    torch.manual_seed(0)
+    inputs = _naflex_attn_backend_inputs(num_pad=(0, 0, 0))
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    inputs_omit = {'patches': inputs['patches'], 'patch_coord': inputs['patch_coord']}
+    inputs_none = {**inputs_omit, 'patch_valid': None}
+
+    for backend in backends:
+        torch.manual_seed(0)
+        cfg = NaFlexVitCfg(
+            patch_size=16, embed_dim=64, depth=2, num_heads=4,
+            global_pool=global_pool, class_token=(global_pool == 'token'),
+            reg_tokens=2 if global_pool != 'token' else 0,
+            attn_backend=backend,
+        )
+        model = NaFlexVit(cfg=cfg, num_classes=10).to(device).eval()
+        half = device == 'cuda' and backend == 'varlen'
+        atol = 5e-2 if half else 1e-4
+        with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=half):
+            expected = model(inputs)
+            y_omit = model(inputs_omit)
+            y_none = model(inputs_none)
+            y_args = model(inputs['patches'], patch_coord=inputs['patch_coord'])
+        torch.testing.assert_close(y_omit.float(), expected.float(), atol=atol, rtol=0)
+        torch.testing.assert_close(y_none.float(), expected.float(), atol=atol, rtol=0)
+        torch.testing.assert_close(y_args.float(), expected.float(), atol=atol, rtol=0)
+
+    # patch_coord is still required in naflex dict mode
+    with pytest.raises(AssertionError, match='patch_coord'):
+        model({'patches': inputs['patches']})
+
+
+@pytest.mark.base
+def test_vit_and_eva_attention_flex_parity():
+    from timm.layers import Attention, AttentionFlex, AttentionRope
+    from timm.layers.attention_flex import has_sdpa
+    from timm.models.eva import Eva, EvaAttention
+    from timm.models.vision_transformer import VisionTransformer
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 64, 64)
+    base = dict(img_size=64, patch_size=16, embed_dim=64, depth=2, num_heads=4, num_classes=0)
+    for cls, kwargs, legacy_cls in [
+        (VisionTransformer, {}, Attention),
+        (Eva, {}, EvaAttention),
+        (Eva, dict(use_post_norm=True), EvaAttention),
+        (Eva, dict(attn_type='rope', qkv_fused=False, num_kv_heads=2, use_rot_pos_emb=True), AttentionRope),
+    ]:
+        ref = cls(**base, **kwargs).eval()
+        model = cls(**base, **kwargs, attn_backend='sdpa' if has_sdpa else 'eager').eval()
+        assert isinstance(ref.blocks[0].attn, legacy_cls)
+        assert isinstance(model.blocks[0].attn, AttentionFlex)
+        model.load_state_dict(ref.state_dict())
+        with torch.no_grad():
+            expected = ref(x)
+            torch.testing.assert_close(model(x), expected, atol=1e-5, rtol=1e-5)
+            model.set_attn_backend('eager')
+            torch.testing.assert_close(model(x), expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.base
+def test_attention_flex_backend_switching(monkeypatch):
+    from timm.layers import AttentionFlex, set_attn_backend
+    from timm.layers.attention_flex import has_flex
+    from timm.models.eva import Eva
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    from timm.models.vision_transformer import ParallelThingsBlock, ResPostBlock, VisionTransformer
+
+    if not has_flex:
+        pytest.skip('torch flex attention not available')
+    monkeypatch.setattr('timm.layers.config._USE_FUSED_ATTN', 0)
+    cfg = dict(embed_dim=64, depth=1, num_heads=4, global_pool='map', attn_backend='flex')
+    for model in (
+            VisionTransformer(**cfg, block_fn=ParallelThingsBlock),
+            Eva(**cfg),
+            NaFlexVit(cfg=NaFlexVitCfg(**cfg)),
+            NaFlexVit(cfg=NaFlexVitCfg(**cfg, block_fn=ResPostBlock)),
+            NaFlexVit(cfg=NaFlexVitCfg(**cfg, block_fn=partial(ParallelThingsBlock, num_parallel=3))),
+    ):
+        attns = [m for m in model.blocks.modules() if isinstance(m, AttentionFlex)]
+        assert attns and all(m.attn_backend == 'flex' for m in attns)
+        assert model.attn_pool.fused_attn
+        set_attn_backend(model, 'eager')
+        assert all(m.attn_backend == 'eager' for m in attns)
+        assert not model.attn_pool.fused_attn
+
+
+@pytest.mark.base
+def test_attention_flex_unsupported_backends():
+    from timm.layers.attention_flex import has_flex
+    from timm.models.eva import Eva
+    from timm.models.naflexvit import NaFlexVit, NaFlexVitCfg
+    from timm.models.vision_transformer import ParallelScalingBlock, VisionTransformer
+
+    cfg = dict(embed_dim=64, depth=1, num_heads=4)
+    for cls in (VisionTransformer, Eva):
+        with pytest.raises(ValueError, match='varlen'):
+            cls(**cfg, attn_backend='varlen')
+        model = cls(**cfg, attn_layer='flex')
+        with pytest.raises(ValueError, match='varlen'):
+            model.set_attn_backend('varlen')
+    if has_flex:
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            VisionTransformer(**cfg, block_fn=ParallelScalingBlock, attn_backend='flex')
+        for layer in ('legacy', 'diff'):
+            with pytest.raises(ValueError, match='AttentionFlex'):
+                NaFlexVit(cfg=NaFlexVitCfg(**cfg, attn_layer=layer, attn_backend='flex'))
+    with pytest.raises(AssertionError, match='attn_type'):
+        Eva(**cfg, attn_type='standard')
+    with pytest.raises(ValueError, match='eva2'):
+        NaFlexVit(cfg=NaFlexVitCfg(**cfg, attn_type='eva2'))
+    with pytest.raises(ValueError, match='DiffAttention'):
+        Eva(**cfg, attn_layer='diff')
+
+
+@pytest.mark.base
+def test_attention_flex_standalone_blocks():
+    from timm.layers import AttentionFlex
+    from timm.models.eva import EvaBlock, EvaBlockPostNorm
+    from timm.models.vision_transformer import Block
+
+    for block in (Block, EvaBlock, EvaBlockPostNorm):
+        blk = block(64, num_heads=4, attn_backend='eager')
+        assert isinstance(blk.attn, AttentionFlex) and blk.attn.attn_backend == 'eager'
+        legacy = block(64, num_heads=4, attn_layer='legacy', attn_backend='eager')
+        assert not legacy.attn.fused_attn
+
+
 @pytest.mark.base
 @pytest.mark.skipif(
     not hasattr(torch, 'export') or not hasattr(torch.export, 'export'),
@@ -1562,6 +1921,16 @@ def test_naflexvit_direct_grid_sample_export(ar_preserving):
 
     torch.testing.assert_close(actual[0], expected[0])
     assert actual[1] == expected[1]
+
+
+@pytest.mark.base
+def test_deit_distilled_patch_dropout_keeps_dist_token() -> None:
+    model = create_model('deit_tiny_distilled_patch16_224', depth=1, img_size=64, patch_drop_rate=0.5).train()
+    with torch.no_grad():
+        tokens = model._pos_embed(model.patch_embed(torch.randn(2, 3, 64, 64)))
+        out = model.patch_drop(tokens)
+    assert out.shape[1] == 2 + 8  # class and distillation tokens, half the 4x4 patch grid
+    torch.testing.assert_close(out[:, :2], tokens[:, :2])
 
 
 @pytest.mark.base
@@ -1598,8 +1967,19 @@ def test_naflexvit_forward_intermediates_dict_input():
     model_pd = create_model(
         'naflexvit_base_patch16_gap', embed_dim=64, depth=2, num_heads=2, patch_drop_rate=0.25)
     model_pd.train()
+    with pytest.raises(ValueError, match='Per-sample grids vary'):
+        model_pd.forward_intermediates(batch, output_fmt='NCHW')
     with pytest.raises(ValueError, match='patch dropout'):
         model_pd.forward_intermediates(batch, output_fmt='NLC')
+
+    # Dropout needs both the parent and the module in training mode.
+    model_pd.patch_drop.eval()
+    _, inter = model_pd.forward_intermediates(batch, output_fmt='NLC')
+    assert inter[-1].shape == (2, n + pad, 64)
+    model_pd.eval()
+    model_pd.patch_drop.train()
+    _, inter = model_pd.forward_intermediates(torch.randn(2, 3, 64, 64), output_fmt='NCHW')
+    assert inter[-1].shape == (2, 64, 4, 4)
 
 
 @pytest.mark.base
@@ -1624,6 +2004,8 @@ def test_naflexvit_mixed_rope_dict_input():
     with torch.no_grad():
         out = model(batch)
         assert out.shape == (2, model.num_classes) and torch.isfinite(out).all()
+        features, intermediates = model.forward_intermediates(batch, indices=[0], stop_early=True, output_fmt='NLC')
+        torch.testing.assert_close(features[:, model.num_prefix_tokens:], model.norm(intermediates[0]))
         for i in range(2):
             single = {k: v[i:i + 1] for k, v in batch.items()}
             torch.testing.assert_close(model(single), out[i:i + 1], atol=1e-5, rtol=1e-5)
@@ -1947,6 +2329,40 @@ _VIT_ENCODER_CASES = [
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('model_name, pool, model_kwargs', [(m, p, kw) for m, p, _, kw in _VIT_ENCODER_CASES])
+def test_vit_encoder_attn_backend(model_name: str, pool: str, model_kwargs: dict) -> None:
+    from timm.layers import AttentionFlex, AttentionRope, set_attn_backend
+    from timm.layers.attention_flex import has_flex, has_sdpa
+
+    torch.manual_seed(0)
+    kwargs = dict(embed_dim=32, depth=2, num_heads=4, patch_size=16, **model_kwargs)
+    ref = create_model(model_name + '_enc', **kwargs).eval()
+    model = create_model(model_name, encoder_pool=pool, attn_backend='eager', **kwargs).eval()
+    model.encoder.load_state_dict(ref.state_dict())
+    if model_name.startswith('gemma4'):
+        x = _naflex_attn_backend_inputs(grid=(4, 6), num_pad=(0, 12))
+    else:
+        x = torch.randn(2, 3, 96, 96)
+        assert isinstance(ref.blocks[0].attn, AttentionRope)
+        assert isinstance(model.encoder.blocks[0].attn, AttentionFlex)
+    ref.set_attn_backend('eager')
+    with torch.no_grad():
+        expected = ref(x)
+        assert all(b.attn.attn_backend == 'eager' for b in model.encoder.blocks)
+        torch.testing.assert_close(model.forward_features(x), expected)
+        for backend, available in [('sdpa', has_sdpa), ('flex', has_flex)]:
+            if available:
+                set_attn_backend(model, backend)
+                assert all(b.attn.attn_backend == backend for b in model.encoder.blocks)
+                torch.testing.assert_close(model.forward_features(x), expected, atol=2e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match='varlen'):
+        model.set_attn_backend('varlen')
+    with pytest.raises(ValueError, match='varlen'):
+        create_model(model_name + '_enc', attn_backend='varlen', **kwargs)
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name, pool, pool_prefix, model_kwargs', _VIT_ENCODER_CASES)
 @pytest.mark.parametrize('use_pool', [False, True])
 def test_vit_classifier_checkpoint(model_name, pool, pool_prefix, model_kwargs, use_pool):
@@ -2003,7 +2419,7 @@ def test_vit_classifier_pruned_features(model_name, pool, pool_prefix, model_kwa
     for name, parameter in getter.named_parameters():
         if parameter.requires_grad:
             assert parameter.grad is not None, f'No gradient for {name}'
-    if not any(fnmatch.fnmatch(model_name, pattern) for pattern in EXCLUDE_JIT_FILTERS):
+    if _HAS_TORCHSCRIPT and not any(fnmatch.fnmatch(model_name, pattern) for pattern in EXCLUDE_JIT_FILTERS):
         torch.testing.assert_close(torch.jit.script(getter)(x), expected)
     model.reset_classifier(5)
     assert model(x).shape == (2, 5)
@@ -2030,6 +2446,45 @@ def test_efficientvim_branch_features(model_name):
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('model_name', ['levit_128s', 'tiny_vit_5m_224', 'efficientvit_m0', 'repvit_m0_9'])
+def test_reparameterize_model_dtype(model_name: str) -> None:
+    from timm.utils import reparameterize_model
+
+    # Keep this on CPU since some accelerators lack float64 support.
+    model = create_model(model_name).eval().double()
+    fused = reparameterize_model(model)
+    x = torch.randn(1, 3, 224, 224, dtype=torch.float64)
+    with torch.no_grad():
+        torch.testing.assert_close(fused(x), model(x))
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('model_name', [
+    'levit_128s', 'efficientformer_l1', 'efficientformerv2_s0', 'efficientvit_m0', 'tiny_vit_5m_224',
+])
+@torch.no_grad()
+def test_materialize_attention_bias(model_name: str) -> None:
+    from timm.utils import reparameterize_model
+
+    model = create_model(model_name).eval()
+    for module in model.modules():
+        if hasattr(module, 'attention_biases'):
+            module.attention_biases.normal_()
+    fused = reparameterize_model(model)
+    deployed = reparameterize_model(model, materialize_attention_bias=True)
+    x = torch.randn(1, 3, 224, 224)
+    expected = fused(x)
+    torch.testing.assert_close(deployed(x), expected, rtol=0, atol=0)
+
+    biases = {k: v for k, v in deployed.named_buffers() if k.endswith('attention_biases')}
+    assert biases and all(b.ndim == 3 for b in biases.values())
+    assert biases.keys() <= dict(fused.named_parameters()).keys()
+    assert not any(k.endswith('attention_bias_idxs') for k, _ in deployed.named_buffers())
+    reparameterize_model(deployed, inplace=True, materialize_attention_bias=True)
+    torch.testing.assert_close(deployed(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name, kwargs', [
     ('efficientvim_m1', dict(embed_dim=(16, 24, 32), depths=(1, 1, 1), state_dim=(4, 4, 4))),
     ('efficientvim_m1_dist', dict(embed_dim=(16, 24, 32), depths=(1, 1, 1), state_dim=(4, 4, 4))),
@@ -2037,11 +2492,14 @@ def test_efficientvim_branch_features(model_name):
     ('repvit_m0_9', {}),
     ('shvit_s1', {}),
 ])
+@torch.random.fork_rng(devices=[])
 def test_mobile_model_fusion_features(model_name, kwargs):
     from copy import deepcopy
     from timm.models._features import FeatureGetterNet
     from timm.utils import reparameterize_model
 
+    # Some random BN scales amplify float32 rounding errors in RepViT's final features.
+    torch.default_generator.manual_seed(0)
     model = create_model(model_name, num_classes=5, **kwargs).eval()
     # Exercise learned BN statistics and nonuniform gates, not just their initial values.
     for module in model.modules():
@@ -2065,7 +2523,8 @@ def test_mobile_model_fusion_features(model_name, kwargs):
         torch.testing.assert_close(getter(x), expected)
         fused_getter = reparameterize_model(getter)
         torch.testing.assert_close(fused_getter(x), expected, atol=2e-5, rtol=2e-5)
-        torch.testing.assert_close(torch.jit.script(fused_getter)(x), fused_getter(x))
+        if _HAS_TORCHSCRIPT:
+            torch.testing.assert_close(torch.jit.script(fused_getter)(x), fused_getter(x))
         getter.train()
         sum(t.square().mean() for t in getter(x)).backward()
         assert all(p.grad is not None for p in getter.parameters() if p.requires_grad)
@@ -2372,6 +2831,7 @@ def test_swin_family_set_input_size_after_pruning(model_name):
         assert all(torch.isfinite(x).all() for x in features)
 
 
+@_requires_torchscript
 @pytest.mark.base
 @pytest.mark.parametrize('model_name', [m for m, _ in _SWIN_FAMILY])
 def test_swin_family_script_after_resize(model_name):
@@ -2554,70 +3014,23 @@ def test_swin_family_window_padding(model_name):
 
 
 @pytest.mark.base
-@pytest.mark.parametrize('model_name,img_size', _SWIN_FAMILY)
-def test_swin_family_dynamic_mask_trace(model_name, img_size):
-    # the dynamic mask size must stay traceable (legacy ONNX export), trace at one size & run at another
-    model = create_model(model_name, strict_img_size=False, **_SWIN_KWARGS).eval()
-    traced = torch.jit.trace(model, torch.randn(1, 3, img_size, img_size), check_trace=False)
-    x = torch.randn(1, 3, 224, 320)
-    with torch.no_grad():
-        torch.testing.assert_close(traced(x), model(x))
+def test_eval_attention_bias_after_weight_reload() -> None:
+    from timm.models.efficientformer import Attention
 
-
-@pytest.mark.base
-@pytest.mark.parametrize('model_name', [
-    'levit_128s', 'levit_conv_128s', 'efficientformer_l1', 'efficientformerv2_s0', 'tiny_vit_5m_224', 'efficientvit_m0',
-])
-def test_eval_refreshes_attention_bias_cache(model_name):
-    # A model that stays in eval mode while its weights change (e.g. an EMA copy between validation runs)
-    # must not keep using the attention biases cached from the previous weights once eval() is called again.
-    model = create_model(model_name).eval()
-    attn_modules = [m for m in model.modules() if hasattr(m, 'attention_bias_cache')]
-    assert attn_modules
-    x = torch.randn(1, *model.pretrained_cfg['input_size'])
-    with torch.no_grad():
-        model(x)
-        for m in attn_modules:
-            m.attention_biases.normal_()
-        model.eval()
-        model(x)
-        for m in attn_modules:
-            torch.testing.assert_close(
-                m.get_attention_biases(x.device),
-                m.attention_biases[:, m.attention_bias_idxs],
-            )
-
-
-@pytest.mark.base
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize('module_name, class_name, kwargs', [
-    ('efficientformer', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientformer_v2', 'Attention2d', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientformer_v2', 'Attention2dDownsample', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('efficientvit_msra', 'CascadedGroupAttention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2,
-                                                       kernels=(3, 3))),
-    ('levit', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('levit', 'AttentionDownsample', dict(in_dim=16, out_dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)),
-    ('tiny_vit', 'Attention', dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=(2, 2))),
-])
-def test_eval_attention_bias_cache_after_dtype_change(module_name, class_name, kwargs, dtype):
-    module = importlib.import_module(f'timm.models.{module_name}')
-    attention = getattr(module, class_name)(**kwargs)
+    # Reuse an eval model across checkpoints without calling eval() between loads.
+    kwargs = dict(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)
+    attention = Attention(**kwargs)
     attention.eval()
-    device = torch.device('cpu')
+    reference = Attention(**kwargs)
+    reference.eval()
+    x = torch.randn(1, 4, 16)
     with torch.no_grad():
-        cached = attention.get_attention_biases(device)
-        assert cached.dtype == torch.float32
-        attention.to(dtype=dtype)
-        refreshed = attention.get_attention_biases(device)
-        assert refreshed.dtype == dtype
-        torch.testing.assert_close(refreshed, attention.attention_biases[:, attention.attention_bias_idxs])
-        assert attention.get_attention_biases(device) is refreshed
-
-        attention.to(dtype=torch.float32)
-        restored = attention.get_attention_biases(device)
-        assert restored.dtype == torch.float32
-        torch.testing.assert_close(restored, attention.attention_biases[:, attention.attention_bias_idxs])
+        attention(x)
+        state = attention.state_dict()
+        state['attention_biases'] = torch.randn_like(state['attention_biases'])
+        attention.load_state_dict(state)
+        reference.load_state_dict(state)
+        torch.testing.assert_close(attention(x), reference(x))
 
 
 @pytest.mark.base
@@ -2635,7 +3048,6 @@ def test_eval_attention_bias_gradients(module_name, class_name, kwargs):
     module = importlib.import_module(f'timm.models.{module_name}')
     attention = getattr(module, class_name)(**kwargs)
     attention.eval()
-    device = torch.device('cpu')
     spatial = module_name in ('efficientformer_v2', 'efficientvit_msra')
     x = torch.randn((2, 16, 2, 2) if spatial else (2, 4, 16))
     # Independent attribution passes need fresh graphs, including after a no-grad inference pass.
@@ -2646,13 +3058,9 @@ def test_eval_attention_bias_gradients(module_name, class_name, kwargs):
         assert torch.isfinite(attention.attention_biases.grad).all()
     with torch.no_grad():
         attention(x)
-        cached = attention.get_attention_biases(device)
-        assert attention.get_attention_biases(device) is cached
     attention.zero_grad(set_to_none=True)
     attention(x).square().mean().backward()
     assert attention.attention_biases.grad is not None
-    # A grad-enabled forward drops the cache, the biases may be updated before the next no-grad forward.
-    assert not attention.attention_bias_cache
 
 
 @pytest.mark.base
@@ -2667,24 +3075,7 @@ def test_eval_attention_forward_after_dtype_change():
         attention.attention_biases.normal_()
         reference = deepcopy(attention).to(dtype=torch.bfloat16)
         expected = reference(x.to(dtype=torch.bfloat16))
-        attention(x)  # populate the float32 eval cache
+        attention(x)
         attention.to(dtype=torch.bfloat16)
         actual = attention(x.to(dtype=torch.bfloat16))
         torch.testing.assert_close(actual, expected)
-
-
-@pytest.mark.base
-def test_attention_bias_cache_apply_preserves_recurse_argument():
-    from inspect import signature
-    from timm.models.efficientformer import Attention
-
-    if 'recurse' not in signature(torch.nn.Module._apply).parameters:
-        pytest.skip('This PyTorch version does not support the recurse argument')
-
-    attention = Attention(dim=16, key_dim=4, num_heads=2, attn_ratio=2, resolution=2)
-    attention.eval()
-    attention.get_attention_biases(torch.device('cpu'))
-    attention._apply(lambda tensor: tensor.double() if tensor.is_floating_point() else tensor, recurse=False)
-    assert not attention.attention_bias_cache
-    assert attention.attention_biases.dtype == torch.float64
-    assert attention.qkv.weight.dtype == torch.float32

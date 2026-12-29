@@ -123,7 +123,10 @@ from timm.layers import (
     use_fused_attn,
     maybe_add_mask,
     resolve_self_attn_mask,
-    AttentionRope,
+    get_self_attn,
+    resolve_attn_backend,
+    apply_attn_backend,
+    create_self_attn,
     AttentionPoolLatent,
 )
 from ._input import get_pretrained_grid_size, update_model_args, update_model_input_size
@@ -158,11 +161,14 @@ class EvaAttention(nn.Module):
             gated: bool = False,
             device=None,
             dtype=None,
+            *,
+            num_kv_heads: Optional[int] = None,
     ):
         """
         Args:
             dim: Input dimension of the token embeddings
             num_heads: Number of attention heads
+            num_kv_heads: Must match num_heads for legacy EVA attention
             qkv_bias: Whether to add a bias term to the query, key, and value projections
             qkv_fused: Whether qkv projections are fused into one projection or separate
             qkv_bias_separate: Whether to apply bias to qkv as a separate addition or part of F.linear() call
@@ -178,6 +184,8 @@ class EvaAttention(nn.Module):
         """
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
+        assert num_kv_heads is None or num_kv_heads == num_heads, \
+            'grouped-query attention (num_kv_heads) is only supported with attn_type="rope" or AttentionFlex'
         if scale_norm or qk_norm:
             assert norm_layer is not None, 'norm_layer must be provided if qk_norm or scale_norm is True'
         self.num_heads = num_heads
@@ -331,6 +339,8 @@ class EvaBlock(nn.Module):
             act_layer: Callable = nn.GELU,
             norm_layer: Callable = LayerNorm,
             attn_head_dim: Optional[int] = None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
             device=None,
             dtype=None,
             **kwargs,
@@ -359,22 +369,20 @@ class EvaBlock(nn.Module):
             act_layer: Activation layer constructor
             norm_layer: Normalization layer constructor
             attn_head_dim: Dimension of each attention head (if None, computed as dim // num_heads)
+            attn_layer: Optional attention layer override ('flex', 'legacy', or a class / callable)
+            attn_backend: Optional attention backend ('auto'/None, 'eager', 'sdpa', 'flex')
         """
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
 
         self.norm1 = norm_layer(dim, **dd)
-        attn_kwargs = {}
-        if attn_type == 'rope':
-            attn_cls = AttentionRope
-            attn_kwargs['num_kv_heads'] = num_kv_heads
-        else:
-            assert num_kv_heads is None or num_kv_heads == num_heads, \
-                'grouped-query attention (num_kv_heads) is only supported with attn_type="rope"'
-            attn_cls = EvaAttention
-        self.attn = attn_cls(
-            dim,
+        assert attn_type in ('eva', 'rope'), f"Eva attn_type must be 'eva' or 'rope', got {attn_type!r}"
+        self.attn = create_self_attn(
+            attn_type=attn_type,
+            dim=dim,
             num_heads=num_heads,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             qkv_bias=qkv_bias,
             qkv_fused=qkv_fused,
             num_prefix_tokens=num_prefix_tokens,
@@ -386,7 +394,7 @@ class EvaBlock(nn.Module):
             scale_norm=scale_attn_inner,
             rotate_half=rotate_half,
             gated=gated_attn,
-            **attn_kwargs,
+            **(dict(num_kv_heads=num_kv_heads) if num_kv_heads is not None else {}),
             **dd,
         )
         self.init_values = init_values
@@ -482,6 +490,8 @@ class EvaBlockPostNorm(nn.Module):
             act_layer: Callable = nn.GELU,
             norm_layer: Callable = nn.LayerNorm,
             attn_head_dim: Optional[int] = None,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
             device=None,
             dtype=None,
             **kwargs,
@@ -506,14 +516,19 @@ class EvaBlockPostNorm(nn.Module):
             act_layer: Activation layer constructor
             norm_layer: Normalization layer constructor
             attn_head_dim: Dimension of each attention head (if None, computed as dim // num_heads)
+            attn_layer: Optional attention layer override ('flex', 'legacy', or a class / callable)
+            attn_backend: Optional attention backend ('auto'/None, 'eager', 'sdpa', 'flex')
         """
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
 
-        attn_cls = AttentionRope if attn_type == 'rope' else EvaAttention
-        self.attn = attn_cls(
-            dim,
+        assert attn_type in ('eva', 'rope'), f"Eva attn_type must be 'eva' or 'rope', got {attn_type!r}"
+        self.attn = create_self_attn(
+            attn_type=attn_type,
+            dim=dim,
             num_heads=num_heads,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
             qkv_bias=qkv_bias,
             qkv_fused=qkv_fused,
             num_prefix_tokens=num_prefix_tokens,
@@ -637,6 +652,8 @@ class Eva(nn.Module):
             dynamic_img_pad: bool = False,
             ref_feat_shape: Optional[Union[Tuple[int, int], int]] = None,
             head_init_scale: float = 0.001,
+            attn_layer: Optional[Union[str, Callable]] = None,
+            attn_backend: Optional[str] = None,
             device=None,
             dtype=None,
     ):
@@ -695,6 +712,8 @@ class Eva(nn.Module):
             dynamic_img_pad: Apply dynamic padding for irregular image sizes
             ref_feat_shape: Reference feature shape for rotary position embedding scale
             head_init_scale: Initialization scale for classification head weights
+            attn_layer: Optional attention layer override ('flex', 'legacy', or a class / callable)
+            attn_backend: Optional attention backend ('auto'/None, 'eager', 'sdpa', 'flex')
         """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
@@ -794,6 +813,14 @@ class Eva(nn.Module):
             num_kv_heads = (num_kv_heads,) * depth
         assert len(num_kv_heads) == depth, 'num_kv_heads sequence must have one entry per block'
 
+        if attn_backend is not None:
+            attn_backend = resolve_attn_backend(attn_backend, allow_varlen=False)
+        resolved_attn_layer = get_self_attn(
+            attn_type=attn_type,
+            attn_layer=attn_layer,
+            attn_backend=attn_backend,
+        )
+
         dpr = calculate_drop_path_rates(drop_path_rate, depth)  # stochastic depth decay rule
         block_fn = EvaBlockPostNorm if use_post_norm else EvaBlock
         if use_post_norm:
@@ -818,6 +845,7 @@ class Eva(nn.Module):
                 scale_mlp=scale_mlp,
                 scale_attn_inner=scale_attn_inner,
                 attn_type=attn_type,
+                attn_layer=resolved_attn_layer,
                 rotate_half=rope_rotate_half or rope_type == 'mrope',
                 num_prefix_tokens=self.num_prefix_tokens,
                 proj_drop=proj_drop_rate,
@@ -845,6 +873,8 @@ class Eva(nn.Module):
             )
         else:
             self.attn_pool = None
+        if attn_backend is not None:
+            self.set_attn_backend(attn_backend)
         self.fc_norm = norm_layer(embed_dim, **dd) if activate_fc_norm else nn.Identity()
         self.head_drop = nn.Dropout(drop_rate)
         self.head = nn.Linear(embed_dim, num_classes, **dd) if num_classes > 0 else nn.Identity()
@@ -904,6 +934,12 @@ class Eva(nn.Module):
     def set_grad_checkpointing(self, enable: bool = True) -> None:
         """Enable or disable gradient checkpointing."""
         self.grad_checkpointing = enable
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch attention backend on transformer blocks (and attention pool if present)."""
+        backend = resolve_attn_backend(backend, allow_varlen=False)
+        apply_attn_backend(self.blocks.modules(), backend, self.attn_pool)
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
@@ -1061,6 +1097,9 @@ class Eva(nn.Module):
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format for EVA-ViT features must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
+        if self.patch_drop is not None:
+            if reshape and self.patch_drop.training and self.patch_drop.prob > 0:
+                raise ValueError("Active patch dropout requires output_fmt='NLC' because the patch grid is incomplete.")
         intermediates = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
 

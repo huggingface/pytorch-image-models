@@ -450,6 +450,8 @@ class EfficientNetBuilder:
             # if the first block starts with a stride (or a space2depth downsample), we need to extract
             # first level feat from stem
             feature_info = dict(module='bn1', num_chs=in_chs, stage=0, reduction=current_stride)
+            if self.feature_location == 'expansion':
+                feature_info['hook_type'] = 'forward'
             self.features.append(feature_info)
 
         # outer list of block_args defines the stacks

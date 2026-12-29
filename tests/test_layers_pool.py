@@ -574,6 +574,7 @@ class TestPoolingCommon:
         ('AttentionPool2d', {'in_features': 64, 'feat_size': 7}, (2, 64, 7, 7)),
         ('RotAttentionPool2d', {'in_features': 64, 'ref_feat_size': 7}, (2, 64, 7, 7)),
     ])
+    @pytest.mark.skipif(not hasattr(torch.jit, 'script'), reason='TorchScript is unavailable')
     def test_torchscript(self, pool_cls, kwargs, input_shape):
         import timm.layers as layers
         x = torch.randn(*input_shape, device=torch_device)

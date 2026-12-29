@@ -10,7 +10,7 @@ __all__ = ['EfficientVitMsra']
 import itertools
 from collections import OrderedDict
 from functools import partial
-from typing import Dict, List, Optional, Tuple, Type, Union
+from typing import List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -24,6 +24,7 @@ from timm.layers import (
     to_2tuple,
     resize_rel_pos_bias_table_levit,
 )
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._input import update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
@@ -61,7 +62,8 @@ class ConvNorm(torch.nn.Sequential):
             (bn.running_var + bn.eps)**0.5
         m = torch.nn.Conv2d(
             w.size(1) * self.conv.groups, w.size(0), w.shape[2:],
-            stride=self.conv.stride, padding=self.conv.padding, dilation=self.conv.dilation, groups=self.conv.groups)
+            stride=self.conv.stride, padding=self.conv.padding, dilation=self.conv.dilation, groups=self.conv.groups,
+            device=c.weight.device, dtype=c.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
@@ -99,7 +101,7 @@ class NormLinear(torch.nn.Sequential):
             b = b @ self.linear.weight.T
         else:
             b = (linear.weight @ b[:, None]).view(-1) + self.linear.bias
-        m = torch.nn.Linear(w.size(1), w.size(0))
+        m = torch.nn.Linear(w.size(1), w.size(0), device=linear.weight.device, dtype=linear.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
@@ -160,9 +162,7 @@ class ConvMlp(torch.nn.Module):
         return x
 
 
-class CascadedGroupAttention(torch.nn.Module):
-    attention_bias_cache: Dict[str, torch.Tensor]
-
+class CascadedGroupAttention(LevitAttentionBias):
     r""" Cascaded Group Attention.
 
     Args:
@@ -214,7 +214,6 @@ class CascadedGroupAttention(torch.nn.Module):
             torch.empty((N, N), device=device, dtype=torch.long),
             persistent=False,
         )
-        self.attention_bias_cache = {}
 
         # TODO: skip init when on meta device when safe to do so
         self.reset_parameters()
@@ -239,8 +238,8 @@ class CascadedGroupAttention(torch.nn.Module):
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self.attention_bias_cache = {}
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     def set_resolution(self, resolution: int) -> None:
         """Update the (window) resolution, resize the attention biases & regenerate the bias index.
@@ -250,6 +249,8 @@ class CascadedGroupAttention(torch.nn.Module):
         """
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.resolution = resolution
         N = resolution * resolution
         with torch.no_grad():
@@ -258,36 +259,14 @@ class CascadedGroupAttention(torch.nn.Module):
                 requires_grad=self.attention_biases.requires_grad,
             )
         self.register_buffer('attention_bias_idxs', self.attention_bias_idxs.new_empty((N, N)), persistent=False)
-        self.attention_bias_cache = {}
         self._init_buffers()
-
-    @torch.no_grad()
-    def train(self, mode=True):
-        super().train(mode)
-        if self.attention_bias_cache:
-            self.attention_bias_cache = {}  # clear ab cache
-
-    def _apply(self, fn, *args, **kwargs):
-        self.attention_bias_cache = {}
-        return super()._apply(fn, *args, **kwargs)
-
-    def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
-            # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
-            self.attention_bias_cache.clear()
-            return self.attention_biases[:, self.attention_bias_idxs]
-        else:
-            device_key = str(device)
-            if device_key not in self.attention_bias_cache:
-                self.attention_bias_cache[device_key] = self.attention_biases[:, self.attention_bias_idxs]
-            return self.attention_bias_cache[device_key]
 
     def forward(self, x):
         B, C, H, W = x.shape
         feats_in = x.chunk(len(self.qkvs), dim=1)
         feats_out = []
         feat = feats_in[0]
-        attn_bias = self.get_attention_biases(x.device)
+        attn_bias = self.get_attention_biases()
         for head_idx, (qkv, dws) in enumerate(zip(self.qkvs, self.dws)):
             if head_idx > 0:
                 feat = feat + feats_in[head_idx]

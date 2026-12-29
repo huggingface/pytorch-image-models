@@ -3,7 +3,7 @@ and regenerate. -->
 
 # Model Families
 
-`timm` has 1383 architectures in 100 model families, with 1840 pretrained weights. Each family page lists the papers,
+`timm` has 1383 architectures in 100 model families, with 1843 pretrained weights. Each family page lists the papers,
 architectures and pretrained weights of a model module, and which parts of the [Model API](model_api) its models
 support. See the [Quickstart](quickstart) for loading and using the models, the [models reference](reference/models) for
 `create_model` and the pretrained configs, and the [results](results) for the ImageNet validation results of all
@@ -287,7 +287,7 @@ weights.
   models, a ViT with 2D RoPE, gated MLPs, QK normalization and sandwich normalization blocks.
 * [MobileNet-V5](models/mobilenetv5) (3 architectures, 1 weight): The MobileNet-V5 vision encoder from Google's Gemma
   3n, built from MobileNet-V4 blocks (Universal Inverted Residual, Mobile MQA) with a multi-scale fusion adapter.
-* [Qwen3 ViT](models/qwen3-vit) (9 architectures, 39 weights): The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8
-  multimodal models, a pre-norm ViT with a learned absolute position grid combined with axial 2D RoPE. Classifier
+* [Qwen3 ViT](models/qwen3-vit) (9 architectures, 42 weights): The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 /
+  Qwen4 multimodal models, a pre-norm ViT with a learned absolute position grid combined with axial 2D RoPE. Classifier
   variants add pooling and a linear head, the `_enc` variants keep the native projector that maps the tokens to the
   language model width.

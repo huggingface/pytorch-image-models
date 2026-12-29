@@ -66,6 +66,7 @@ class ConvNorm(nn.Sequential):
             dilation=self.c.dilation,
             groups=self.c.groups,
             device=c.weight.device,
+            dtype=c.weight.dtype,
         )
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
@@ -100,7 +101,7 @@ class NormLinear(nn.Sequential):
             b = b @ self.l.weight.T
         else:
             b = (l.weight @ b[:, None]).view(-1) + self.l.bias
-        m = nn.Linear(w.size(1), w.size(0), device=l.weight.device)
+        m = nn.Linear(w.size(1), w.size(0), device=l.weight.device, dtype=l.weight.dtype)
         m.weight.data.copy_(w)
         m.bias.data.copy_(b)
         return m
@@ -148,7 +149,8 @@ class RepVggDw(nn.Module):
         conv1_w = nn.functional.pad(conv1_w, [1, 1, 1, 1])
 
         identity = nn.functional.pad(
-            torch.ones(conv1_w.shape[0], conv1_w.shape[1], 1, 1, device=conv1_w.device), [1, 1, 1, 1]
+            torch.ones(conv1_w.shape[0], conv1_w.shape[1], 1, 1, device=conv1_w.device, dtype=conv1_w.dtype),
+            [1, 1, 1, 1],
         )
 
         final_conv_w = conv_w + conv1_w + identity

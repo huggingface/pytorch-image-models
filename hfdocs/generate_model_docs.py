@@ -601,9 +601,9 @@ FAMILIES: Dict[str, Dict[str, Any]] = {
         title='Qwen3 ViT',
         category='Encoder',
         description=(
-            'The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 multimodal models, a pre-norm ViT with a learned '
-            'absolute position grid combined with axial 2D RoPE. Classifier variants add pooling and a linear head, '
-            'the `_enc` variants keep the native projector that maps the tokens to the language model width.'
+            'The vision encoder of the Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 multimodal models, a pre-norm ViT with a '
+            'learned absolute position grid combined with axial 2D RoPE. Classifier variants add pooling and a linear '
+            'head, the `_enc` variants keep the native projector that maps the tokens to the language model width.'
         ),
     ),
     'rdnet': dict(

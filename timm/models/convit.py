@@ -56,6 +56,7 @@ class GPSA(nn.Module):
             device=None,
             dtype=None,
             grid_width: Optional[int] = None,
+            num_patches: Optional[int] = None,
     ):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -74,14 +75,11 @@ class GPSA(nn.Module):
         self.pos_proj = nn.Linear(3, num_heads, **dd)
         self.proj_drop = nn.Dropout(proj_drop)
         self.gating_param = nn.Parameter(torch.ones(self.num_heads, **dd))
-        # registered as a non-persistent buffer (rather than a plain attribute) so nn.Module.to()
-        # keeps it in sync with the rest of the module's device/dtype between forward calls
-        self.register_buffer('rel_indices', torch.zeros(1, 1, 1, 3, **dd), persistent=False)
+        rel_indices = self._compute_rel_indices(num_patches) if num_patches is not None else None
+        self.register_buffer('rel_indices', rel_indices, persistent=False)
 
     def forward(self, x):
         B, N, C = x.shape
-        if self.rel_indices is None or self.rel_indices.shape[1] != N:
-            self.rel_indices = self.get_rel_indices(N)
         attn = self.get_attention(x)
         v = self.v(x).reshape(B, N, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
@@ -93,7 +91,7 @@ class GPSA(nn.Module):
         B, N, C = x.shape
         qk = self.qk(x).reshape(B, N, 2, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k = qk[0], qk[1]
-        pos_score = self.rel_indices.expand(B, -1, -1, -1)
+        pos_score = self.get_rel_indices(N).expand(B, -1, -1, -1)
         pos_score = self.pos_proj(pos_score).permute(0, 3, 1, 2)
         patch_score = (q @ k.transpose(-2, -1)) * self.scale
         patch_score = patch_score.softmax(dim=-1)
@@ -107,7 +105,7 @@ class GPSA(nn.Module):
 
     def get_attention_map(self, x, return_map=False):
         attn_map = self.get_attention(x).mean(0)  # average over batch
-        distances = self.rel_indices.squeeze()[:, :, -1] ** .5
+        distances = self.get_rel_indices(x.shape[1])[0, :, :, -1].sqrt()
         dist = torch.einsum('nm,hnm->h', (distances, attn_map)) / distances.size(0)
         if return_map:
             return dist, attn_map
@@ -129,6 +127,13 @@ class GPSA(nn.Module):
         self.pos_proj.weight.data *= self.locality_strength
 
     def get_rel_indices(self, num_patches: int) -> torch.Tensor:
+        # Standalone GPSA can receive a different grid. Keep temporary tensors local to the forward.
+        if self.rel_indices is not None:
+            if self.rel_indices.shape[1] == num_patches:
+                return self.rel_indices
+        return self._compute_rel_indices(num_patches)
+
+    def _compute_rel_indices(self, num_patches: int) -> torch.Tensor:
         width = self.grid_width if self.grid_width is not None else int(num_patches ** .5)
         patches = torch.arange(num_patches, device=self.qk.weight.device, dtype=torch.float32)
         x = patches % width
@@ -139,8 +144,9 @@ class GPSA(nn.Module):
         return rel_indices.unsqueeze(0).to(self.qk.weight.dtype)
 
     def init_non_persistent_buffers(self) -> None:
-        """Recompute the cached relative position indices for the current resolution."""
-        self.rel_indices = self.get_rel_indices(self.rel_indices.shape[1])
+        """Recompute the relative position indices for the configured resolution."""
+        if self.rel_indices is not None:
+            self.rel_indices = self._compute_rel_indices(self.rel_indices.shape[1])
 
 
 class MHSA(nn.Module):
@@ -222,6 +228,7 @@ class Block(nn.Module):
             device=None,
             dtype=None,
             grid_width: Optional[int] = None,
+            num_patches: Optional[int] = None,
     ):
         dd = {'device': device, 'dtype': dtype}
         super().__init__()
@@ -236,6 +243,7 @@ class Block(nn.Module):
                 proj_drop=proj_drop,
                 locality_strength=locality_strength,
                 grid_width=grid_width,
+                num_patches=num_patches,
                 **dd,
             )
         else:
@@ -346,6 +354,7 @@ class ConVit(nn.Module):
                 use_gpsa=i < local_up_to_layer,
                 locality_strength=locality_strength,
                 grid_width=self.patch_embed.grid_size[1],
+                num_patches=num_patches,
                 **dd,
             ) for i in range(depth)])
         self.norm = norm_layer(embed_dim, **dd)

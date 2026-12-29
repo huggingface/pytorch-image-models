@@ -325,7 +325,7 @@ group.add_argument('--aa', type=str, default=None, metavar='NAME',
 group.add_argument('--aug-repeats', type=float, default=0,
                    help='Number of augmentation repetitions (distributed training only) (default: 0)')
 group.add_argument('--aug-splits', type=int, default=0,
-                   help='Number of augmentation splits (default: 0, valid: 0 or >=2)')
+                   help='Number of augmentation splits (default: 0, >=2 requires the prefetcher)')
 group.add_argument('--loss', default=None, type=str, choices=LOSS_TYPES,
                    help='Loss type, "jsd" requires `--aug-splits`, "twoway", "zlpr", and "db" are multi-label only, '
                         '"db" requires `--class-stats` (default: "ce" for classification, "bce" for multilabel)')
@@ -386,7 +386,7 @@ group.add_argument('--remode', type=str, default='pixel',
 group.add_argument('--recount', type=int, default=1,
                    help='Random erase count (default: 1)')
 group.add_argument('--resplit', action='store_true', default=False,
-                   help='Do not random erase first (clean) augmentation split')
+                   help='Skip random erasing on the first split or first half of the batch (requires prefetcher)')
 group.add_argument('--mixup', type=float, default=0.0,
                    help='mixup alpha, mixup enabled if > 0. (default: 0.)')
 group.add_argument('--cutmix', type=float, default=0.0,
@@ -647,6 +647,10 @@ def _parse_args():
         parser.error('--stop-epoch must be a positive number of completed epochs.')
     if any(e < 1 for e in args.save_epochs):
         parser.error('--save-epochs values are completed epoch counts and must be positive.')
+    if args.no_prefetcher and args.aug_splits > 1:
+        parser.error('--aug-splits is not supported with --no-prefetcher.')
+    if args.no_prefetcher and args.resplit:
+        parser.error('--resplit is not supported with --no-prefetcher.')
 
     # map deprecated loss flags
     for flag, loss_type in (('bce_loss', 'bce'), ('jsd_loss', 'jsd')):
@@ -1308,7 +1312,8 @@ def main():
     if args.distributed:
         if utils.is_primary(args):
             _logger.info("Preparing task for distributed training")
-        task.prepare_distributed(device_ids=[device], broadcast_buffers=not args.no_ddp_bb)
+        ddp_kwargs = dict(broadcast_buffers=False) if args.no_ddp_bb else {}
+        task.prepare_distributed(device_ids=[device], **ddp_kwargs)
         model = task.get_trainable_module()
 
     # setup checkpoint saver and eval metric tracking

@@ -33,7 +33,7 @@ class NaFlexPrefetchLoader:
             mean: Tuple[float, ...] = IMAGENET_DEFAULT_MEAN,
             std: Tuple[float, ...] = IMAGENET_DEFAULT_STD,
             channels: int = 3,
-            device: torch.device = torch.device('cuda'),
+            device: Union[str, torch.device] = torch.device('cuda'),
             img_dtype: Optional[torch.dtype] = None,
             re_prob: float = 0.,
             re_mode: str = 'const',
@@ -60,6 +60,7 @@ class NaFlexPrefetchLoader:
                 (C-P-P). Controls how ``patches`` tensors are viewed for
                 normalization and erasing.
         """
+        device = torch.device(device)
         self.loader = loader
         self.device = device
         self.img_dtype = img_dtype or torch.float32
@@ -84,7 +85,6 @@ class NaFlexPrefetchLoader:
                 mode=re_mode,
                 max_count=re_count,
                 num_splits=re_num_splits,
-                device=device,
             )
         else:
             self.random_erasing = None
@@ -288,6 +288,11 @@ def create_naflex_loader(
     ) -> Union[torch.utils.data.DataLoader, NaFlexPrefetchLoader]:
     """Create a data loader with dynamic sequence length sampling for training.
 
+    Like the standard loader with ``drop_last=True``, NaFlex schedules only full
+    batches for training. It samples from sequence lengths whose full batch fits
+    the remaining samples on each rank and drops the remainder when none fit.
+    Validation retains the final partial batch.
+
     Args:
         dataset: Dataset to load from.
         patch_size: Single patch size to use.
@@ -302,7 +307,7 @@ def create_naflex_loader(
         re_prob: Random erasing probability.
         re_mode: Random erasing mode.
         re_count: Maximum number of erasing rectangles.
-        re_split: Random erasing split flag.
+        re_split: Must be False. NaFlex does not support split random erasing.
         train_crop_mode: Training crop mode.
         scale: Scale range for random resize crop.
         ratio: Aspect ratio range for random resize crop.
@@ -314,7 +319,7 @@ def create_naflex_loader(
         gaussian_blur_prob: Gaussian blur probability.
         auto_augment: AutoAugment policy.
         num_aug_repeats: Number of augmentation repeats.
-        num_aug_splits: Number of augmentation splits.
+        num_aug_splits: Must not be > 1. NaFlex does not support augmentation splits.
         interpolation: Interpolation method.
         mean: Normalization mean values.
         std: Normalization standard deviation values.
@@ -342,6 +347,11 @@ def create_naflex_loader(
     Returns:
         DataLoader or NaFlexPrefetchLoader instance.
     """
+
+    if re_split:
+        raise ValueError('The NaFlex loader does not support split random erasing (re_split=True, --resplit).')
+    if num_aug_splits > 1:
+        raise ValueError('num_aug_splits (--aug-splits) must not be > 1 with the NaFlex loader.')
 
     if is_training:
         # For training, use the dynamic sequence length mechanism

@@ -41,6 +41,7 @@ from timm.layers import (
     ndgrid,
     resize_rel_pos_bias_table_levit,
 )
+from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._input import _spatial_size, get_pretrained_input_size, update_model_input_size
@@ -127,8 +128,7 @@ class ConvNorm(nn.Module):
         return x
 
 
-class Attention2d(torch.nn.Module):
-    attention_bias_cache: Dict[str, torch.Tensor]
+class Attention2d(LevitAttentionBias):
 
     def __init__(
             self,
@@ -182,20 +182,9 @@ class Attention2d(torch.nn.Module):
             torch.empty((self.N, self.N), device=device, dtype=torch.long),
             persistent=False,
         )
-        self.attention_bias_cache = {}
 
         # TODO: skip init when on meta device when safe to do so
         self.reset_parameters()
-
-    @torch.no_grad()
-    def train(self, mode=True):
-        super().train(mode)
-        if self.attention_bias_cache:
-            self.attention_bias_cache = {}  # clear ab cache
-
-    def _apply(self, fn, *args, **kwargs):
-        self.attention_bias_cache = {}
-        return super()._apply(fn, *args, **kwargs)
 
     def reset_parameters(self) -> None:
         """Initialize parameters and buffers."""
@@ -217,11 +206,11 @@ class Attention2d(torch.nn.Module):
         self.attention_bias_idxs.copy_(
             self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
         )
-        self.attention_bias_cache = {}
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     @torch.no_grad()
     def set_resolution(self, resolution: Tuple[int, int]) -> None:
@@ -235,6 +224,8 @@ class Attention2d(torch.nn.Module):
             resolution = _strided_size(resolution, self.stride)
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.attention_biases = nn.Parameter(
             _resize_attention_bias(self.attention_biases, self.resolution, resolution),
             requires_grad=self.attention_biases.requires_grad,
@@ -242,18 +233,6 @@ class Attention2d(torch.nn.Module):
         self.resolution = resolution
         self.N = self.resolution[0] * self.resolution[1]
         self.attention_bias_idxs = self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
-        self.attention_bias_cache = {}
-
-    def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
-            # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
-            self.attention_bias_cache.clear()
-            return self.attention_biases[:, self.attention_bias_idxs]
-        else:
-            device_key = str(device)
-            if device_key not in self.attention_bias_cache:
-                self.attention_bias_cache[device_key] = self.attention_biases[:, self.attention_bias_idxs]
-            return self.attention_bias_cache[device_key]
 
     def forward(self, x):
         B, C, H, W = x.shape
@@ -267,7 +246,7 @@ class Attention2d(torch.nn.Module):
         v = v.reshape(B, self.num_heads, -1, self.N).permute(0, 1, 3, 2)
 
         attn = (q @ k) * self.scale
-        attn = attn + self.get_attention_biases(x.device)
+        attn = attn + self.get_attention_biases()
         attn = self.talking_head1(attn)
         attn = attn.softmax(dim=-1)
         attn = self.talking_head2(attn)
@@ -304,8 +283,7 @@ class LocalGlobalQuery(torch.nn.Module):
         return q
 
 
-class Attention2dDownsample(torch.nn.Module):
-    attention_bias_cache: Dict[str, torch.Tensor]
+class Attention2dDownsample(LevitAttentionBias):
 
     def __init__(
             self,
@@ -350,20 +328,9 @@ class Attention2dDownsample(torch.nn.Module):
             torch.empty((self.N2, self.N), device=device, dtype=torch.long),
             persistent=False,
         )
-        self.attention_bias_cache = {}
 
         # TODO: skip init when on meta device when safe to do so
         self.reset_parameters()
-
-    @torch.no_grad()
-    def train(self, mode=True):
-        super().train(mode)
-        if self.attention_bias_cache:
-            self.attention_bias_cache = {}  # clear ab cache
-
-    def _apply(self, fn, *args, **kwargs):
-        self.attention_bias_cache = {}
-        return super()._apply(fn, *args, **kwargs)
 
     def reset_parameters(self) -> None:
         """Initialize parameters and buffers."""
@@ -389,11 +356,11 @@ class Attention2dDownsample(torch.nn.Module):
         self.attention_bias_idxs.copy_(
             self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
         )
-        self.attention_bias_cache = {}
 
     def init_non_persistent_buffers(self) -> None:
         """Initialize non-persistent buffers."""
-        self._init_buffers()
+        if self.attention_bias_idxs is not None:
+            self._init_buffers()
 
     @torch.no_grad()
     def set_resolution(self, resolution: Tuple[int, int]) -> None:
@@ -404,6 +371,8 @@ class Attention2dDownsample(torch.nn.Module):
         """
         if resolution == self.resolution:
             return
+        if self.attention_bias_idxs is None:
+            raise RuntimeError('Set the resolution before materializing attention biases.')
         self.attention_biases = nn.Parameter(
             _resize_attention_bias(self.attention_biases, self.resolution, resolution),
             requires_grad=self.attention_biases.requires_grad,
@@ -413,18 +382,6 @@ class Attention2dDownsample(torch.nn.Module):
         self.N = self.resolution[0] * self.resolution[1]
         self.N2 = self.resolution2[0] * self.resolution2[1]
         self.attention_bias_idxs = self._compute_attention_bias_idxs(device=self.attention_bias_idxs.device)
-        self.attention_bias_cache = {}
-
-    def get_attention_biases(self, device: torch.device) -> torch.Tensor:
-        if torch.jit.is_tracing() or self.training or torch.is_grad_enabled():
-            # The biases may be updated outside of no-grad eval, drop any cached copy so it cannot go stale.
-            self.attention_bias_cache.clear()
-            return self.attention_biases[:, self.attention_bias_idxs]
-        else:
-            device_key = str(device)
-            if device_key not in self.attention_bias_cache:
-                self.attention_bias_cache[device_key] = self.attention_biases[:, self.attention_bias_idxs]
-            return self.attention_bias_cache[device_key]
 
     def forward(self, x):
         B, C, H, W = x.shape
@@ -436,7 +393,7 @@ class Attention2dDownsample(torch.nn.Module):
         v = v.reshape(B, self.num_heads, -1, self.N).permute(0, 1, 3, 2)
 
         attn = (q @ k) * self.scale
-        attn = attn + self.get_attention_biases(x.device)
+        attn = attn + self.get_attention_biases()
         attn = attn.softmax(dim=-1)
 
         x = (attn @ v).transpose(2, 3)
