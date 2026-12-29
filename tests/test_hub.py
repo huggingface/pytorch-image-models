@@ -1,20 +1,13 @@
 import pytest
+import safetensors.torch
 import torch
 
 from timm.models._hub import load_state_dict_from_path
-
-try:
-    import safetensors.torch
-    _has_safetensors = True
-except ImportError:
-    _has_safetensors = False
 
 
 def _write_ckpt(path, value):
     state_dict = {'weight': torch.full((2,), float(value))}
     if path.suffix == '.safetensors':
-        if not _has_safetensors:
-            pytest.skip('safetensors not installed')
         safetensors.torch.save_file(state_dict, path)
     else:
         torch.save(state_dict, path)

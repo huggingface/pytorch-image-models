@@ -11,18 +11,16 @@ weight averaging), but post-training.
 
 Hacked together by / Copyright 2020 Ross Wightman (https://github.com/rwightman)
 """
-import torch
 import argparse
-import os
 import glob
 import hashlib
+import os
+
+import safetensors.torch
+import torch
+
 from timm.models import load_state_dict
 from timm.models._helpers import _torch_load
-try:
-    import safetensors.torch
-    _has_safetensors = True
-except ImportError:
-    _has_safetensors = False
 
 DEFAULT_OUTPUT = "./averaged.pth"
 DEFAULT_SAFE_OUTPUT = "./averaged.safetensors"
@@ -139,7 +137,6 @@ def main():
         final_state_dict[k] = v.to(dtype=torch.float32)
 
     if args.safetensors:
-        assert _has_safetensors, "`pip install safetensors` to use .safetensors"
         safetensors.torch.save_file(final_state_dict, output)
     else:
         torch.save(final_state_dict, output)

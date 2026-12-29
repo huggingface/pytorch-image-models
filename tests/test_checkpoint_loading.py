@@ -641,6 +641,20 @@ def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_n
     assert transposed(torch.randn(1, 3, *transposed_size)).shape == (1, 1000)
 
 
+def test_save_for_hf_safetensors_with_shared_modules(tmp_path):
+    import timm
+    from timm.models._hub import save_for_hf
+
+    # CoaT registers its shared conv position encodings under several names, so state_dict entries share storage
+    src_model = timm.create_model('coat_lite_tiny', pretrained=False).to(memory_format=torch.channels_last)
+    save_dir = tmp_path / 'hf_ckpt'
+    save_for_hf(src_model, str(save_dir), safe_serialization=True)
+
+    reloaded = timm.create_model(f'local-dir:{save_dir}', pretrained=True)
+    assert reloaded.serial_blocks1[0].cpe is reloaded.cpe1
+    torch.testing.assert_close(reloaded.state_dict(), src_model.state_dict(), rtol=0, atol=0)
+
+
 def test_crossvit_preserves_non_divisible_branch_geometry_and_dagger_intermediates(tmp_path):
     import timm
 
