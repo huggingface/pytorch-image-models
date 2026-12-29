@@ -343,7 +343,9 @@ def _assert_reset_classifier_preserves_parent_device_dtype(model):
     expected = next(model.parameters())
     expected_training = model.training
 
+    pool = timm.models.get_model_args(model).get('global_pool')
     reset_classifier(0)
+    assert timm.models.get_model_args(model).get('global_pool') == pool
     reset_classifier(2)
     assert timm.models.get_model_traits(model)['num_classes'] == 2
     assert timm.models.get_model_args(model)['num_classes'] == 2
@@ -737,6 +739,16 @@ if 'GITHUB_ACTIONS' in os.environ:  # and 'Linux' in platform.system():
     EXCLUDE_FEAT_FILTERS += ['*resnext101_32x32d', '*resnext101_32x16d']
 
 
+def _get_feature_input_size(model: torch.nn.Module) -> tuple[int, int, int]:
+    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
+    traits = timm.models.get_model_traits(model)
+    assert traits['in_chans'] == model.in_chans == input_size[0]
+    assert timm.models.get_model_input_config(model)['input_size'][0] == model.in_chans
+    if max(input_size) > MAX_FFEAT_SIZE:
+        pytest.skip("Fixed input size model > limit.")
+    return input_size
+
+
 @pytest.mark.features
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize('model_name', list_models(exclude_filters=EXCLUDE_FILTERS + EXCLUDE_FEAT_FILTERS))
@@ -749,9 +761,7 @@ def test_model_forward_features(model_name, batch_size):
     expected_reduction = model.feature_info.reduction()
     assert len(expected_channels) >= 3  # all models here should have at least 3 default feat levels
 
-    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
-    if max(input_size) > MAX_FFEAT_SIZE:
-        pytest.skip("Fixed input size model > limit.")
+    input_size = _get_feature_input_size(model)
     output_fmt = getattr(model, 'output_fmt', 'NCHW')
     feat_axis = get_channel_dim(output_fmt)
     spatial_axis = get_spatial_dim(output_fmt)
@@ -826,9 +836,7 @@ def test_model_forward_intermediates_features(model_name, batch_size):
     expected_channels = model.feature_info.channels()
     expected_reduction = model.feature_info.reduction()
 
-    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
-    if max(input_size) > MAX_FFEAT_SIZE:
-        pytest.skip("Fixed input size model > limit.")
+    input_size = _get_feature_input_size(model)
     output_fmt = getattr(model, 'output_fmt', 'NCHW')
     feat_axis = get_channel_dim(output_fmt)
     spatial_axis = get_spatial_dim(output_fmt)
