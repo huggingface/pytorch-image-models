@@ -1,240 +1,121 @@
 # Quickstart
 
-This quickstart is intended for developers who are ready to dive into the code and see an example of how to integrate `timm` into their model training workflow.
+This guide shows how to choose pretrained weights, prepare an image and classify it with MobileNetV3.
+You can also use the same model to extract features or fine-tune it on your own dataset.
 
-First, you'll need to install `timm`. For more information on installation, see [Installation](installation).
+Install `timm` with pip or follow the [installation guide](installation) to work from source.
 
 ```bash
-pip install timm
+python -m pip install timm
 ```
 
 ## Load a Pretrained Model
 
-Pretrained models can be loaded using [`create_model`].
+Pass a model name to [`create_model`](reference/models#timm.create_model) with `pretrained=True` to download
+its weights. Use `.eval()` for inference so layers such as dropout and batch normalization run in evaluation mode.
 
-Here, we load the pretrained `mobilenetv3_large_100` model.
+```python
+import timm
+import torch
 
-```py
->>> import timm
-
->>> m = timm.create_model('mobilenetv3_large_100', pretrained=True)
->>> m.eval()
+model = timm.create_model('mobilenetv3_large_100.ra_in1k', pretrained=True).eval()
 ```
 
-<Tip>
-    Note: The returned PyTorch model is set to train mode by default, so you must call .eval() on it if you plan to use it for inference.
-</Tip>
+The name before the dot selects the architecture. The tag after the dot selects a particular set of weights.
+Omitting the tag selects the architecture's default weights. Use the full name when reproducing a result.
 
 ## List Models with Pretrained Weights
 
-To list models packaged with `timm`, you can use [`list_models`]. If you specify `pretrained=True`, this function will only return model names that have associated pretrained weights available. 
+Use [`list_models`](reference/models#timm.list_models) to find available weights. You can filter by name
+with a wildcard and use `include_tags=False` to list each architecture once.
 
-```py
->>> import timm
->>> from pprint import pprint
->>> model_names = timm.list_models(pretrained=True)
->>> pprint(model_names)
-[
-    'adv_inception_v3',
-    'cspdarknet53',
-    'cspresnext50',
-    'densenet121',
-    'densenet161',
-    'densenet169',
-    'densenet201',
-    'densenetblur121d',
-    'dla34',
-    'dla46_c',
-]
+```python
+print(timm.list_models('mobilenetv3_large_100', pretrained=True))
+print(timm.list_models('mobilenetv3*', pretrained=True, include_tags=False))
 ```
 
-You can also list models with a specific pattern in their name.
-
-```py
->>> import timm
->>> from pprint import pprint
->>> model_names = timm.list_models('*resne*t*')
->>> pprint(model_names)
-[
-    'cspresnet50',
-    'cspresnet50d',
-    'cspresnet50w',
-    'cspresnext50',
-    ...
-]
-```
+Browse the [model families](models) to compare parameter counts, input sizes and accuracy.
 
 ## Fine-Tune a Pretrained Model
 
-You can finetune any of the pre-trained models just by changing the classifier (the last layer).
+Set `num_classes` to the number of classes in your dataset. For example, this creates a new classifier for
+ten classes and loads the pretrained backbone.
 
-```py
->>> model = timm.create_model('mobilenetv3_large_100', pretrained=True, num_classes=NUM_FINETUNE_CLASSES)
+```python
+model_ft = timm.create_model('mobilenetv3_large_100.ra_in1k', pretrained=True, num_classes=10)
 ```
 
-To fine-tune on your own dataset, you have to write a PyTorch training loop or adapt `timm`'s [training script](training_script) to use your dataset.
-
-For different input channels, set `in_chans` to the model's target channel count;
-the pretrained configuration must describe the source weights. See
-[Adapt and Export Models](model_adaptation) for channel conversion and saving
-adapted models with their current configuration.
+Train the model with your own PyTorch loop or use the [training script](training_script).
+See [Adapt and Export Models](model_adaptation) to change the input channels or save an adapted model.
 
 ## Use a Pretrained Model for Feature Extraction
 
-Without modifying the network, one can call model.forward_features(input) on any model instead of the usual model(input). This will bypass the head classifier and global pooling for networks.
+Call `forward_features()` on the original model to get the feature map before pooling and classification.
+For MobileNetV3, a single 224 × 224 image produces a 7 × 7 grid with 960 channels.
 
-For a more in depth guide to using `timm` for feature extraction, see [Feature Extraction](feature_extraction).
-
-```py
->>> import timm
->>> import torch
->>> x = torch.randn(1, 3, 224, 224)
->>> model = timm.create_model('mobilenetv3_large_100', pretrained=True)
->>> features = model.forward_features(x)
->>> print(features.shape)
-torch.Size([1, 960, 7, 7])
+```python
+x = torch.randn(1, 3, 224, 224)
+with torch.inference_mode():
+    features = model.forward_features(x)
+print(features.shape)  # torch.Size([1, 960, 7, 7])
 ```
+
+See [Feature Extraction](feature_extraction) for pooled features and intermediate layers.
 
 ## Image Augmentation
 
-To transform images into valid inputs for a model, you can use [`timm.data.create_transform`], providing the desired `input_size` that the model expects.
+Pretrained weights come with a recommended input size, resize interpolation, crop and normalization.
+Use [`resolve_model_data_config`](reference/data#timm.data.resolve_model_data_config) to get these settings
+and [`create_transform`](reference/data#timm.data.create_transform) to build the evaluation transform.
 
-This will return a generic transform that uses reasonable defaults.
-
-```py
->>> timm.data.create_transform((3, 224, 224))
-Compose(
-    Resize(size=256, interpolation=bilinear, max_size=None, antialias=True)
-    CenterCrop(size=(224, 224))
-    MaybeToTensor()
-    Normalize(mean=tensor([0.4850, 0.4560, 0.4060]), std=tensor([0.2290, 0.2240, 0.2250]))
-)
+```python
+data_cfg = timm.data.resolve_model_data_config(model)
+transform = timm.data.create_transform(**data_cfg, is_training=False)
+print(transform)
 ```
 
-Pretrained models have specific transforms that were applied to images fed into them while training. If you use the wrong transform on your image, the model won't understand what it's seeing!
-
-To figure out which transformations were used for a given pretrained model, we can start by taking a look at its `pretrained_cfg`
-
-```py
->>> model.pretrained_cfg
-{'url': 'https://github.com/rwightman/pytorch-image-models/releases/download/v0.1-weights/mobilenetv3_large_100_ra-f55367f5.pth',
- 'hf_hub_id': 'timm/mobilenetv3_large_100.ra_in1k',
- 'architecture': 'mobilenetv3_large_100',
- 'tag': 'ra_in1k',
- 'custom_load': False,
- 'input_size': (3, 224, 224),
- 'fixed_input_size': False,
- 'interpolation': 'bicubic',
- 'crop_pct': 0.875,
- 'crop_mode': 'center',
- 'mean': (0.485, 0.456, 0.406),
- 'std': (0.229, 0.224, 0.225),
- 'num_classes': 1000,
- 'pool_size': (7, 7),
- 'first_conv': 'conv_stem',
- 'classifier': 'classifier',
- 'license': 'apache-2.0'}
-```
-
-We can then resolve only the data related configuration by using [`timm.data.resolve_model_data_config`].
-
-```py
->>> timm.data.resolve_model_data_config(model)
-{'input_size': (3, 224, 224),
- 'interpolation': 'bicubic',
- 'mean': (0.485, 0.456, 0.406),
- 'std': (0.229, 0.224, 0.225),
- 'crop_pct': 0.875,
- 'crop_mode': 'center'}
-```
-
-We can pass this data config to [`timm.data.create_transform`] to initialize the model's associated transform.
-
-```py
->>> data_cfg = timm.data.resolve_model_data_config(model)
->>> transform = timm.data.create_transform(**data_cfg)
->>> transform
-Compose(
-    Resize(size=256, interpolation=bicubic, max_size=None, antialias=True)
-    CenterCrop(size=(224, 224))
-    MaybeToTensor()
-    Normalize(mean=tensor([0.4850, 0.4560, 0.4060]), std=tensor([0.2290, 0.2240, 0.2250]))
-)
-```
-
-<Tip>
-    Note: Here, the pretrained model's config happens to be the same as the generic config we made earlier. This is not always the case. So, it's safer to use the data config to create the transform as we did here instead of using the generic transform.
-</Tip>
+For these weights the transform resizes with bicubic interpolation, takes a 224 × 224 center crop and
+normalizes the image. Passing only the input size to `create_transform` would use bilinear interpolation.
 
 ## Using Pretrained Models for Inference
 
-Here, we will put together the above sections and use a pretrained model for inference.
+Load a photo of a cat and convert it to RGB. You can also open a local file with `Image.open(path).convert('RGB')`.
 
-First we'll need an image to do inference on. Here we load a picture of a leaf from the web:
+```python
+from io import BytesIO
+from urllib.request import urlopen
 
-```py
->>> import requests
->>> from PIL import Image
->>> from io import BytesIO
->>> url = 'https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/timm/cat.jpg'
->>> image = Image.open(requests.get(url, stream=True).raw)
->>> image
+from PIL import Image
+
+url = 'https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/timm/cat.jpg'
+with urlopen(url) as response:
+    image = Image.open(BytesIO(response.read())).convert('RGB')
 ```
 
-Here's the image we loaded:
+<img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/timm/cat.jpg" alt="A tabby cat" width="300"/>
 
-<img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/timm/cat.jpg" alt="An Image from a link" width="300"/>
+Apply the transform and add a batch dimension with `unsqueeze(0)`. The model returns one logit per class.
+Apply softmax across classes and select the five highest probabilities.
 
-Now, we'll create our model and transforms again. This time, we make sure to set our model in evaluation mode.
-
-```py
->>> model = timm.create_model('mobilenetv3_large_100', pretrained=True).eval()
->>> transform = timm.data.create_transform(
-    **timm.data.resolve_model_data_config(model)
-)
+```python
+batch = transform(image).unsqueeze(0)
+with torch.inference_mode():
+    logits = model(batch)
+    scores, indices = logits.softmax(dim=1).topk(5)
 ```
 
-We can prepare this image for the model by passing it to the transform.
+For this ImageNet-1k classifier, `timm.data.ImageNetInfo` provides the class descriptions locally.
 
-```py
->>> image_tensor = transform(image)
->>> image_tensor.shape
-torch.Size([3, 224, 224])
+```python
+info = timm.data.ImageNetInfo()
+for score, index in zip(scores[0].tolist(), indices[0].tolist()):
+    print(f'{score:.1%} {info.index_to_description(index)}')
 ```
 
-Now we can pass that image to the model to get the predictions. We use `unsqueeze(0)` in this case, as the model is expecting a batch dimension.
-
-```py
->>> output = model(image_tensor.unsqueeze(0))
->>> output.shape
-torch.Size([1, 1000])
-```
-
-To get the predicted probabilities, we apply softmax to the output. This leaves us with a tensor of shape `(num_classes,)`. 
-
-```py
->>> probabilities = torch.nn.functional.softmax(output[0], dim=0)
->>> probabilities.shape
-torch.Size([1000])
-```
-
-Now we'll find the top 5 predicted class indexes and values using `torch.topk`.
-
-```py
->>> values, indices = torch.topk(probabilities, 5)
->>> indices
-tensor([281, 282, 285, 673, 670])
-```
-
-If we check the imagenet labels for the top index, we can see what the model predicted...
-
-```py
->>> IMAGENET_1k_URL = 'https://storage.googleapis.com/bit_models/ilsvrc2012_wordnet_lemmas.txt'
->>> IMAGENET_1k_LABELS = requests.get(IMAGENET_1k_URL).text.strip().split('\n')
->>> [{'label': IMAGENET_1k_LABELS[idx], 'value': val.item()} for val, idx in zip(values, indices)]
-[{'label': 'tabby, tabby_cat', 'value': 0.5101025700569153},
- {'label': 'tiger_cat', 'value': 0.22490699589252472},
- {'label': 'Egyptian_cat', 'value': 0.1835290789604187},
- {'label': 'mouse, computer_mouse', 'value': 0.006752475164830685},
- {'label': 'motor_scooter, scooter', 'value': 0.004942195490002632}]
+```text
+51.0% tabby, tabby cat
+22.5% tiger cat
+18.4% Egyptian cat
+0.7% mouse, computer mouse
+0.5% motor scooter, scooter
 ```

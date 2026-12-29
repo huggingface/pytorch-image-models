@@ -1,9 +1,9 @@
 # Scripts
 
-A train, validation, inference, and checkpoint cleaning script included in the github root folder. Scripts are not currently packaged in the pip release.
-
-The training and validation scripts evolved from early versions of the [PyTorch Imagenet Examples](https://github.com/pytorch/examples). I have added significant functionality over time, including CUDA specific performance enhancements based on
-[NVIDIA's APEX Examples](https://github.com/NVIDIA/apex/tree/master/examples).
+Run these scripts from the root of a [source checkout](installation#from-source). The `timm` wheel
+doesn't include the scripts. The training and validation scripts grew out of the
+[PyTorch ImageNet example](https://github.com/pytorch/examples/tree/main/imagenet) and include CUDA
+optimizations from [NVIDIA's Apex examples](https://github.com/NVIDIA/apex/tree/master/examples).
 
 ## Training Script
 
@@ -128,19 +128,38 @@ Training settings belong in the plan: use the spec's `train` block, or arguments
 
 ## Validation / Inference Scripts
 
-Validation and inference scripts are similar in usage. One outputs metrics on a validation set and the other outputs topk class ids in a csv. Specify the folder containing validation images, not the base as in training script. 
+Use `validate.py` to measure accuracy on labeled images and `inference.py` to save predictions for each
+image. For ImageFolder datasets, both scripts accept the dataset root and look for a `validation/` or
+`val/` subdirectory by default. You can also pass the image directory directly.
 
-To validate with the model's pretrained weights (if they exist):
+### Validate pretrained weights
+
+To reproduce the [MobileNetV4 Conv Medium results](hparams#mobilenetv4-conv-medium) on ImageNet-1k, use
+the full model name including its weight tag. The validation directory should have one subdirectory per class.
 
 ```bash
-python validate.py --data-dir /imagenet/validation/ --model seresnext26_32x4d --pretrained
+python validate.py --data-dir /data/imagenet \
+  --model mobilenetv4_conv_medium.e500_r256_in1k --pretrained --amp
 ```
 
-To run inference from a checkpoint:
+The default evaluation size for these weights is 320 × 320, with **80.89% top-1** accuracy.
+For a faster run, add `--use-train-size` to evaluate at 256 × 256 (**79.92% top-1**).
+See [Results](results) for the evaluation settings used for other weights.
+
+### Save predictions from a checkpoint
+
+The MobileNetV4 training example below uses `--experiment mobilenetv4-cm`. To save the top five
+predictions per image from that run, install `pandas` and run the following command.
 
 ```bash
-python inference.py --data-dir /imagenet/validation/ --model mobilenetv3_large_100 --checkpoint ./output/train/model_best.pth.tar
+python inference.py --data-dir /data/imagenet \
+  --model mobilenetv4_conv_medium.e500_r256_in1k \
+  --checkpoint ./output/train/mobilenetv4-cm/model_best.pth.tar \
+  --topk 5 --results-file predictions.csv
 ```
+
+To try this without training a model, replace `--checkpoint` and its path with `--pretrained`.
+Both scripts default to CUDA. For CPU inference or validation, add `--device cpu` and omit `--amp`.
 
 ## Training Examples
 
