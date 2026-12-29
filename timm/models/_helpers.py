@@ -75,24 +75,21 @@ def _torch_load(
         ) from e
 
 
-def _save_safetensors(state_dict: Dict[str, Any], path: Union[str, os.PathLike]) -> None:
-    """Save a state_dict to a .safetensors file.
-
-    safetensors refuses tensors that share storage. A module registered under several names (CoaT shares its
-    conv position encodings between blocks) gives one state_dict entry per name, all on the same storage, so
-    the repeated entries are saved as copies. Loading the file sets the shared module once per name, with the
-    same values.
-    """
+def _save_safetensors(state_dict: Dict[str, torch.Tensor], path: Union[str, os.PathLike]) -> None:
+    """Save contiguous tensors while preserving all state dict keys for strict loading."""
     assert _has_safetensors, "`pip install safetensors` to use .safetensors"
     seen_storage = set()
     tensors = {}
     for k, v in state_dict.items():
+        v = v.contiguous()
         if v.numel():
-            storage = (v.device, v.untyped_storage().data_ptr())
-            if storage in seen_storage:
+            # Shared modules (e.g. CoaT) need independent storage for each key in the file.
+            storage = v.untyped_storage() if hasattr(v, 'untyped_storage') else v.storage()
+            storage_id = (v.device, storage.data_ptr())
+            if storage_id in seen_storage:
                 v = v.clone()
             else:
-                seen_storage.add(storage)
+                seen_storage.add(storage_id)
         tensors[k] = v
     safetensors.torch.save_file(tensors, path)
 
