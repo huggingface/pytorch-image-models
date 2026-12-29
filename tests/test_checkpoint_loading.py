@@ -760,6 +760,18 @@ def test_efficientformer_checkpoint_resolution_transfer(tmp_path):
     source.set_input_size(320)
     torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
 
+    # A bare checkpoint can match the target table shape but use a different grid.
+    source.set_input_size((256, 384))
+    cfg = dict(state_dict=source.state_dict())
+    loaded = timm.create_model(name, pretrained=True, img_size=(256, 384), pretrained_cfg_overlay=cfg)
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match='checkpoint input size'):
+        timm.create_model(name, pretrained=True, img_size=(384, 256), pretrained_cfg_overlay=cfg)
+    cfg['input_size'] = (3, 256, 384)
+    loaded = timm.create_model(name, pretrained=True, img_size=(384, 256), pretrained_cfg_overlay=cfg)
+    source.set_input_size((384, 256))
+    torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
+
 
 def test_explicit_custom_load_file_uses_model_loader(tmp_path, monkeypatch):
     import timm

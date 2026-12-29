@@ -698,10 +698,20 @@ def checkpoint_filter_fn(state_dict, model):
         if not isinstance(m, Attention) or key not in out_dict:
             continue
         bias = out_dict[key]
-        if bias.shape[1] == math.prod(source_grid) and source_grid != m.resolution:
-            out_dict[key] = _resize_attention_bias(bias, source_grid, m.resolution)
-            out_dict[f'{name}.attention_bias_idxs'] = m.attention_bias_idxs
-        elif bias.shape != m.attention_biases.shape:
+        idx_key = f'{name}.attention_bias_idxs'
+        if bias.shape[1] == math.prod(source_grid):
+            if source_grid != m.resolution:
+                out_dict[key] = _resize_attention_bias(bias, source_grid, m.resolution)
+                out_dict[idx_key] = m.attention_bias_idxs
+            continue
+
+        # Without matching source metadata, equal offset counts alone don't establish the grid layout.
+        idxs = out_dict.get(idx_key)
+        if (
+                bias.shape != m.attention_biases.shape
+                or idxs is None
+                or not torch.equal(idxs, m.attention_bias_idxs.to(idxs.device))
+        ):
             raise ValueError(
                 f'{key} has {bias.shape[1]} offsets, but checkpoint input size {tuple(source_size)} gives grid '
                 f'{source_grid}. Set the source (C, H, W) with pretrained_cfg_overlay["input_size"], or with '
