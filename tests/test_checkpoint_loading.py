@@ -641,7 +641,6 @@ def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_n
 
 
 def test_save_for_hf_safetensors_with_shared_modules(tmp_path):
-    pytest.importorskip('safetensors')
     import timm
     from timm.models._hub import save_for_hf
 

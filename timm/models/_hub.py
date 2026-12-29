@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
+import safetensors.torch
 import torch
 from torch.hub import HASH_REGEX, download_url_to_file, urlparse
 
@@ -15,12 +16,6 @@ try:
     from torch.hub import get_dir
 except ImportError:
     from torch.hub import _get_torch_home as get_dir
-
-try:
-    import safetensors.torch
-    _has_safetensors = True
-except ImportError:
-    _has_safetensors = False
 
 try:
     from typing import Literal
@@ -252,7 +247,6 @@ def load_state_dict_from_hf(
 
     # Load directly via safetensors if that's what the filename specifies
     if filename.endswith(".safetensors"):
-        assert _has_safetensors, "`pip install safetensors` to use .safetensors"
         cached_safe_file = hf_hub_download(
             repo_id=hf_model_id,
             filename=filename,
@@ -262,21 +256,20 @@ def load_state_dict_from_hf(
         return safetensors.torch.load_file(cached_safe_file, device="cpu")
 
     # Look for .safetensors alternatives and load from it if it exists
-    if _has_safetensors:
-        for safe_filename in _get_safe_alternatives(filename):
-            try:
-                cached_safe_file = hf_hub_download(
-                    repo_id=hf_model_id,
-                    filename=safe_filename,
-                    revision=hf_revision,
-                    cache_dir=cache_dir,
-                )
-                _logger.info(
-                    f"[{model_id}] Safe alternative available for '{filename}' "
-                    f"(as '{safe_filename}'). Loading weights using safetensors.")
-                return safetensors.torch.load_file(cached_safe_file, device="cpu")
-            except EntryNotFoundError:
-                pass
+    for safe_filename in _get_safe_alternatives(filename):
+        try:
+            cached_safe_file = hf_hub_download(
+                repo_id=hf_model_id,
+                filename=safe_filename,
+                revision=hf_revision,
+                cache_dir=cache_dir,
+            )
+            _logger.info(
+                f"[{model_id}] Safe alternative available for '{filename}' "
+                f"(as '{safe_filename}'). Loading weights using safetensors.")
+            return safetensors.torch.load_file(cached_safe_file, device="cpu")
+        except EntryNotFoundError:
+            pass
 
     # Otherwise, load using pytorch.load
     cached_file = hf_hub_download(
