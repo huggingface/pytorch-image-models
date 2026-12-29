@@ -41,24 +41,6 @@ def _create_tiny_naflexvit(pretrained: bool = False, **kwargs):
     )
 
 
-def _create_tiny_gemma4_vit(model_name: str, pretrained: bool = False, **kwargs):
-    import timm
-
-    return timm.create_model(
-        model_name,
-        pretrained=pretrained,
-        patch_size=2,
-        embed_dim=8,
-        depth=1,
-        num_heads=1,
-        head_dim=8,
-        intermediate_size=16,
-        position_embedding_size=16,
-        pooling_kernel_size=2,
-        **kwargs,
-    )
-
-
 def _write_tiny_naflex_big_vision_npz(checkpoint_path, conv_patch_embed: bool = False):
     rng = np.random.default_rng(123)
     width = 4
@@ -337,61 +319,6 @@ def test_naflexvit_linear_patch_embed_adapts_in_chans(tmp_path, patchify_channel
         rtol=1e-4,
         atol=1e-5,
     )
-
-
-@pytest.mark.parametrize('model_name', ['gemma4_vit_167m', 'gemma4_vit_167m_enc'])
-@pytest.mark.parametrize('in_chans', [1, 4, 6])
-def test_gemma4_vit_linear_patch_embed_adapts_in_chans(tmp_path, caplog, model_name, in_chans):
-    from timm.models._manipulate import adapt_input_linear_patch
-
-    src_model = _create_tiny_gemma4_vit(model_name)
-    checkpoint_path = tmp_path / f'{model_name}_rgb.pth'
-    torch.save(src_model.state_dict(), checkpoint_path)
-
-    with caplog.at_level('WARNING', logger='timm.models._builder'):
-        dst_model = _create_tiny_gemma4_vit(
-            model_name,
-            pretrained=True,
-            pretrained_cfg_overlay={'file': str(checkpoint_path)},
-            in_chans=in_chans,
-        )
-    assert not caplog.records
-
-    first_conv = dst_model.pretrained_cfg['first_conv']
-    src_weight = src_model.get_submodule(first_conv).weight
-    dst_weight = dst_model.get_submodule(first_conv).weight
-    expected = adapt_input_linear_patch(
-        in_chans,
-        src_weight,
-        patch_size=(2, 2),
-        base_chans=3,
-        channels_last=False,
-    )
-    torch.testing.assert_close(dst_weight, expected)
-
-    src_model.eval()
-    dst_model.eval()
-    with torch.inference_mode():
-        if in_chans == 1:
-            gray = torch.rand(1, 1, 8, 8)
-            torch.testing.assert_close(
-                dst_model(gray),
-                src_model(gray.expand(-1, 3, -1, -1)),
-                rtol=1e-4,
-                atol=1e-5,
-            )
-        elif in_chans == 6:
-            rgb = torch.rand(1, 3, 8, 8)
-            torch.testing.assert_close(
-                dst_model(rgb.repeat(1, 2, 1, 1)),
-                src_model(rgb),
-                rtol=1e-4,
-                atol=1e-5,
-            )
-        else:
-            out = dst_model(torch.rand(1, in_chans, 8, 8))
-            assert out.shape == src_model(torch.rand(1, 3, 8, 8)).shape
-            assert torch.isfinite(out).all()
 
 
 def test_naflexvit_disabled_attn_pool_loads_strict(tmp_path):

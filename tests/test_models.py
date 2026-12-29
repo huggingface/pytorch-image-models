@@ -286,8 +286,29 @@ def _assert_model_api_contract(model, model_name, cfg_device):
         if param is not None:
             assert param.default is None, f'reset_classifier global_pool default is {param.default!r}, not None'
 
-    # group_matcher() / no_weight_decay() must match the model's params
+    cfg = model.default_cfg
+    traits = timm.models.get_model_traits(model)
+    assert traits['in_chans'] == model.in_chans == cfg['input_size'][0]
+    assert traits['num_classes'] == model.num_classes == cfg['num_classes']
+    assert timm.models.get_model_input_config(model)['input_size'][0] == model.in_chans
+
+    # Linear patch projections need the flattened patch layout to adapt pretrained input channels.
     param_names = [n for n, _ in model.named_parameters()]
+    first_conv = cfg['first_conv']
+    assert traits['first_conv'] == (tuple(first_conv) if isinstance(first_conv, list) else first_conv)
+    if isinstance(first_conv, str):
+        first_conv = (first_conv,)
+    assert isinstance(first_conv, (tuple, list))
+    for fc in first_conv:
+        assert f'{fc}.weight' in param_names, f'{fc} not in model params'
+        stem = model.get_submodule(fc)
+        if isinstance(stem, torch.nn.Linear):
+            layout = traits['first_conv_linear_patch']
+            ph, pw = layout['patch_size']
+            assert stem.in_features == model.in_chans * ph * pw
+            assert isinstance(layout['channels_last'], bool)
+
+    # group_matcher() / no_weight_decay() must match the model's params
     if hasattr(model, 'group_matcher'):
         groups = group_parameters(model, model.group_matcher(coarse=False), reverse=True)
         assert len(set(groups.values())) > 1, 'group_matcher() puts all params in a single group'
@@ -316,6 +337,8 @@ def _assert_reset_classifier_preserves_parent_device_dtype(model):
 
     reset_classifier(0)
     reset_classifier(2)
+    assert timm.models.get_model_traits(model)['num_classes'] == 2
+    assert timm.models.get_model_args(model)['num_classes'] == 2
 
     classifier = get_classifier()
     classifiers = classifier if isinstance(classifier, (tuple, list)) else (classifier,)
@@ -339,7 +362,12 @@ def _assert_frozen_survives_reset_and_resize(model_name, cfg_device, reset_pool=
             reset_classifier(0, '')
     set_input_size = getattr(model, 'set_input_size', None)
     if callable(set_input_size):
-        set_input_size(img_size=tuple(2 * s for s in model.default_cfg['input_size'][-2:]))
+        source_size = model.pretrained_cfg['input_size']
+        new_size = tuple(2 * s for s in source_size[-2:])
+        set_input_size(img_size=new_size)
+        assert timm.models.get_model_traits(model)['img_size'] == new_size
+        assert timm.models.get_model_args(model)['img_size'] == new_size
+        assert model.pretrained_cfg['input_size'] == source_size
     trainable = [n for n, p in model.named_parameters() if p.requires_grad]
     assert not trainable, f'frozen parameters became trainable: {trainable[:5]}'
 
@@ -388,7 +416,6 @@ def test_model_default_cfgs(model_name, batch_size, cfg_device):
     assert getattr(model, 'head_hidden_size') > 0
     state_dict = model.state_dict()
     cfg = model.default_cfg
-    assert model.in_chans == cfg['input_size'][0]
 
     pool_size = cfg['pool_size']
     input_size = model.default_cfg['input_size']
@@ -454,14 +481,6 @@ def test_model_default_cfgs(model_name, batch_size, cfg_device):
         for c in classifier:
             assert c + ".weight" in state_dict.keys(), f'{c} not in model params'
 
-    # check first conv(s) names match default_cfg
-    first_conv = cfg['first_conv']
-    if isinstance(first_conv, str):
-        first_conv = (first_conv,)
-    assert isinstance(first_conv, (tuple, list))
-    for fc in first_conv:
-        assert fc + ".weight" in state_dict.keys(), f'{fc} not in model params'
-
     _assert_reset_classifier_preserves_parent_device_dtype(model)
     if _HAS_DEVICE_CONTEXT:
         # extra model creations are only cheap on the meta device
@@ -484,7 +503,6 @@ def test_model_default_cfgs_non_std(model_name, batch_size, cfg_device):
     assert getattr(model, 'head_hidden_size') > 0
     state_dict = model.state_dict()
     cfg = model.default_cfg
-    assert model.in_chans == cfg['input_size'][0]
 
     input_size = _get_input_size(model=model)
     if max(input_size) > 320:  # FIXME const
@@ -537,14 +555,6 @@ def test_model_default_cfgs_non_std(model_name, batch_size, cfg_device):
             classifier = classifier,
         for c in classifier:
             assert c + ".weight" in state_dict.keys(), f'{c} not in model params'
-
-    # check first conv(s) names match default_cfg
-    first_conv = cfg['first_conv']
-    if isinstance(first_conv, str):
-        first_conv = (first_conv,)
-    assert isinstance(first_conv, (tuple, list))
-    for fc in first_conv:
-        assert fc + ".weight" in state_dict.keys(), f'{fc} not in model params'
 
     _assert_reset_classifier_preserves_parent_device_dtype(model)
     if _HAS_DEVICE_CONTEXT:
