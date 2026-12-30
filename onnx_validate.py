@@ -27,7 +27,7 @@ parser.add_argument('-j', '--workers', default=2, type=int, metavar='N',
 parser.add_argument('-b', '--batch-size', default=256, type=int,
                     metavar='N', help='mini-batch size (default: 256)')
 parser.add_argument('--img-size', default=None, type=int,
-                    metavar='N', help='Input image dimension, uses model default if empty')
+                    metavar='N', help='Image size for dynamic spatial axes (default: 224)')
 parser.add_argument('--mean', type=float, nargs='+', default=None, metavar='MEAN',
                     help='Override mean pixel value of dataset')
 parser.add_argument('--std', type=float,  nargs='+', default=None, metavar='STD',
@@ -54,9 +54,22 @@ def main():
 
     session = onnxruntime.InferenceSession(args.onnx_input, sess_options)
 
-    data_config = resolve_data_config(vars(args))
+    model_input = session.get_inputs()[0]
+    # Fixed NCHW dimensions are required by the graph. Use the existing CLI
+    # size or default only where the graph leaves a dimension unspecified.
+    input_size = resolve_data_config({'img_size': args.img_size})['input_size']
+    if model_input.shape and len(model_input.shape) == 4:
+        input_size = tuple(
+            dim if isinstance(dim, int) and dim > 0 else fallback
+            for dim, fallback in zip(model_input.shape[1:], input_size)
+        )
+    args.input_size = input_size
+    grayscale = input_size[0] == 1
+    # The graph shape describes channels, not the model's normalization.
+    defaults = dict(mean=(0.5,), std=(0.5,)) if grayscale else None
+    data_config = resolve_data_config(vars(args), pretrained_cfg=defaults)
     loader = create_loader(
-        create_dataset('', args.data),
+        create_dataset('', args.data, input_img_mode='L' if grayscale else 'RGB'),
         input_size=data_config['input_size'],
         batch_size=args.batch_size,
         use_prefetcher=False,
@@ -67,7 +80,7 @@ def main():
         crop_pct=data_config['crop_pct']
     )
 
-    input_name = session.get_inputs()[0].name
+    input_name = model_input.name
 
     batch_time = AverageMeter()
     top1 = AverageMeter()
