@@ -1149,10 +1149,7 @@ class VisionTransformer(nn.Module):
 
         # forward pass
         B, _, height, width = x.shape
-        x = self.patch_embed(x)
-        x = self._pos_embed(x)
-        x = self.patch_drop(x)
-        x = self.norm_pre(x)
+        x = self.embed(x)
 
         if torch.jit.is_scripting() or not stop_early:  # can't slice blocks in torchscript
             blocks = self.blocks
@@ -1266,18 +1263,24 @@ class VisionTransformer(nn.Module):
             attn_mask=attn_mask,
         )
 
-    def forward_features(
+    def embed(self, x: torch.Tensor) -> torch.Tensor:
+        """Prepare tokens for the first transformer block.
+
+        The first num_prefix_tokens entries per image are prefix tokens. Patch tokens
+        follow in the order returned by patch dropout, after positional encoding and pre-norm.
+        """
+        x = self.patch_embed(x)
+        x = self._pos_embed(x)
+        x = self.patch_drop(x)
+        return self.norm_pre(x)
+
+    def forward_stages(
             self,
             x: torch.Tensor,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
     ) -> torch.Tensor:
-        """Forward pass through feature layers (embeddings, transformer blocks, post-transformer norm)."""
-        x = self.patch_embed(x)
-        x = self._pos_embed(x)
-        x = self.patch_drop(x)
-        x = self.norm_pre(x)
-
+        """Run the transformer blocks and final normalization on embedded tokens."""
         if attn_mask is not None or is_causal:
             # If mask/causal provided, we need to apply blocks one by one
             for blk in self.blocks:
@@ -1289,6 +1292,15 @@ class VisionTransformer(nn.Module):
 
         x = self.norm(x)
         return x
+
+    def forward_features(
+            self,
+            x: torch.Tensor,
+            attn_mask: Optional[torch.Tensor] = None,
+            is_causal: bool = False,
+    ) -> torch.Tensor:
+        """Forward pass through feature layers (embeddings, transformer blocks, post-transformer norm)."""
+        return self.forward_stages(self.embed(x), attn_mask=attn_mask, is_causal=is_causal)
 
     def pool(self, x: torch.Tensor, pool_type: Optional[str] = None) -> torch.Tensor:
         """Apply pooling to feature tokens.

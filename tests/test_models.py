@@ -2295,6 +2295,29 @@ def test_gemma4_forward_intermediates_dict_output():
 
 
 @pytest.mark.base
+def test_vit_mask_between_embed_and_stages() -> None:
+    model = create_model(
+        'vit_tiny_patch16_224', img_size=32, embed_dim=32, depth=1, num_heads=2, reg_tokens=2, pre_norm=True,
+    )
+    images = torch.randn(2, 3, 32, 32, requires_grad=True)
+    tokens = model.embed(images)
+    expected = model.norm_pre(model._pos_embed(model.patch_embed(images)))
+    torch.testing.assert_close(tokens, expected)
+    features = model.forward_features(images)
+    torch.testing.assert_close(model.forward_stages(tokens), features)
+
+    # Replace one positioned patch per image while keeping all prefix tokens.
+    index = model.num_prefix_tokens
+    mask_token = torch.randn(1, 1, model.embed_dim, requires_grad=True)
+    masked = torch.cat([tokens[:, :index], mask_token.expand(2, -1, -1), tokens[:, index + 1:]], dim=1)
+    output = model.forward_stages(masked)
+    torch.testing.assert_close(output, model.norm(model.blocks(masked)))
+    output[:, index, 0].sum().backward()
+    assert mask_token.grad.abs().sum() > 0
+    assert images.grad.abs().sum() > 0
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name,encoder_pool', [
     ('gemma4_vit_167m', ''),
     ('gemma4_vit_167m', 'soft'),
