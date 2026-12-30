@@ -63,6 +63,20 @@ def test_max_pool2d_same_dilation(api, input_size, kernel_size, stride, dilation
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize('pool_cls', ['AvgPool2dSame', 'MaxPool2dSame'])
+@pytest.mark.parametrize('kernel_size', [3, (2, 3)])
+def test_pool2d_same_default_stride(pool_cls, kernel_size):
+    """SAME pooling layers default stride=None to kernel_size, matching torch.nn."""
+    from timm.layers import pool2d_same
+
+    cls = getattr(pool2d_same, pool_cls)
+    x = torch.randn(2, 3, 7, 8, device=torch_device)
+    pool_default = cls(kernel_size)
+    pool_explicit = cls(kernel_size, stride=kernel_size)
+    assert pool_default.stride == pool_explicit.stride
+    torch.testing.assert_close(pool_default(x), pool_explicit(x))
+
+
 # Adaptive Avg/Max Pooling Tests
 
 class TestAdaptiveAvgMaxPool:
