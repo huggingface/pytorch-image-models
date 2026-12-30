@@ -3124,3 +3124,30 @@ def test_eval_attention_forward_after_dtype_change():
         attention.to(dtype=torch.bfloat16)
         actual = attention(x.to(dtype=torch.bfloat16))
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('name', ['VAE', 'VQVAE'])
+def test_autoencoder(name):
+    model = getattr(timm.models, name)(in_chans=1, hidden_dim=8, latent_dim=4)
+    images = torch.randn(2, 1, 15, 19)
+    reconstruction, latent_loss = model(images)
+    assert reconstruction.shape == images.shape
+    assert latent_loss.ndim == 0 and latent_loss.isfinite() and latent_loss >= 0
+    (torch.nn.functional.mse_loss(reconstruction, images) + latent_loss).backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    model.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(model(images)[0], model(images)[0])
+
+
+@pytest.mark.base
+def test_vqvae_nearest_code():
+    model = timm.models.VQVAE(in_chans=1, hidden_dim=8, latent_dim=1, num_embeddings=2)
+    with torch.no_grad():
+        model.codebook.weight.copy_(torch.tensor([[0.], [2.]]))
+        model.encoder[-1].weight.zero_()
+        model.encoder[-1].bias.fill_(1.5)
+    latent, loss = model.encode(torch.zeros(1, 1, 4, 4))
+    torch.testing.assert_close(latent, torch.full_like(latent, 2.))
+    assert loss.item() == pytest.approx(0.25 * 1.25)
