@@ -104,11 +104,12 @@ def test_runtime_resolution_rejects_incompatible_explicit_requests(args):
 
 
 def test_conv_model_image_size_is_preprocessing_only():
-    kwargs = resolve_model_input_args('resnet18', dict(input_size=(4, 96, 64)))
+    args = dict(input_size=[4, 96, 64])  # argparse --input-size
+    kwargs = resolve_model_input_args('resnet18', args)
     assert 'img_size' not in kwargs
     with torch.device(_CFG_DEVICE) if _HAS_DEVICE_CONTEXT else nullcontext():
         model = timm.create_model(**kwargs, device=_CFG_DEVICE)
-    assert resolve_input_data_config(model, dict(input_size=(4, 96, 64)))['input_size'] == (4, 96, 64)
+    assert resolve_input_data_config(model, args)['input_size'] == (4, 96, 64)
 
 
 def test_matching_stem_shape_loads_despite_stale_channel_metadata(caplog):
