@@ -739,6 +739,12 @@ class Gemma4VitEncoder(nn.Module):
             position_embedding_size=position_embedding_size,
             **dd,
         )
+        self._traits = dict(
+            first_conv_linear_patch=dict(
+                patch_size=self.patch_size,
+                channels_last=False,
+            ),
+        )
 
         # 2D RoPE
         self.rotary_emb = Gemma4RotaryEmbedding2D(
@@ -1153,6 +1159,7 @@ class Gemma4VitClassifier(nn.Module):
         self.embed_dim = self.encoder.embed_dim
         self.patch_size = self.encoder.patch_size
         self.feature_info = self.encoder.feature_info
+        self._traits = dict(first_conv_linear_patch=dict(self.encoder._traits['first_conv_linear_patch']))
 
         self.weight_init_mode = self.encoder.weight_init_mode
         if weight_init != 'skip':

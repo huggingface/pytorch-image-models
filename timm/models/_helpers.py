@@ -8,14 +8,8 @@ import os
 import pickle
 from typing import Any, Callable, Dict, Optional, Sequence, Union
 
+import safetensors.torch
 import torch
-
-try:
-    import safetensors.torch
-
-    _has_safetensors = True
-except ImportError:
-    _has_safetensors = False
 
 _logger = logging.getLogger(__name__)
 
@@ -73,6 +67,24 @@ def _torch_load(
             "No automatic unsafe pickle fallback is performed. "
             "If this checkpoint is trusted, retry with weights_only=False."
         ) from e
+
+
+def _save_safetensors(state_dict: Dict[str, torch.Tensor], path: Union[str, os.PathLike]) -> None:
+    """Save contiguous tensors while preserving all state dict keys for strict loading."""
+    seen_storage = set()
+    tensors = {}
+    for k, v in state_dict.items():
+        v = v.contiguous()
+        if v.numel():
+            # Shared modules (e.g. CoaT) need independent storage for each key in the file.
+            storage = v.untyped_storage() if hasattr(v, 'untyped_storage') else v.storage()
+            storage_id = (v.device, storage.data_ptr())
+            if storage_id in seen_storage:
+                v = v.clone()
+            else:
+                seen_storage.add(storage_id)
+        tensors[k] = v
+    safetensors.torch.save_file(tensors, path)
 
 
 def _load_npz_checkpoint(
@@ -160,7 +172,8 @@ def load_state_dict(
     if checkpoint_path and os.path.isfile(checkpoint_path):
         # Check if safetensors or not and load weights accordingly
         if str(checkpoint_path).endswith(".safetensors"):
-            assert _has_safetensors, "`pip install safetensors` to use .safetensors"
+            if isinstance(device, torch.device):
+                device = 'cpu' if device.type == 'cpu' else str(device)
             checkpoint = safetensors.torch.load_file(checkpoint_path, device=device)
         else:
             checkpoint = _torch_load(checkpoint_path, map_location=device, weights_only=weights_only)

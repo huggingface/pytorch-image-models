@@ -13,7 +13,7 @@ Modifications and additions for timm hacked together by / Copyright 2021, Ross W
 
 import math
 from functools import partial
-from typing import List, Optional, Tuple, Union, Type, Any
+from typing import List, Optional, Set, Tuple, Union, Type, Any
 
 import torch
 import torch.nn as nn
@@ -491,9 +491,11 @@ class Xcit(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     @torch.jit.ignore
-    def no_weight_decay(self):
-        # the positional encoding is a module (Fourier features + projection), exclude all of its params
-        return {'pos_embed.*', 'cls_token'}
+    def no_weight_decay(self) -> Set[str]:
+        return {
+            name for name, _ in self.named_parameters()
+            if name == 'cls_token' or name.startswith('pos_embed.') or name.endswith('.temperature')
+        }
 
     @torch.jit.ignore
     def group_matcher(self, coarse=False):

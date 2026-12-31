@@ -47,7 +47,7 @@ class AvgPool2dSame(nn.AvgPool2d):
             count_include_pad: bool = True,
     ):
         kernel_size = to_2tuple(kernel_size)
-        stride = to_2tuple(stride)
+        stride = to_2tuple(stride) if stride is not None else kernel_size
         super().__init__(kernel_size, stride, (0, 0), ceil_mode, count_include_pad)
 
     def forward(self, x):
@@ -80,7 +80,7 @@ class MaxPool2dSame(nn.MaxPool2d):
             ceil_mode: bool = False,
     ):
         kernel_size = to_2tuple(kernel_size)
-        stride = to_2tuple(stride)
+        stride = to_2tuple(stride) if stride is not None else kernel_size
         dilation = to_2tuple(dilation)
         super().__init__(kernel_size, stride, (0, 0), dilation, ceil_mode)
 

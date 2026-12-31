@@ -7,11 +7,12 @@ pipeline for a fair comparison against the originals.
 Copyright 2020 Ross Wightman
 """
 import argparse
-import numpy as np
-import onnxruntime
-from timm.data import create_loader, resolve_data_config, create_dataset
-from timm.utils import AverageMeter
 import time
+
+import numpy as np
+
+from timm.data import create_dataset, create_loader, resolve_data_config
+from timm.utils import AverageMeter
 
 parser = argparse.ArgumentParser(description='ONNX Validation')
 parser.add_argument('data', metavar='DIR',
@@ -26,8 +27,10 @@ parser.add_argument('-j', '--workers', default=2, type=int, metavar='N',
                     help='number of data loading workers (default: 2)')
 parser.add_argument('-b', '--batch-size', default=256, type=int,
                     metavar='N', help='mini-batch size (default: 256)')
-parser.add_argument('--img-size', default=None, type=int,
-                    metavar='N', help='Input image dimension, uses model default if empty')
+parser.add_argument('--img-size', default=224, type=int,
+                    metavar='N', help='Image size for dynamic spatial axes (default: 224)')
+parser.add_argument('--input-size', nargs=3, type=int, metavar=('C', 'H', 'W'),
+                    help='Input channels, height and width for dynamic axes (overrides --img-size)')
 parser.add_argument('--mean', type=float, nargs='+', default=None, metavar='MEAN',
                     help='Override mean pixel value of dataset')
 parser.add_argument('--std', type=float,  nargs='+', default=None, metavar='STD',
@@ -40,9 +43,27 @@ parser.add_argument('--print-freq', '-p', default=10, type=int,
                     metavar='N', help='print frequency (default: 10)')
 
 
+def _resolve_onnx_data_config(args: argparse.Namespace, shape: list[int | str | None] | None) -> dict:
+    input_size = args.input_size or (3, args.img_size, args.img_size)
+    if shape and len(shape) == 4:
+        # Fixed NCHW dimensions take precedence over command-line sizes.
+        input_size = tuple(
+            dim if isinstance(dim, int) and dim > 0 else fallback
+            for dim, fallback in zip(shape[1:], input_size)
+        )
+
+    config = resolve_data_config(dict(vars(args), input_size=input_size))
+    if input_size[0] == 1:
+        # Match resolve_input_data_config's channel adaptation for default normalization.
+        for key in ('mean', 'std'):
+            if getattr(args, key) is None:
+                config[key] = (sum(config[key]) / len(config[key]),)
+    return config
+
+
 def main():
     args = parser.parse_args()
-    args.gpu_id = 0
+    import onnxruntime
 
     # Set graph optimization level
     sess_options = onnxruntime.SessionOptions()
@@ -54,20 +75,16 @@ def main():
 
     session = onnxruntime.InferenceSession(args.onnx_input, sess_options)
 
-    data_config = resolve_data_config(vars(args))
+    model_input = session.get_inputs()[0]
+    data_config = _resolve_onnx_data_config(args, model_input.shape)
+    input_img_mode = 'L' if data_config['input_size'][0] == 1 else 'RGB'
     loader = create_loader(
-        create_dataset('', args.data),
-        input_size=data_config['input_size'],
+        create_dataset('', args.data, input_img_mode=input_img_mode),
         batch_size=args.batch_size,
         use_prefetcher=False,
-        interpolation=data_config['interpolation'],
-        mean=data_config['mean'],
-        std=data_config['std'],
         num_workers=args.workers,
-        crop_pct=data_config['crop_pct']
+        **data_config,
     )
-
-    input_name = session.get_inputs()[0].name
 
     batch_time = AverageMeter()
     top1 = AverageMeter()
@@ -75,7 +92,7 @@ def main():
     end = time.time()
     for i, (input, target) in enumerate(loader):
         # run the net and return prediction
-        output = session.run([], {input_name: input.data.numpy()})
+        output = session.run([], {model_input.name: input.data.numpy()})
         output = output[0]
 
         # measure accuracy and record loss

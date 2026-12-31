@@ -275,6 +275,14 @@ def _assert_model_api_contract(model, model_name, cfg_device):
     """Check parts of the model API the optimizer factory and model creation rely on, for every model."""
     from timm.models._manipulate import group_parameters
 
+    # An entrypoint can build the right model but select another variant's pretrained weights.
+    registered = timm.models.get_pretrained_cfg(model_name)
+    cfg = model.pretrained_cfg
+    assert cfg['architecture'] == registered.architecture
+    assert cfg.get('tag') == registered.tag
+    assert cfg['input_size'] == registered.input_size
+    assert cfg.get('hf_hub_id') == registered.hf_hub_id
+
     # unknown constructor args must raise, not be silently ignored
     with torch.device(cfg_device) if _HAS_DEVICE_CONTEXT else nullcontext():
         with pytest.raises(TypeError):
@@ -286,8 +294,29 @@ def _assert_model_api_contract(model, model_name, cfg_device):
         if param is not None:
             assert param.default is None, f'reset_classifier global_pool default is {param.default!r}, not None'
 
-    # group_matcher() / no_weight_decay() must match the model's params
+    cfg = model.default_cfg
+    traits = timm.models.get_model_traits(model)
+    assert traits['in_chans'] == model.in_chans == cfg['input_size'][0]
+    assert traits['num_classes'] == model.num_classes == cfg['num_classes']
+    assert timm.models.get_model_input_config(model)['input_size'][0] == model.in_chans
+
+    # Linear patch projections need the flattened patch layout to adapt pretrained input channels.
     param_names = [n for n, _ in model.named_parameters()]
+    first_conv = cfg['first_conv']
+    assert traits['first_conv'] == (tuple(first_conv) if isinstance(first_conv, list) else first_conv)
+    if isinstance(first_conv, str):
+        first_conv = (first_conv,)
+    assert isinstance(first_conv, (tuple, list))
+    for fc in first_conv:
+        assert f'{fc}.weight' in param_names, f'{fc} not in model params'
+        stem = model.get_submodule(fc)
+        if isinstance(stem, torch.nn.Linear):
+            layout = traits['first_conv_linear_patch']
+            ph, pw = layout['patch_size']
+            assert stem.in_features == model.in_chans * ph * pw
+            assert isinstance(layout['channels_last'], bool)
+
+    # group_matcher() / no_weight_decay() must match the model's params
     if hasattr(model, 'group_matcher'):
         groups = group_parameters(model, model.group_matcher(coarse=False), reverse=True)
         assert len(set(groups.values())) > 1, 'group_matcher() puts all params in a single group'
@@ -314,8 +343,12 @@ def _assert_reset_classifier_preserves_parent_device_dtype(model):
     expected = next(model.parameters())
     expected_training = model.training
 
+    pool = timm.models.get_model_args(model).get('global_pool')
     reset_classifier(0)
+    assert timm.models.get_model_args(model).get('global_pool') == pool
     reset_classifier(2)
+    assert timm.models.get_model_traits(model)['num_classes'] == 2
+    assert timm.models.get_model_args(model)['num_classes'] == 2
 
     classifier = get_classifier()
     classifiers = classifier if isinstance(classifier, (tuple, list)) else (classifier,)
@@ -339,7 +372,12 @@ def _assert_frozen_survives_reset_and_resize(model_name, cfg_device, reset_pool=
             reset_classifier(0, '')
     set_input_size = getattr(model, 'set_input_size', None)
     if callable(set_input_size):
-        set_input_size(img_size=tuple(2 * s for s in model.default_cfg['input_size'][-2:]))
+        source_size = model.pretrained_cfg['input_size']
+        new_size = tuple(2 * s for s in source_size[-2:])
+        set_input_size(img_size=new_size)
+        assert timm.models.get_model_traits(model)['img_size'] == new_size
+        assert timm.models.get_model_args(model)['img_size'] == new_size
+        assert model.pretrained_cfg['input_size'] == source_size
     trainable = [n for n, p in model.named_parameters() if p.requires_grad]
     assert not trainable, f'frozen parameters became trainable: {trainable[:5]}'
 
@@ -388,7 +426,6 @@ def test_model_default_cfgs(model_name, batch_size, cfg_device):
     assert getattr(model, 'head_hidden_size') > 0
     state_dict = model.state_dict()
     cfg = model.default_cfg
-    assert model.in_chans == cfg['input_size'][0]
 
     pool_size = cfg['pool_size']
     input_size = model.default_cfg['input_size']
@@ -454,14 +491,6 @@ def test_model_default_cfgs(model_name, batch_size, cfg_device):
         for c in classifier:
             assert c + ".weight" in state_dict.keys(), f'{c} not in model params'
 
-    # check first conv(s) names match default_cfg
-    first_conv = cfg['first_conv']
-    if isinstance(first_conv, str):
-        first_conv = (first_conv,)
-    assert isinstance(first_conv, (tuple, list))
-    for fc in first_conv:
-        assert fc + ".weight" in state_dict.keys(), f'{fc} not in model params'
-
     _assert_reset_classifier_preserves_parent_device_dtype(model)
     if _HAS_DEVICE_CONTEXT:
         # extra model creations are only cheap on the meta device
@@ -484,7 +513,6 @@ def test_model_default_cfgs_non_std(model_name, batch_size, cfg_device):
     assert getattr(model, 'head_hidden_size') > 0
     state_dict = model.state_dict()
     cfg = model.default_cfg
-    assert model.in_chans == cfg['input_size'][0]
 
     input_size = _get_input_size(model=model)
     if max(input_size) > 320:  # FIXME const
@@ -537,14 +565,6 @@ def test_model_default_cfgs_non_std(model_name, batch_size, cfg_device):
             classifier = classifier,
         for c in classifier:
             assert c + ".weight" in state_dict.keys(), f'{c} not in model params'
-
-    # check first conv(s) names match default_cfg
-    first_conv = cfg['first_conv']
-    if isinstance(first_conv, str):
-        first_conv = (first_conv,)
-    assert isinstance(first_conv, (tuple, list))
-    for fc in first_conv:
-        assert fc + ".weight" in state_dict.keys(), f'{fc} not in model params'
 
     _assert_reset_classifier_preserves_parent_device_dtype(model)
     if _HAS_DEVICE_CONTEXT:
@@ -719,6 +739,16 @@ if 'GITHUB_ACTIONS' in os.environ:  # and 'Linux' in platform.system():
     EXCLUDE_FEAT_FILTERS += ['*resnext101_32x32d', '*resnext101_32x16d']
 
 
+def _get_feature_input_size(model: torch.nn.Module) -> tuple[int, int, int]:
+    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
+    traits = timm.models.get_model_traits(model)
+    assert traits['in_chans'] == model.in_chans == input_size[0]
+    assert timm.models.get_model_input_config(model)['input_size'][0] == model.in_chans
+    if max(input_size) > MAX_FFEAT_SIZE:
+        pytest.skip("Fixed input size model > limit.")
+    return input_size
+
+
 @pytest.mark.features
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize('model_name', list_models(exclude_filters=EXCLUDE_FILTERS + EXCLUDE_FEAT_FILTERS))
@@ -731,9 +761,7 @@ def test_model_forward_features(model_name, batch_size):
     expected_reduction = model.feature_info.reduction()
     assert len(expected_channels) >= 3  # all models here should have at least 3 default feat levels
 
-    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
-    if max(input_size) > MAX_FFEAT_SIZE:
-        pytest.skip("Fixed input size model > limit.")
+    input_size = _get_feature_input_size(model)
     output_fmt = getattr(model, 'output_fmt', 'NCHW')
     feat_axis = get_channel_dim(output_fmt)
     spatial_axis = get_spatial_dim(output_fmt)
@@ -808,9 +836,7 @@ def test_model_forward_intermediates_features(model_name, batch_size):
     expected_channels = model.feature_info.channels()
     expected_reduction = model.feature_info.reduction()
 
-    input_size = _get_input_size(model=model, target=TARGET_FFEAT_SIZE)
-    if max(input_size) > MAX_FFEAT_SIZE:
-        pytest.skip("Fixed input size model > limit.")
+    input_size = _get_feature_input_size(model)
     output_fmt = getattr(model, 'output_fmt', 'NCHW')
     feat_axis = get_channel_dim(output_fmt)
     spatial_axis = get_spatial_dim(output_fmt)
@@ -1250,6 +1276,25 @@ def test_forward_intermediates_stop_early_final_norm(model_name: str, model_kwar
         for norm in (False, True):
             _, selected = model.forward_intermediates(x, indices=[0], norm=norm, stop_early=True)
             torch.testing.assert_close(selected[0], intermediates[0], rtol=0, atol=0)
+
+
+@pytest.mark.features
+@pytest.mark.parametrize('model_name,size', [
+    ('vit_tiny_patch16_224', 64),
+    ('test_vit_relpos', 64),
+    ('eva02_tiny_patch14_224', 56),
+    ('naflexvit_base_patch16_siglip', 64),
+])
+@pytest.mark.parametrize('class_token', [False, True])
+def test_forward_intermediates_return_prefix_tokens(model_name: str, size: int, class_token: bool) -> None:
+    model = create_model(
+        model_name, img_size=size, depth=1, embed_dim=64, num_heads=2, class_token=class_token, global_pool='avg',
+    ).eval()
+    x = torch.randn(1, 3, size, size)
+    with torch.no_grad():
+        final, taps = model.forward_intermediates(x, norm=True, output_fmt='NLC', return_prefix_tokens=True)
+    expected = (final[:, 1:], final[:, :1]) if class_token else final
+    torch.testing.assert_close(taps[0], expected)
 
 
 @pytest.mark.features
@@ -2114,18 +2159,22 @@ def test_naflexvit_key_only_attn_mask_output_parity(global_pool):
 @pytest.mark.base
 @pytest.mark.parametrize('model_name,use_naflex', [
     ('naflexvit_base_patch16_radio_v3', None),
+    ('naflexvit_huge_patch16_radio_v5', None),
     ('vit_base_patch16_radio_v3', False),
     ('vit_base_patch16_radio_v3', True),
 ])
 @pytest.mark.parametrize('grid_size', [(3, 5), (16, 64)])  # (16, 64) has the token count of the 512px default
 def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
-    """RADIO backbone keys remap and load strictly, embeds match RADIO's bias-free (C, ph, pw) patch linear
-    and its eval-mode pos embed (bilinear, no antialias, resize to square of max grid dim then crop top-left).
-    NaFlexVit keeps the full 128x128 grid, ViT resamples it once at load for its fixed img_size.
-    """
-    D, num_tokens = 32, 8
+    """Check strict RADIO loading, patch layout and eval position embeddings for images and NaFlex inputs."""
+    crop = model_name.endswith('_radio_v5')
+    D = 32
+    num_tokens = 9 if crop else 8
     gh, gw = grid_size
     model_kwargs = dict(embed_dim=D, depth=1, num_heads=2, img_size=(gh * 16, gw * 16))
+    side = 128
+    if crop:
+        side = 32  # Exercise both direct crop and oversized fallback with small inputs.
+        model_kwargs['pos_embed_grid_size'] = (side, side)
     if use_naflex is not None:
         model_kwargs['use_naflex'] = use_naflex
     is_naflex = model_name.startswith('naflexvit') or use_naflex
@@ -2134,7 +2183,7 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
         'radio_model.input_conditioner.norm_mean': torch.zeros(3, 1, 1),
         'radio_model.summary_idxs': torch.tensor([0, 1, 2]),
         'radio_model.model.patch_generator.embedder.weight': torch.randn(D, 3 * 16 * 16),
-        'radio_model.model.patch_generator.pos_embed': torch.randn(1, 128 * 128, D),
+        'radio_model.model.patch_generator.pos_embed': torch.randn(1, side * side, D),
         'radio_model.model.patch_generator.cls_token.token': torch.randn(num_tokens, D),
     }
     for k, v in model.blocks.state_dict().items():
@@ -2151,9 +2200,16 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
     x = torch.randn(2, 3, gh * 16, gw * 16)
     patches = x.reshape(2, 3, gh, 16, gw, 16).permute(0, 2, 4, 1, 3, 5).reshape(2, gh * gw, -1)
     expected = patches @ radio_sd['radio_model.model.patch_generator.embedder.weight'].t()
-    pos_embed = radio_sd['radio_model.model.patch_generator.pos_embed'].reshape(1, 128, 128, D).permute(0, 3, 1, 2)
-    # C-RADIOv3 release behaviour is align_corners=True
-    pos_embed = torch.nn.functional.interpolate(pos_embed, size=(gw, gw), mode='bilinear', align_corners=True)
+    pos_embed = radio_sd['radio_model.model.patch_generator.pos_embed'].reshape(1, side, side, D).permute(0, 3, 1, 2)
+    if crop:
+        # v5-H crops first and only interpolates when the input exceeds the table.
+        if max(grid_size) > side:
+            rows, cols = (max(1, round(side * d / max(grid_size))) for d in grid_size)
+            pos_embed = torch.nn.functional.interpolate(
+                pos_embed[:, :, :rows, :cols], grid_size, mode='bilinear', align_corners=True)
+    else:
+        # v3 resizes to a square before cropping.
+        pos_embed = torch.nn.functional.interpolate(pos_embed, size=(gw, gw), mode='bilinear', align_corners=True)
     pos_embed = pos_embed[:, :, :gh, :gw]
     expected = expected + pos_embed.flatten(2).transpose(1, 2)
     expected = torch.cat([radio_sd['radio_model.model.patch_generator.cls_token.token'].expand(2, -1, -1), expected], 1)
@@ -2172,7 +2228,39 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
         model.embeds.pos_embed_use_grid_sample = True
         with torch.no_grad():
             actual, _ = model.embeds(patches, patch_coord=patch_coord)
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+            if crop and max(grid_size) > side:
+                model.embeds.pos_embed_align_corners = False
+                expected, _ = model.embeds(x)
+                actual, _ = model.embeds(patches, patch_coord=patch_coord)
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.base
+def test_radio_v5_navit_checkpoint_filter():
+    from timm.models.naflexvit import checkpoint_filter_fn
+
+    model = create_model('naflexvit_base_patch16_radio_v5', embed_dim=32, depth=1, num_heads=2)
+    prefix = 'radio_model.model.'
+    tokens = torch.randn(1, 9, 32)
+    weight = torch.randn(32, 3 * 16 * 16)
+    bias = torch.randn(32)
+    state_dict = {
+        prefix + 'cls_token': tokens,
+        prefix + 'patch_embed.proj.weight': weight,
+        prefix + 'patch_embed.proj.bias': bias,
+    }
+    for k, v in model.blocks.state_dict().items():
+        k = k.replace('.norm1.', '.norm_attn_pre.').replace('.norm2.', '.norm_mlp_pre.')
+        state_dict[prefix + 'blocks.' + k] = v
+    model.load_state_dict(checkpoint_filter_fn(state_dict, model), strict=True)
+    x = torch.randn(1, 3, 16, 16)
+    actual, _ = model.embeds(x)
+    patch = torch.nn.functional.linear(x.flatten(1), weight, bias)
+    torch.testing.assert_close(actual, torch.cat([tokens, patch[:, None]], dim=1), rtol=1e-4, atol=1e-4)
+    # The first patch has offset (1, 1), with the last quarter of each axis unrotated.
+    phase = torch.tensor([1., 1000 ** -0.25, 1000 ** -0.5, 0.]).repeat(4)
+    torch.testing.assert_close(model.rope.get_embed([1, 1])[0], torch.cat([phase.sin(), phase.cos()]))
 
 
 @pytest.mark.base

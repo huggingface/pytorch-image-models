@@ -218,16 +218,13 @@ def prepare(
 ) -> None:
     """Strictly load the source and export native FP32 weights with reconstruction arguments."""
     model = timm.create_model(name).eval()
-    args = {'global_pool': model.global_pool}
     if isinstance(model, Qwen3VitEncoder):
         encoder = model
         remap = checkpoint_filter_fn_encoder
     else:
-        args['encoder_pool'] = model.encoder_pool
         encoder = model.encoder
         remap = checkpoint_filter_fn_classifier
-    if encoder.merger is not None:
-        args['out_features'] = encoder.out_features
+    args = dict(out_features=encoder.out_features) if encoder.merger is not None else {}
     model.load_state_dict(remap(state, model), strict=True)
     card = model_card(model, name, provenance)
     save_for_hf(model, directory, model_args=args, safe_serialization=True)

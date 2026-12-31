@@ -104,11 +104,12 @@ def test_runtime_resolution_rejects_incompatible_explicit_requests(args):
 
 
 def test_conv_model_image_size_is_preprocessing_only():
-    kwargs = resolve_model_input_args('resnet18', dict(input_size=(4, 96, 64)))
+    args = dict(input_size=[4, 96, 64])  # argparse --input-size
+    kwargs = resolve_model_input_args('resnet18', args)
     assert 'img_size' not in kwargs
     with torch.device(_CFG_DEVICE) if _HAS_DEVICE_CONTEXT else nullcontext():
         model = timm.create_model(**kwargs, device=_CFG_DEVICE)
-    assert resolve_input_data_config(model, dict(input_size=(4, 96, 64)))['input_size'] == (4, 96, 64)
+    assert resolve_input_data_config(model, args)['input_size'] == (4, 96, 64)
 
 
 def test_matching_stem_shape_loads_despite_stale_channel_metadata(caplog):
@@ -140,6 +141,7 @@ def test_adapted_resized_model_hub_roundtrip(tmp_path, legacy_metadata):
     save_for_hf(source, tmp_path, data_config=data_config)
     cfg = json.loads((tmp_path / 'config.json').read_text())
     assert cfg['pretrained_cfg']['input_size'] == [4, 48, 64]
+    assert cfg['model_args']['in_chans'] == 4
     assert cfg['pretrained_cfg']['mean'] == list(data_config['mean'])
     assert cfg['pretrained_cfg']['num_classes'] == cfg['num_classes'] == 7
     assert source.pretrained_cfg == cfg_before
@@ -412,7 +414,8 @@ def test_export_omits_num_classes_from_model_args(tmp_path):
     save_for_hf(model, tmp_path)
     cfg = json.loads((tmp_path / 'config.json').read_text())
     assert cfg['num_classes'] == cfg['pretrained_cfg']['num_classes'] == 7
-    assert 'num_classes' not in cfg['model_args']
+    assert cfg['global_pool'] == 'avg'
+    assert cfg['model_args'] == {'global_pool': 'avg'}
     wrapped = timm.create_model(cfg['architecture'], num_classes=cfg['num_classes'], **cfg['model_args'])
     assert wrapped.num_classes == 7
     restored = timm.create_model('local-dir:' + str(tmp_path), pretrained=True)

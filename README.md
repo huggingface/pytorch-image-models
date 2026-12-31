@@ -12,6 +12,11 @@
 
 ## What's New
 
+## Unreleased
+
+* Fix single-process training repeating the first epochs' sample order on resume. Both training scripts now use
+  `--seed` for shuffling. Use `--sampler-seed 0` to restore the previous DDP and repeated augmentation shuffle.
+
 ## December 8, 2026
 
 * Security fixes:

@@ -624,8 +624,12 @@ class _RotaryEmbeddingBase(nn.Module):
             shift_coords: Optional[float] = None,
             jitter_coords: Optional[float] = None,
             rescale_coords: Optional[float] = None,
+            rope_fraction: float = 1.,
     ):
         super().__init__()
+        if not 0. <= rope_fraction <= 1.:
+            raise ValueError('rope_fraction must be in [0, 1]')
+        self.rope_fraction = rope_fraction
         self.dim = dim
         self.max_res = max_res
         self.temperature = temperature
@@ -694,6 +698,9 @@ class _RotaryEmbeddingBase(nn.Module):
             temperature=float(self.temperature),
             linear_bands=self.linear_bands,
         )
+        if self.rope_fraction < 1.:
+            # Partial RoPE keeps the original frequency spacing and gives the remaining pairs zero phase.
+            bands[int(self.rope_fraction * len(bands)):] = 0
         return bands.to(device=device, dtype=dtype)
 
     def _build_embed(
@@ -762,12 +769,14 @@ class RotaryEmbedding(_RotaryEmbeddingBase):
             jitter_coords: Optional[float] = None,
             rescale_coords: Optional[float] = None,
             rotate_half: bool = False,
+            rope_fraction: float = 1.,
     ):
         super().__init__(
             dim=dim, max_res=max_res, temperature=temperature, in_pixels=in_pixels, linear_bands=linear_bands,
             feat_shape=feat_shape, ref_feat_shape=ref_feat_shape, grid_offset=grid_offset, grid_indexing=grid_indexing,
             rotate_half=rotate_half, grid_type=grid_type, normalize_coords=normalize_coords, device=device, dtype=dtype,
             shift_coords=shift_coords, jitter_coords=jitter_coords, rescale_coords=rescale_coords,
+            rope_fraction=rope_fraction,
         )
 
     def _create_cache(self, num_pos: Optional[int], device, dtype) -> None:

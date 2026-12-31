@@ -20,11 +20,12 @@ Copyright 2020 Ross Wightman
 """
 import argparse
 
-import timm
+from timm.data import resolve_input_data_config
+from timm.models import create_model, resolve_model_input_args
 from timm.utils.model import reparameterize_model
 from timm.utils.onnx import onnx_export
 
-parser = argparse.ArgumentParser(description='PyTorch ImageNet Validation')
+parser = argparse.ArgumentParser(description='Export a PyTorch model to ONNX')
 parser.add_argument('output', metavar='ONNX_FILE',
                     help='output model filename')
 parser.add_argument('--model', '-m', metavar='MODEL', default='mobilenetv3_large_100',
@@ -43,8 +44,8 @@ parser.add_argument('-b', '--batch-size', default=1, type=int,
                     metavar='N', help='mini-batch size (default: 1)')
 parser.add_argument('--img-size', default=None, type=int,
                     metavar='N', help='Input image dimension, uses model default if empty')
-parser.add_argument('--input-size', default=None, nargs=3, type=int, metavar='N',
-                    help='Input all image dimensions (d h w, e.g. --input-size 3 224 224), uses model default if empty')
+parser.add_argument('--input-size', default=None, nargs=3, type=int, metavar=('C', 'H', 'W'),
+                    help='Input channels, height and width (e.g. --input-size 3 224 256)')
 parser.add_argument('--mean', type=float, nargs='+', default=None, metavar='MEAN',
                     help='Override mean pixel value of dataset')
 parser.add_argument('--std', type=float,  nargs='+', default=None, metavar='STD',
@@ -66,23 +67,22 @@ parser.add_argument('--external-data', default=None, action='store_true',
 parser.add_argument('--no-optimize', dest='optimize', default=True, action='store_false',
                     help='Disable ONNX graph optimization after export (dynamo only).')
 
-def main():
-    args = parser.parse_args()
 
-    args.pretrained = True
-    if args.checkpoint:
-        args.pretrained = False
+def main() -> None:
+    args = parser.parse_args()
 
     print("==> Creating PyTorch {} model".format(args.model))
     # NOTE exportable=True flag disables autofn/jit scripted activations and uses Conv2dSameExport layers
     # for models using SAME padding
-    model = timm.create_model(
-        args.model,
-        num_classes=args.num_classes,
-        in_chans=3,
-        pretrained=args.pretrained,
-        checkpoint_path=args.checkpoint,
-        exportable=True,
+    model = create_model(
+        **resolve_model_input_args(
+            args.model,
+            vars(args),
+            num_classes=args.num_classes,
+            pretrained=not args.checkpoint,
+            checkpoint_path=args.checkpoint,
+            exportable=True,
+        )
     )
 
     if args.reparam:
@@ -94,13 +94,7 @@ def main():
     # can make Dynamo specialize intermediate size-1 dimensions despite dynamic H/W.
     # Choose a size with multiple windows at the deepest stage and validate the intended
     # runtime shapes; a larger example does not remove other model/exporter constraints.
-    if args.input_size is not None:
-        assert len(args.input_size) == 3, 'input-size should be N H W (channels, height, width)'
-        input_size = args.input_size
-    elif args.img_size is not None:
-        input_size = (3, args.img_size, args.img_size)
-    else:
-        input_size = None
+    input_size = resolve_input_data_config(model, vars(args))['input_size']
 
     onnx_export(
         model,

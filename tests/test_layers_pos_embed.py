@@ -1234,9 +1234,9 @@ def test_rope_cached_aug_enable_and_refresh(cls, in_pixels, rope_device):
     _assert_all_equal(_cat(m.get_embed()), cached)
 
     # Resizing must refresh both the eval cache and the retained bands after a configuration change.
-    m.temperature, m.max_res, m.linear_bands = 31., 64, False
+    m.temperature, m.max_res, m.linear_bands, m.rope_fraction = 31., 64, False, 0.75
     m.update_feat_shape((7, 3))
-    kwargs.update(temperature=31., max_res=64, linear_bands=False)
+    kwargs.update(temperature=31., max_res=64, linear_bands=False, rope_fraction=0.75)
     reference = cls(64, **kwargs, **_AUG).bfloat16()
     _assert_freqs_close(m.bands, reference.bands)
     reference.eval()

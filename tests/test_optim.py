@@ -499,6 +499,17 @@ def test_param_groups_layer_decay(
         assert group['weight_decay'] == (0.05 if param.ndim > 1 else 0.)
 
 
+@pytest.mark.parametrize('model_name,expected', [
+    ('test_nfnet', {'stem.conv1.gain', 'stages.0.0.conv1.gain'}),
+    ('resmlp_12_224', {'blocks.0.norm1.alpha', 'blocks.0.norm1.beta', 'norm.alpha', 'norm.beta'}),
+])
+def test_scale_params_no_weight_decay(model_name: str, expected: set) -> None:
+    from timm.models import create_model
+
+    model = create_model(model_name)
+    assert expected <= model.no_weight_decay()
+
+
 @pytest.mark.parametrize('model_name', ['eva', 'vit'])
 def test_param_groups_layer_decay_reg_token_stem(model_name):
     from timm.models import group_parameters
@@ -550,12 +561,27 @@ def test_param_groups_layer_decay_reg_token_stem(model_name):
     assert reg_group['weight_decay'] == 0.
 
 
+@pytest.mark.parametrize('model_name,kwargs', [
+    ('hiera_small_abswin_256', dict(stages=(1, 1, 1, 1), embed_dim=16)),
+    ('naflexvit_base_patch16_parfac_gap', dict(depth=1, embed_dim=32, num_heads=2)),
+])
+def test_no_weight_decay_pos_embed_variants(model_name: str, kwargs: dict) -> None:
+    from timm.models import create_model
+
+    model = create_model(model_name, **kwargs)
+    pos_embed_names = {name for name, _ in model.named_parameters() if 'pos_embed' in name}
+    assert len(pos_embed_names) == 2
+    assert pos_embed_names.issubset(model.no_weight_decay())
+
+
 @pytest.mark.parametrize('model_name,param_name,expected_name', [
     ('repvit_m0_9', 'stages.1.downsample.spatial_downsample.c.weight', 'stages.1.blocks.0.token_mixer.conv.c.weight'),
     ('hgnetv2_b0', 'stages.1.downsample.conv.weight', 'stages.1.blocks.0.layers.0.conv.weight'),
     ('mvitv2_small_cls', 'cls_token', 'patch_embed.proj.weight'),
     ('vit_xsmall_patch16_clip_224', 'norm_pre.weight', 'patch_embed.proj.weight'),
     ('vit_pe_core_tiny_patch16_384', 'norm_pre.weight', 'patch_embed.proj.weight'),
+    ('poolformerv2_s12', 'stages.1.downsample.conv.weight', 'stages.1.blocks.0.norm1.weight'),
+    ('pit_ti_224', 'transformers.1.pool.conv.weight', 'transformers.1.blocks.0.norm1.weight'),
 ])
 def test_param_groups_layer_decay_trunk_layer(model_name, param_name, expected_name):
     from timm.models import create_model, group_parameters
@@ -564,6 +590,16 @@ def test_param_groups_layer_decay_trunk_layer(model_name, param_name, expected_n
     layer_map = group_parameters(model, model.group_matcher(coarse=False), reverse=True)
     # trunk params share their neighbour's layer, below the classifier in the last layer
     assert layer_map[param_name] == layer_map[expected_name] < max(layer_map.values())
+
+
+def test_param_groups_layer_decay_metaformer_head():
+    from timm.models import create_model
+
+    model = create_model('caformer_s18', num_classes=3)
+    param_groups = param_groups_layer_decay(model, layer_decay=0.75)
+    lr_scale = {id(p): g['lr_scale'] for g in param_groups for p in g['params']}
+    for name, param in model.head.named_parameters():
+        assert lr_scale[id(param)] == 1.0, name
 
 
 def test_param_groups_weight_decay():
@@ -594,6 +630,18 @@ def test_param_groups_weight_decay():
             assert param in no_decay_params
         else:
             assert param in decay_params
+
+
+@pytest.mark.parametrize('model_name', ['xcit_nano_12_p16_224', 'edgenext_xx_small'])
+def test_no_weight_decay_xca_temperature(model_name: str) -> None:
+    from timm.models import create_model
+
+    model = create_model(model_name)
+    temperatures = {name for name, _ in model.named_parameters() if name.endswith('.temperature')}
+    excluded = model.no_weight_decay()
+    assert temperatures and temperatures <= excluded
+    if model_name.startswith('xcit'):
+        assert {'cls_token', 'pos_embed.token_projection.weight', 'pos_embed.token_projection.bias'} <= excluded
 
 
 def test_adafactor_bv_factored_row_normalization():
