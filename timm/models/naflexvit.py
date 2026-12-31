@@ -2305,7 +2305,7 @@ def _cfg(url: str = '', **kwargs) -> Dict[str, Any]:
 
 def _radio_cfg(**kwargs) -> Dict[str, Any]:
     return _cfg(
-        hf_hub_id=kwargs.pop('hf_hub_id', 'timm/'),
+        hf_hub_id='timm/',
         num_classes=0,
         input_size=(3, 512, 512),
         mean=kwargs.pop('mean', OPENAI_CLIP_MEAN),
@@ -2358,10 +2358,8 @@ default_cfgs = generate_default_cfgs({
         # hf_hub_id='nvidia/C-RADIOv4-H', hf_hub_filename='model.safetensors',
         paper_ids='arXiv:2601.17237'),
     'naflexvit_base_patch16_radio_v5.c_radio': _radio_cfg(
-        hf_hub_id='nvidia/C-RADIOv5-B', hf_hub_filename='model.safetensors',
         mean=IMAGENET_INCEPTION_MEAN, std=IMAGENET_INCEPTION_STD),
-    'naflexvit_huge_patch16_radio_v5.c_radio': _radio_cfg(
-        hf_hub_id='nvidia/C-RADIOv5-H', hf_hub_filename='model.safetensors'),
+    'naflexvit_huge_patch16_radio_v5.c_radio': _radio_cfg(),
 })
 
 
