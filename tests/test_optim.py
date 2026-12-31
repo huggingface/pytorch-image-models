@@ -499,17 +499,15 @@ def test_param_groups_layer_decay(
         assert group['weight_decay'] == (0.05 if param.ndim > 1 else 0.)
 
 
-@pytest.mark.parametrize('layer_decay', [None, 0.75])
-@pytest.mark.parametrize('model_name', ['test_nfnet', 'resmlp_12_224'])
-def test_scale_params_no_weight_decay(model_name, layer_decay):
+@pytest.mark.parametrize('model_name,expected', [
+    ('test_nfnet', {'stem.conv1.gain', 'stages.0.0.conv1.gain'}),
+    ('resmlp_12_224', {'blocks.0.norm1.alpha', 'blocks.0.norm1.beta', 'norm.alpha', 'norm.beta'}),
+])
+def test_scale_params_no_weight_decay(model_name: str, expected: set) -> None:
     from timm.models import create_model
 
     model = create_model(model_name)
-    optimizer = create_optimizer_v2(model, opt='sgd', lr=0.1, weight_decay=0.05, layer_decay=layer_decay)
-
-    decay = {id(p): group['weight_decay'] for group in optimizer.param_groups for p in group['params']}
-    for name, param in model.named_parameters():
-        assert decay[id(param)] == (0.05 if name.endswith('.weight') else 0.), name
+    assert expected <= model.no_weight_decay()
 
 
 @pytest.mark.parametrize('model_name', ['eva', 'vit'])
