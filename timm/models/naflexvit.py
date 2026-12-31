@@ -805,6 +805,10 @@ class NaFlexEmbeds(nn.Module):
                 coords = patch_coord.float() * ((crop - 1) / (size - 1).clamp(min=1))[:, None, :]
             else:
                 coords = (patch_coord.float() + 0.5) * (crop / size)[:, None, :] - 0.5
+                if self.pos_embed_interp_mode == 'bilinear':
+                    # Border padding covers the top and left, but the crop can end inside the table.
+                    # Bicubic needs the unclamped fractional coordinate to compute its four weights per axis.
+                    coords = coords.minimum((crop - 1)[:, None, :])
             # Crop alignment is handled above. Sample the full table in pixel-centre coordinates.
             grid_y, grid_x = coords.unbind(-1)
             grid = torch.stack(((2 * grid_x + 1) / w - 1, (2 * grid_y + 1) / h - 1), dim=-1).unsqueeze(2)
