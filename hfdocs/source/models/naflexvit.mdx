@@ -5,7 +5,7 @@ and regenerate. -->
 
 **Category:** ViT · **Code:**
 [`timm/models/naflexvit.py`](https://github.com/huggingface/pytorch-image-models/blob/main/timm/models/naflexvit.py) ·
-**Architectures:** 14 · **Pretrained weights:** 11 (3 with ImageNet-1k results)
+**Architectures:** 16 · **Pretrained weights:** 13 (3 with ImageNet-1k results)
 
 A Vision Transformer with the patch embedding and position encoding in one module, supporting pre-patchified inputs with
 variable aspect ratio and resolution (NaFlex), FlexiViT variable patch size and NaViT factorized position embeddings.
@@ -50,7 +50,7 @@ Extraction](../feature_extraction) for using the models as backbones.
 
 ✓ supported, ✓ (square) works for square sizes only, ✗ not supported, – not needed (the model already accepts any input
 size). Checked by running each feature on a randomly initialized model (`NaFlexVit` with
-`naflexvit_base_patch16_parfac_gap` at 384), other architectures of the same class are expected to behave the same. See
+`naflexvit_base_patch16_radio_v5` at 256), other architectures of the same class are expected to behave the same. See
 the [Model API](../model_api) page for details.
 
 ## Architectures
@@ -62,10 +62,12 @@ the [Model API](../model_api) page for details.
 | `naflexvit_base_patch16_par_gap` | 86.63 | 55.86 | 384 | 1 |
 | `naflexvit_base_patch16_parfac_gap` | 86.46 | 55.86 | 384 | 1 |
 | `naflexvit_base_patch16_radio_v3` | 98.25 | - | 512 | 1 |
+| `naflexvit_base_patch16_radio_v5` | 85.65 | - | 512 | 1 |
 | `naflexvit_base_patch16_siglip` | 92.93 | 56.12 | 384 | 1 |
 | `naflexvit_giant_patch16_radio_v3` | 1159.62 | - | 512 | 1 |
 | `naflexvit_huge_patch16_radio_v3` | 651.64 | - | 512 | 1 |
 | `naflexvit_huge_patch16_radio_v4` | 651.65 | - | 512 | 1 |
+| `naflexvit_huge_patch16_radio_v5` | 651.65 | - | 512 | 1 |
 | `naflexvit_large_patch16_radio_v3` | 319.93 | - | 512 | 1 |
 | `naflexvit_so150m2_patch16_reg1_gap` | 136.06 | 89.53 | 384 | 0 |
 | `naflexvit_so150m2_patch16_reg1_map` | 142.46 | 90.33 | 384 | 0 |
@@ -112,6 +114,15 @@ Pretrained configs reference [arXiv:2601.17237](https://arxiv.org/abs/2601.17237
 |---|---:|---:|---:|---:|---|---|
 | `naflexvit_huge_patch16_radio_v4.c_radio` | 512 | - | - | none | nvidia-open-model-license | [timm](https://huggingface.co/timm/naflexvit_huge_patch16_radio_v4.c_radio) |
 | `naflexvit_so400m_patch16_radio_v4.c_radio` | 512 | - | - | none | nvidia-open-model-license | [timm](https://huggingface.co/timm/naflexvit_so400m_patch16_radio_v4.c_radio) |
+
+### NVlabs/RADIO
+
+Origin: [github.com/NVlabs/RADIO](https://github.com/NVlabs/RADIO)
+
+| Weight | Input size | Top-1 (%) | Eval size | Classes | License | Hub |
+|---|---:|---:|---:|---:|---|---|
+| `naflexvit_base_patch16_radio_v5.c_radio` | 512 | - | - | none | nvidia-open-model-license | [timm](https://huggingface.co/timm/naflexvit_base_patch16_radio_v5.c_radio) |
+| `naflexvit_huge_patch16_radio_v5.c_radio` | 512 | - | - | none | nvidia-open-model-license | [timm](https://huggingface.co/timm/naflexvit_huge_patch16_radio_v5.c_radio) |
 
 ### Other
 
