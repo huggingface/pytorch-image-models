@@ -42,10 +42,7 @@ from timm.layers import (
     LayerNorm,
     PatchDropoutWithIndices,
     PatchEmbedInterpolator,
-    RotaryEmbeddingCat,
-    RotaryEmbeddingDinoV3,
-    RotaryEmbeddingMixed,
-    RotaryEmbeddingMRope,
+    create_rope_embed,
     _assert,
     to_2tuple,
     get_act_layer,
@@ -790,7 +787,13 @@ class NaFlexEmbeds(nn.Module):
             # Crop to the input aspect ratio before interpolating the cropped region.
             scale = min(h / gh, w / gw)
             pos = pos[:, :max(1, round(gh * scale)), :max(1, round(gw * scale))]
-            pos = F.interpolate(pos.permute(0, 3, 1, 2).float(), size=grid_size, mode='bilinear', align_corners=True)
+            pos = F.interpolate(
+                pos.permute(0, 3, 1, 2).float(),
+                size=grid_size,
+                mode=self.pos_embed_interp_mode,
+                align_corners=self.pos_embed_align_corners,
+                antialias=self.pos_embed_antialias,
+            )
             x.add_(pos.flatten(2).transpose(1, 2).to(x.dtype))
         else:
             # Map each sample to its own crop without a host sync or a dense padded grid.
@@ -798,13 +801,19 @@ class NaFlexEmbeds(nn.Module):
             size = patch_coord.amax(dim=1).float() + 1
             scale = torch.minimum(h / size[:, :1], w / size[:, 1:]).clamp(max=1)
             crop = (size * scale).round().clamp(min=1)
-            coords = patch_coord.float() * ((crop - 1) / (size - 1).clamp(min=1))[:, None, :]
-            # Pixel centres give exact table lookups on the 128x128 grid for in-bounds samples.
+            if self.pos_embed_align_corners:
+                coords = patch_coord.float() * ((crop - 1) / (size - 1).clamp(min=1))[:, None, :]
+            else:
+                coords = (patch_coord.float() + 0.5) * (crop / size)[:, None, :] - 0.5
+            # Crop alignment is handled above. Sample the full table in pixel-centre coordinates.
             grid_y, grid_x = coords.unbind(-1)
             grid = torch.stack(((2 * grid_x + 1) / w - 1, (2 * grid_y + 1) / h - 1), dim=-1).unsqueeze(2)
             pos = F.grid_sample(
                 pos.permute(0, 3, 1, 2).float().expand(x.shape[0], -1, -1, -1),
-                grid, mode='bilinear', align_corners=False,
+                grid,
+                mode=self.pos_embed_interp_mode,
+                align_corners=False,
+                padding_mode='border',
             )
             x.add_(pos.squeeze(-1).transpose(1, 2).to(x.dtype))
 
@@ -1109,6 +1118,7 @@ class NaFlexEmbeds(nn.Module):
 @register_notrace_function
 def get_naflex_rope(
         rope: nn.Module,
+        rope_is_mixed: bool,
         num_prefix_tokens: int,
         x: torch.Tensor,
         grid_size: Optional[Tuple[int, int]],
@@ -1117,7 +1127,7 @@ def get_naflex_rope(
     """Keep image vs NaFlex dispatch at runtime as FX represents optional inputs with proxies."""
     if patch_coord is None:
         return rope.get_embed(shape=grid_size)
-    return NaFlexVit._generate_rope_naflex(rope, num_prefix_tokens, x, patch_coord)
+    return NaFlexVit._generate_rope_naflex(rope, rope_is_mixed, num_prefix_tokens, x, patch_coord)
 
 
 @register_notrace_function
@@ -1388,67 +1398,37 @@ class NaFlexVit(nn.Module):
 
         # ROPE position embeddings at model level
         self.rope: Optional[nn.Module] = None
-        self.rope_is_mixed = False
+        self.rope_is_mixed = cfg.rope_type == 'mixed'
         if cfg.rope_type and cfg.rope_type != 'none':
-            rope_aug_kwargs = dict(
+            rope_type = 'cat' if cfg.rope_type == 'axial' else cfg.rope_type
+            rope_kwargs = dict(
+                dim=cfg.embed_dim,
+                num_heads=cfg.num_heads,
+                temperature=cfg.rope_temperature,
+                grid_indexing=cfg.rope_grid_indexing,
+                rotate_half=cfg.rope_rotate_half or rope_type == 'mrope',
                 shift_coords=cfg.rope_shift_coords,
                 jitter_coords=cfg.rope_jitter_coords,
                 rescale_coords=cfg.rope_rescale_coords,
+                **dd,
             )
-            if cfg.rope_type == 'mixed':
-                if cfg.rope_rotate_half:
-                    raise ValueError("Mixed RoPE requires rope_rotate_half=False")
-                self.rope = RotaryEmbeddingMixed(
-                    cfg.embed_dim,
-                    depth=cfg.depth,
-                    num_heads=cfg.num_heads,
-                    temperature=cfg.rope_temperature,
-                    feat_shape=None,  # Dynamic shapes for NaFlex
-                    grid_indexing=cfg.rope_grid_indexing,
-                    **rope_aug_kwargs,
-                    **dd,
-                )
-                self.rope_is_mixed = True
-            elif cfg.rope_type == 'axial':
-                self.rope = RotaryEmbeddingCat(
-                    cfg.embed_dim // cfg.num_heads,
-                    temperature=cfg.rope_temperature,
+            if self.rope_is_mixed:
+                rope_kwargs['depth'] = cfg.depth
+            elif rope_type == 'cat':
+                rope_kwargs.update(
                     in_pixels=False,
                     rope_fraction=cfg.rope_fraction,
-                    feat_shape=None,  # Dynamic shapes for NaFlex
                     ref_feat_shape=cfg.rope_ref_feat_shape,
-                    rotate_half=cfg.rope_rotate_half,
                     grid_offset=cfg.rope_grid_offset,
-                    grid_indexing=cfg.rope_grid_indexing,
-                    **rope_aug_kwargs,
-                    **dd,
                 )
-                self.rope_is_mixed = False
-            elif cfg.rope_type == 'dinov3':
-                self.rope = RotaryEmbeddingDinoV3(
-                    cfg.embed_dim // cfg.num_heads,
-                    temperature=cfg.rope_temperature,
-                    feat_shape=None,  # Dynamic shapes for NaFlex
-                    grid_offset=cfg.rope_grid_offset,
-                    grid_indexing=cfg.rope_grid_indexing,
-                    rotate_half=cfg.rope_rotate_half,
-                    **rope_aug_kwargs,
-                    **dd,
-                )
-                self.rope_is_mixed = False
-            elif cfg.rope_type == 'mrope':
+            elif rope_type == 'dinov3':
+                rope_kwargs['grid_offset'] = cfg.rope_grid_offset
+            elif rope_type == 'mrope':
                 assert cfg.rope_mrope_section is not None, "rope_type='mrope' requires cfg.rope_mrope_section"
-                self.rope = RotaryEmbeddingMRope(
-                    cfg.embed_dim // cfg.num_heads,
-                    mrope_section=cfg.rope_mrope_section,
-                    temperature=cfg.rope_temperature,
-                    grid_indexing=cfg.rope_grid_indexing,
-                    **rope_aug_kwargs,
-                    **dd,
-                )
-                self.rope_is_mixed = False
+                rope_kwargs['mrope_section'] = cfg.rope_mrope_section
             else:
                 raise ValueError(f"Unknown rope_type: {cfg.rope_type}")
+            self.rope = create_rope_embed(rope_type=rope_type, **rope_kwargs)
 
         # Patch dropout
         if cfg.patch_drop_rate > 0:
@@ -1652,6 +1632,7 @@ class NaFlexVit(nn.Module):
     @disable_compiler
     def _generate_rope_naflex(
             rope: nn.Module,
+            rope_is_mixed: bool,
             num_prefix_tokens: int,
             x: torch.Tensor,
             patch_coord: torch.Tensor,
@@ -1660,6 +1641,7 @@ class NaFlexVit(nn.Module):
 
         Args:
             rope: Rotary embedding module.
+            rope_is_mixed: Whether to generate per-layer frequencies.
             num_prefix_tokens: Number of prefix tokens excluded from rotation.
             x: Input tensor [B, N, C]
             patch_coord: Patch coordinates [B, N, 2] with (y, x) values
@@ -1684,7 +1666,7 @@ class NaFlexVit(nn.Module):
         B, N, C = x.shape
         seq_len = N - num_prefix_tokens
 
-        if isinstance(rope, RotaryEmbeddingMixed):
+        if rope_is_mixed:
             # Use an iterator for Mixed mode, returns [batch_size, depth, num_heads, seq_len, dim]
             return NaFlexRopeIterator(
                 rope,
@@ -1763,7 +1745,8 @@ class NaFlexVit(nn.Module):
         # Generate ROPE embeddings at model level
         rope_embeds = None
         if self.rope is not None:
-            rope_embeds = get_naflex_rope(self.rope, self.num_prefix_tokens, x, grid_size, patch_coord)
+            rope_embeds = get_naflex_rope(
+                self.rope, self.rope_is_mixed, self.num_prefix_tokens, x, grid_size, patch_coord)
 
         # Apply patch dropout with coordinated updates
         keep_indices: Optional[torch.Tensor] = None
@@ -2774,5 +2757,6 @@ def naflexvit_huge_patch16_radio_v5(pretrained: bool = False, **kwargs) -> NaFle
     cfg = NaFlexVitCfg(
         patch_size=16, embed_dim=1280, depth=32, num_heads=16, class_token=True, reg_tokens=8,
         global_pool='token', final_norm=False, pos_embed='learned_crop', pos_embed_grid_size=(128, 128),
+        pos_embed_interp_mode='bilinear', pos_embed_align_corners=True, pos_embed_antialias=False,
     )
     return _create_naflexvit('naflexvit_huge_patch16_radio_v5', pretrained=pretrained, cfg=cfg, **kwargs)
