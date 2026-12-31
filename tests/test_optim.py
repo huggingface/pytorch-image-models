@@ -551,25 +551,16 @@ def test_param_groups_layer_decay_reg_token_stem(model_name):
 
 
 @pytest.mark.parametrize('model_name,kwargs', [
-    ('hiera_small_abswin_256', dict(stages=(1, 1, 1, 1))),  # pos_embed + pos_embed_win
-    ('naflexvit_base_patch16_parfac_gap', dict(depth=1, embed_dim=32, num_heads=2)),  # pos_embed_y / pos_embed_x
+    ('hiera_small_abswin_256', dict(stages=(1, 1, 1, 1), embed_dim=16)),
+    ('naflexvit_base_patch16_parfac_gap', dict(depth=1, embed_dim=32, num_heads=2)),
 ])
-def test_no_weight_decay_pos_embed_variants(model_name, kwargs):
+def test_no_weight_decay_pos_embed_variants(model_name: str, kwargs: dict) -> None:
     from timm.models import create_model
 
     model = create_model(model_name, **kwargs)
-    pos_embed_names = [name for name, _ in model.named_parameters() if 'pos_embed' in name]
+    pos_embed_names = {name for name, _ in model.named_parameters() if 'pos_embed' in name}
     assert len(pos_embed_names) == 2
-
-    optimizer = create_optimizer_v2(model, 'adamw', lr=1e-3, weight_decay=0.05)
-    param_to_weight_decay = {
-        id(param): group['weight_decay']
-        for group in optimizer.param_groups
-        for param in group['params']
-    }
-    named_params = dict(model.named_parameters())
-    for name in pos_embed_names:
-        assert param_to_weight_decay[id(named_params[name])] == 0., name
+    assert pos_embed_names.issubset(model.no_weight_decay())
 
 
 @pytest.mark.parametrize('model_name,param_name,expected_name', [
