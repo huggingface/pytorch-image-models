@@ -508,7 +508,7 @@ _SAM_SMALL = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=(1,))
 
 def _is_position_key(key: str) -> bool:
     return 'pos_embed' in key or key.endswith((
-        'patch_pos', 'attention_biases', 'relative_position_bias_table', 'rel_pos_h', 'rel_pos_w',
+        'patch_pos', 'pos_emb', 'attention_biases', 'relative_position_bias_table', 'rel_pos_h', 'rel_pos_w',
     ))
 
 
@@ -525,6 +525,9 @@ def _is_position_key(key: str) -> bool:
     ('nest_tiny', 288, {}),
     ('pit_ti_224', 288, {}),
     ('tnt_s_patch16_224', 288, {}),
+    ('botnet26t_256', 320, {}),
+    ('lambda_resnet26rpt_256', 320, {}),
+    ('resnet50_clip', 256, {}),
     ('beit_base_patch16_224', 288, dict(embed_dim=64, depth=2, num_heads=4)),
     ('test_vit_relpos', 224, dict(rel_pos_type='bias')),
     ('test_maxvit', 224, {}),
@@ -561,7 +564,7 @@ def test_checkpoint_resize_new_resolution(model_name: str, new_size: int, kwargs
     elif model_name == 'pit_ti_224':
         assert src.pos_embed.shape[-2:] == (27, 27)
         assert dst.pos_embed.shape[-2:] == (35, 35)
-    assert dst(torch.randn(1, 3, new_size, new_size)).shape == (1, 1000)
+    assert dst(torch.randn(1, 3, new_size, new_size)).shape == (1, dst.num_classes)
 
 
 @pytest.mark.parametrize('model_name, src_size, dst_size', [
@@ -571,6 +574,7 @@ def test_checkpoint_resize_new_resolution(model_name: str, new_size: int, kwargs
     ('convit_tiny', 224, (448, 112)),
     ('crossvit_9_240', 240, (480, 120)),
     ('hiera_tiny_224', 256, (512, 128)),
+    ('tnt_s_patch16_224', 224, (448, 112)),
 ])
 @torch.no_grad()
 def test_checkpoint_resize_equal_token_count(
@@ -608,6 +612,13 @@ def test_checkpoint_resize_equal_token_count(
     ('crossvit_9_dagger_240', (240, 480)),
     ('hiera_tiny_224', (224, 320)),
     ('hiera_tiny_224', (512, 128)),
+    ('beit_base_patch16_224', (224, 320)),
+    ('test_vit_relpos', (224, 320)),
+    ('test_maxvit', (224, 320)),
+    ('test_coatnet', (224, 320)),
+    ('swin_base_patch4_window12_384', (224, 320)),
+    ('tnt_s_patch16_224', (224, 320)),
+    ('resnet50_clip', (224, 320)),
     ('samvit_base_patch16', (128, 192)),
     ('mvitv2_tiny', (241, 319)),  # odd patch and pooling grids
     ('visformer_tiny', (224, 320)),
@@ -626,7 +637,12 @@ def test_checkpoint_resize_rectangular_hf_roundtrip(
     import timm
     from timm.models._hub import save_for_hf
 
-    kwargs = _SAM_SMALL if model_name == 'samvit_base_patch16' else {}
+    kwargs = {
+        'samvit_base_patch16': _SAM_SMALL,
+        'beit_base_patch16_224': dict(embed_dim=64, depth=2, num_heads=4),
+        'test_vit_relpos': dict(rel_pos_type='bias'),
+        'swin_base_patch4_window12_384': dict(embed_dim=16, depths=(1, 1, 1, 1), num_heads=(1, 1, 1, 1)),
+    }.get(model_name, {})
     src = timm.create_model(model_name, img_size=rect_size, **kwargs).eval()
     # Zero-initialized tables (e.g. SAM and LeViT) would hide a skipped resize.
     for key, param in src.named_parameters():
@@ -645,6 +661,8 @@ def test_checkpoint_resize_rectangular_hf_roundtrip(
     if model_name == 'samvit_base_patch16':
         # The original SAM encoder can resize the same tables dynamically at inference.
         torch.testing.assert_close(dst.forward_features(x), src.forward_features(x))
+    elif model_name == 'resnet50_clip':
+        torch.testing.assert_close(dst(x), src(x))  # AttentionPool2d resizes dynamically.
     else:
         assert dst(x).shape == (1, 1000)
 

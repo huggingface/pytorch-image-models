@@ -62,10 +62,12 @@ from timm.layers import (
     get_norm_act_layer,
     get_attn,
     make_divisible,
+    resample_abs_pos_embed,
     to_2tuple,
 )
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import get_pretrained_input_size
 from ._manipulate import named_apply, checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -2470,10 +2472,20 @@ def _convert_openai_clip(
 
 def checkpoint_filter_fn(
         state_dict: Dict[str, torch.Tensor],
-        model: ByobNet
-):
+        model: ByobNet,
+) -> Dict[str, torch.Tensor]:
     if 'visual.conv1.weight' in state_dict:
         state_dict = _convert_openai_clip(state_dict, model)
+    if 'head.pos_embed' in state_dict and isinstance(model.head, AttentionPool2d):
+        pos_embed = state_dict['head.pos_embed']
+        old_size = reduce_feat_size(get_pretrained_input_size(model), model.feature_info[-1]['reduction'])
+        if old_size[0] * old_size[1] != pos_embed.shape[0] - 1:
+            old_size = None
+        if pos_embed.shape != model.head.pos_embed.shape or (old_size and old_size != model.head.feat_size):
+            state_dict = state_dict.copy()
+            state_dict['head.pos_embed'] = resample_abs_pos_embed(
+                pos_embed.unsqueeze(0), model.head.feat_size, old_size=old_size, num_prefix_tokens=1,
+            ).squeeze(0)
     return state_dict
 
 

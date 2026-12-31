@@ -68,10 +68,10 @@ from timm.layers import (
     to_2tuple,
 )
 
-from ._input import update_model_args, update_model_input_size
+from ._input import get_pretrained_grid_size, update_model_args, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
-from ._manipulate import checkpoint
+from ._manipulate import resize_rel_pos_bias_from_checkpoint, checkpoint
 from ._registry import generate_default_cfgs, register_model
 
 __all__ = ['Beit']
@@ -1045,6 +1045,8 @@ def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: nn.Module, 
     # beit v2 didn't strip module
 
     out_dict = {}
+    patch_weight = state_dict.get('patch_embed.proj.weight')
+    old_grid = get_pretrained_grid_size(model, patch_weight)
     for k, v in state_dict.items():
         if 'relative_position_index' in k:
             continue
@@ -1058,25 +1060,22 @@ def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: nn.Module, 
                     antialias=antialias,
                     verbose=True,
                 )
-        elif k == 'pos_embed' and v.shape[1] != model.pos_embed.shape[1]:
-            # To resize pos embedding when using model at different size from pretrained weights
-            num_prefix_tokens = 1
-            v = resample_abs_pos_embed(
-                v,
-                new_size=model.patch_embed.grid_size,
-                num_prefix_tokens=num_prefix_tokens,
-                interpolation=interpolation,
-                antialias=antialias,
-                verbose=True,
-            )
-        elif k.endswith('relative_position_bias_table'):
-            m = model.get_submodule(k[:-29])
-            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
-                v = resize_rel_pos_bias_table(
+        elif k == 'pos_embed' and model.pos_embed is not None:
+            old_size = get_pretrained_grid_size(model, patch_weight, v.shape[1] - model.num_prefix_tokens)
+            new_size = model.patch_embed.grid_size
+            if v.shape != model.pos_embed.shape or (old_size is not None and old_size != new_size):
+                v = resample_abs_pos_embed(
                     v,
-                    new_window_size=m.window_size,
-                    new_bias_shape=m.relative_position_bias_table.shape,
+                    new_size=new_size,
+                    old_size=old_size,
+                    num_prefix_tokens=model.num_prefix_tokens,
+                    interpolation=interpolation,
+                    antialias=antialias,
+                    verbose=True,
                 )
+        elif k.endswith('relative_position_bias_table'):
+            m = model.get_submodule(k.rsplit('.', 1)[0])
+            v = resize_rel_pos_bias_from_checkpoint(v, m, old_grid)
         out_dict[k] = v
     return out_dict
 

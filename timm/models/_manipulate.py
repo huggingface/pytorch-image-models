@@ -11,7 +11,7 @@ import torch.utils.checkpoint
 from torch import nn as nn
 from torch import Tensor
 
-from timm.layers import use_reentrant_ckpt
+from timm.layers import resize_rel_pos_bias_table, use_reentrant_ckpt
 
 
 __all__ = ['model_parameters', 'named_apply', 'named_modules', 'named_modules_with_params', 'adapt_input_conv',
@@ -322,6 +322,23 @@ def adapt_input_linear_patch(
     if channels_last:
         conv_weight = conv_weight.permute(0, 2, 3, 1)
     return conv_weight.reshape(O, -1)
+
+
+def resize_rel_pos_bias_from_checkpoint(
+        bias: Tensor,
+        module: nn.Module,
+        old_window_size: Optional[Tuple[int, int]],
+) -> Tensor:
+    """Use the checkpoint window only when it accounts for the flat table, including any extra tokens."""
+    window = module.window_size
+    shape = module.relative_position_bias_table.shape
+    if bias.ndim == 2 and old_window_size is not None:
+        extra = shape[0] - (2 * window[0] - 1) * (2 * window[1] - 1)
+        h, w = old_window_size
+        if (2 * h - 1) * (2 * w - 1) + extra != bias.shape[0]:
+            # Fall back to the table itself for checkpoints with missing or stale metadata.
+            old_window_size = None
+    return resize_rel_pos_bias_table(bias, window, shape, old_window_size=old_window_size)
 
 
 def adapt_input_conv(in_chans: int, conv_weight: Tensor, base_chans: int = 3) -> Tensor:

@@ -24,7 +24,6 @@ from torch.jit import Final
 
 from timm.data import IMAGENET_INCEPTION_MEAN, IMAGENET_INCEPTION_STD
 from timm.layers import (
-    resize_rel_pos_bias_table,
     get_device_dtype,
     PatchEmbed,
     Mlp,
@@ -36,10 +35,10 @@ from timm.layers import (
     use_fused_attn,
     LayerType,
 )
-from ._input import update_model_input_size
+from ._input import get_pretrained_grid_size, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
-from ._manipulate import named_apply, checkpoint
+from ._manipulate import resize_rel_pos_bias_from_checkpoint, named_apply, checkpoint
 from ._registry import generate_default_cfgs, register_model
 from .vision_transformer import get_init_weights_vit
 
@@ -571,15 +570,11 @@ class VisionTransformerRelPos(nn.Module):
 def checkpoint_filter_fn(state_dict, model):
     """ Resize relative position bias tables when loading weights at a different image / feature size. """
     out_dict = {}
+    old_grid = get_pretrained_grid_size(model, state_dict.get('patch_embed.proj.weight'))
     for k, v in state_dict.items():
         if k.endswith('relative_position_bias_table'):
-            m = model.get_submodule(k[:-29])
-            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
-                v = resize_rel_pos_bias_table(
-                    v,
-                    new_window_size=m.window_size,
-                    new_bias_shape=m.relative_position_bias_table.shape,
-                )
+            m = model.get_submodule(k.rsplit('.', 1)[0])
+            v = resize_rel_pos_bias_from_checkpoint(v, m, old_grid)
         out_dict[k] = v
     return out_dict
 

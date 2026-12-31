@@ -71,13 +71,12 @@ from timm.layers import (
     RelPosBias,
     RelPosBiasTf,
     use_fused_attn,
-    resize_rel_pos_bias_table,
 )
-from ._input import update_model_input_size
+from ._input import get_pretrained_input_size, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
-from ._manipulate import named_apply, checkpoint_seq
+from ._manipulate import resize_rel_pos_bias_from_checkpoint, named_apply, checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
 __all__ = ['MaxxVitCfg', 'MaxxVitConvCfg', 'MaxxVitTransformerCfg', 'MaxxVit']
@@ -2272,15 +2271,28 @@ def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: nn.Module) 
     """Filter checkpoint state dict for compatibility."""
     model_state_dict = model.state_dict()
     out_dict = {}
+    args = getattr(model, 'pretrained_model_args', {})
+    img_size = get_pretrained_input_size(model)
+    ratio = args.get('transformer_partition_ratio', model.partition_ratio)
+    window = to_2tuple(args.get('transformer_window_size') or tuple(s // ratio for s in img_size))
+    grid = to_2tuple(args.get('transformer_grid_size') or window)
+    # CoAtNet uses the full feature map, MaxViT partitions it into block and grid windows.
+    feat_size = tuple(s // r for s, r in zip(img_size, to_2tuple(model.stem.stride)))
+    stage_sizes = []
+    for _ in model.stages:
+        feat_size = tuple((s + 1) // 2 for s in feat_size)
+        stage_sizes.append(feat_size)
+
     for k, v in state_dict.items():
         if k.endswith('relative_position_bias_table'):
-            m = model.get_submodule(k[:-29])
-            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
-                v = resize_rel_pos_bias_table(
-                    v,
-                    new_window_size=m.window_size,
-                    new_bias_shape=m.relative_position_bias_table.shape,
-                )
+            m = model.get_submodule(k.rsplit('.', 1)[0])
+            if '.attn_block.' in k:
+                old_window = window
+            elif '.attn_grid.' in k:
+                old_window = grid
+            else:
+                old_window = stage_sizes[int(k.split('.')[1])]
+            v = resize_rel_pos_bias_from_checkpoint(v, m, old_window)
 
         if k in model_state_dict and v.ndim != model_state_dict[k].ndim and v.numel() == model_state_dict[k].numel():
             # adapt between conv2d / linear layers
