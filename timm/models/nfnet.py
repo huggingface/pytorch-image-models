@@ -523,8 +523,8 @@ class NormFreeNet(nn.Module):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
-        """Return the scaled weight standardization gains, they have shape (C, 1, 1, 1)."""
-        return {'*.gain'}
+        # Scaled weight standardization gains have shape (C, 1, 1, 1).
+        return {name for name, _ in self.named_parameters() if name.endswith('.gain')}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:

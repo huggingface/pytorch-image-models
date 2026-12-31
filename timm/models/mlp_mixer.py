@@ -371,8 +371,8 @@ class MlpMixer(nn.Module):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
-        """Return the scale and shift of Affine norms (ResMLP), they have shape (1, 1, C)."""
-        return {'*.alpha', '*.beta'}
+        # ResMLP affine scales and shifts have shape (1, 1, C).
+        return {name for name, _ in self.named_parameters() if name.endswith(('.alpha', '.beta'))}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
