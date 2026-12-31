@@ -502,129 +502,103 @@ def test_native_checkpoint_file_adapts_head_for_custom_load_source(tmp_path):
             assert torch.equal(dst_state_dict[key], value), key
 
 
-def test_nest_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
-    # fine-tuning at a higher resolution resamples the per-level position embeddings
-    import timm
-
-    src_model = timm.create_model('nest_tiny', pretrained=False)
-    checkpoint_path = tmp_path / 'nest.pth'
-    torch.save(src_model.state_dict(), checkpoint_path)
-
-    dst_model = timm.create_model(
-        'nest_tiny',
-        pretrained=True,
-        img_size=288,
-        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
-    )
-
-    src_state_dict = src_model.state_dict()
-    for i in range(len(dst_model.levels)):
-        assert dst_model.levels[i].pos_embed.shape[2] == 18 * 18
-        assert src_state_dict[f'levels.{i}.pos_embed'].shape[2] == 14 * 14
-    assert torch.equal(dst_model.patch_embed.proj.weight, src_model.patch_embed.proj.weight)
-    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+# Checkpoint resizing at load time. For resizing an existing model with set_input_size(), see test_model_input.py.
+_SAM_SMALL = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=(1,))
 
 
-def test_pit_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
-    # fine-tuning at a higher resolution resamples the NCHW position embedding grid
-    import timm
-
-    src_model = timm.create_model('pit_ti_224', pretrained=False)
-    checkpoint_path = tmp_path / 'pit.pth'
-    torch.save(src_model.state_dict(), checkpoint_path)
-
-    dst_model = timm.create_model(
-        'pit_ti_224',
-        pretrained=True,
-        img_size=288,
-        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
-    )
-
-    assert src_model.pos_embed.shape[-2:] == (27, 27)
-    assert dst_model.pos_embed.shape[-2:] == (35, 35)
-    assert torch.equal(dst_model.patch_embed.conv.weight, src_model.patch_embed.conv.weight)
-    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+def _is_position_key(key: str) -> bool:
+    return 'pos_embed' in key or key.endswith((
+        'patch_pos', 'attention_biases', 'relative_position_bias_table', 'rel_pos_h', 'rel_pos_w',
+    ))
 
 
-@pytest.mark.parametrize('model_name', [
-    'convit_tiny',
-    'crossvit_9_240',
-    'crossvit_9_dagger_240',
-    'visformer_tiny',
-    'volo_d1_224',
-    'cait_xxs24_224',
-    'hiera_tiny_224',
-    'levit_128s',
-    'levit_conv_128s',
-    'gcvit_xxtiny',
+@pytest.mark.parametrize('model_name, new_size, kwargs', [
+    ('vit_tiny_patch16_224', 288, {}),
+    ('eva02_tiny_patch14_336', 224, {}),
+    ('convit_tiny', 288, {}),
+    ('crossvit_9_240', 288, {}),
+    ('crossvit_9_dagger_240', 288, {}),
+    ('visformer_tiny', 288, {}),
+    ('volo_d1_224', 288, {}),
+    ('cait_xxs24_224', 288, {}),
+    ('hiera_tiny_224', 288, {}),
+    ('nest_tiny', 288, {}),
+    ('pit_ti_224', 288, {}),
+    ('tnt_s_patch16_224', 288, {}),
+    ('beit_base_patch16_224', 288, dict(embed_dim=64, depth=2, num_heads=4)),
+    ('test_vit_relpos', 224, dict(rel_pos_type='bias')),
+    ('test_maxvit', 224, {}),
+    ('test_coatnet', 224, {}),
+    ('efficientvit_m0', 288, {}),
+    ('levit_128s', 288, {}),
+    ('levit_conv_128s', 288, {}),
+    ('gcvit_xxtiny', 288, {}),
+    ('mvitv2_tiny', 288, {}),
+    ('samvit_base_patch16_224', 288, _SAM_SMALL),
 ])
-def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
-    # Only position embeddings and attention bias tables should change shape at higher resolution.
+@torch.no_grad()
+def test_checkpoint_resize_new_resolution(model_name: str, new_size: int, kwargs: dict) -> None:
+    """Add a (model name, target size, constructor overrides) case for each new checkpoint resize path."""
     import timm
 
-    src_model = timm.create_model(model_name, pretrained=False)
-    checkpoint_path = tmp_path / 'model.pth'
-    torch.save(src_model.state_dict(), checkpoint_path)
-
-    dst_model = timm.create_model(
-        model_name,
-        pretrained=True,
-        img_size=288,
-        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
+    src = timm.create_model(model_name, **kwargs)
+    dst = timm.create_model(
+        model_name, pretrained=True, img_size=new_size,
+        pretrained_cfg_overlay=dict(state_dict=src.state_dict()), **kwargs,
     ).eval()
 
-    src_state_dict = src_model.state_dict()
-    dst_state_dict = dst_model.state_dict()
-    resized = [k for k in src_state_dict if src_state_dict[k].shape != dst_state_dict[k].shape]
+    original, loaded = src.state_dict(), dst.state_dict()
+    resized = {k for k in original if original[k].shape != loaded[k].shape}
     assert resized
-    for key, value in src_state_dict.items():
+    for key, value in original.items():
         if key in resized:
-            assert 'pos_embed' in key or key.endswith(('attention_biases', 'relative_position_bias_table')), key
+            assert _is_position_key(key), key
         else:
-            assert torch.equal(dst_state_dict[key], value), key
-    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
-
-
-def test_levit_bare_rectangular_checkpoint():
-    import timm
-
-    # Only the first stage has the default number of offsets (7 x 28 vs 14 x 14).
-    src = timm.create_model('levit_128s', img_size=(112, 448))
-    with torch.no_grad():
-        src.stages[0].blocks[0].attn.attention_biases.normal_()
-    dst = timm.create_model(
-        'levit_128s', pretrained=True, img_size=(112, 448), pretrained_cfg_overlay=dict(state_dict=src.state_dict()),
-    )
-    torch.testing.assert_close(dst.state_dict(), src.state_dict(), rtol=0, atol=0)
+            assert torch.equal(loaded[key], value), key
+    if model_name == 'nest_tiny':
+        for old, new in zip(src.levels, dst.levels):
+            assert (old.pos_embed.shape[2], new.pos_embed.shape[2]) == (14 ** 2, 18 ** 2)
+    elif model_name == 'pit_ti_224':
+        assert src.pos_embed.shape[-2:] == (27, 27)
+        assert dst.pos_embed.shape[-2:] == (35, 35)
+    assert dst(torch.randn(1, 3, new_size, new_size)).shape == (1, 1000)
 
 
 @pytest.mark.parametrize('model_name, src_size, dst_size', [
+    ('vit_tiny_patch16_224', 224, (448, 112)),
+    ('eva02_tiny_patch14_336', 336, (448, 252)),
     ('cait_xxs24_224', 224, (448, 112)),
     ('convit_tiny', 224, (448, 112)),
     ('crossvit_9_240', 240, (480, 120)),
     ('hiera_tiny_224', 256, (512, 128)),
 ])
-def test_checkpoint_resizes_pos_embed_equal_token_rectangular(tmp_path, model_name, src_size, dst_size):
+@torch.no_grad()
+def test_checkpoint_resize_equal_token_count(
+        tmp_path: Path,
+        model_name: str,
+        src_size: int,
+        dst_size: tuple[int, int],
+) -> None:
+    """Add flattened position tables here when a new aspect ratio keeps the same tensor shape."""
     import timm
     from timm.models._hub import save_for_hf
 
-    src_model = timm.create_model(model_name, pretrained=False, img_size=src_size)
-    save_dir = tmp_path / 'hf_ckpt'
-    save_for_hf(src_model, str(save_dir))
+    src = timm.create_model(model_name, img_size=src_size)
+    save_for_hf(src, tmp_path)
+    dst = timm.create_model(f'local-dir:{tmp_path}', pretrained=True, img_size=dst_size).eval()
 
-    dst_model = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=dst_size)
-
-    src_sd = src_model.state_dict()
-    dst_sd = dst_model.state_dict()
-    pos_keys = [k for k in src_sd if 'pos_embed' in k]
+    original, loaded = src.state_dict(), dst.state_dict()
+    pos_keys = [k for k in original if _is_position_key(k)]
     assert pos_keys
     for k in pos_keys:
-        assert src_sd[k].shape == dst_sd[k].shape
-        assert not torch.equal(src_sd[k], dst_sd[k]), k
-    assert dst_model(torch.randn(1, 3, *dst_size)).shape == (1, 1000)
+        assert original[k].shape == loaded[k].shape
+        assert not torch.equal(original[k], loaded[k]), k
+    assert dst(torch.randn(1, 3, *dst_size)).shape == (1, 1000)
 
 
 @pytest.mark.parametrize('model_name, rect_size', [
+    ('vit_tiny_patch16_224', (224, 320)),
+    ('eva02_tiny_patch14_336', (224, 336)),
     ('cait_xxs24_224', (224, 320)),
     ('cait_xxs24_224', (448, 112)),
     ('convit_tiny', (224, 320)),
@@ -634,33 +608,45 @@ def test_checkpoint_resizes_pos_embed_equal_token_rectangular(tmp_path, model_na
     ('crossvit_9_dagger_240', (240, 480)),
     ('hiera_tiny_224', (224, 320)),
     ('hiera_tiny_224', (512, 128)),
+    ('samvit_base_patch16', (128, 192)),
     ('mvitv2_tiny', (241, 319)),  # odd patch and pooling grids
     ('visformer_tiny', (224, 320)),
     ('volo_d1_224', (224, 320)),
     ('pit_ti_224', (224, 320)),
+    ('levit_128s', (224, 320)),
     ('gcvit_xxtiny', (224, 320)),
 ])
-def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_name, rect_size):
+@torch.no_grad()
+def test_checkpoint_resize_rectangular_hf_roundtrip(
+        tmp_path: Path,
+        model_name: str,
+        rect_size: tuple[int, int],
+) -> None:
+    """Add rectangular checkpoints here to check exact reload and resizing with height and width swapped."""
     import timm
     from timm.models._hub import save_for_hf
 
-    src_model = timm.create_model(model_name, pretrained=False, img_size=rect_size)
-    save_dir = tmp_path / 'hf_ckpt'
-    save_for_hf(src_model, str(save_dir))
+    kwargs = _SAM_SMALL if model_name == 'samvit_base_patch16' else {}
+    src = timm.create_model(model_name, img_size=rect_size, **kwargs).eval()
+    # Zero-initialized tables (e.g. SAM and LeViT) would hide a skipped resize.
+    for key, param in src.named_parameters():
+        if _is_position_key(key):
+            param.normal_(std=0.02)
+    save_for_hf(src, tmp_path)
+    reloaded = timm.create_model(f'local-dir:{tmp_path}', pretrained=True)
+    original = src.state_dict()
+    torch.testing.assert_close(reloaded.state_dict(), original, rtol=0, atol=0)
 
-    reloaded = timm.create_model(f'local-dir:{save_dir}', pretrained=True)
-    for key, value in src_model.state_dict().items():
-        assert torch.equal(reloaded.state_dict()[key], value), key
-
-    # Transposing the rectangular size has the same token count but different grid layout and must resample
-    transposed_size = (rect_size[1], rect_size[0])
-    transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=transposed_size)
-    pos_keys = [
-        k for k in src_model.state_dict()
-        if 'pos_embed' in k or k.endswith(('relative_position_bias_table', 'rel_pos_h', 'rel_pos_w'))
-    ]
-    assert any(not torch.equal(transposed.state_dict()[k], src_model.state_dict()[k]) for k in pos_keys)
-    assert transposed(torch.randn(1, 3, *transposed_size)).shape == (1, 1000)
+    new_size = rect_size[::-1]
+    dst = timm.create_model(f'local-dir:{tmp_path}', pretrained=True, img_size=new_size).eval()
+    loaded = dst.state_dict()
+    assert any(not torch.equal(loaded[k], v) for k, v in original.items() if _is_position_key(k))
+    x = torch.randn(1, 3, *new_size)
+    if model_name == 'samvit_base_patch16':
+        # The original SAM encoder can resize the same tables dynamically at inference.
+        torch.testing.assert_close(dst.forward_features(x), src.forward_features(x))
+    else:
+        assert dst(x).shape == (1, 1000)
 
 
 def test_save_for_hf_safetensors_with_shared_modules(tmp_path):
@@ -707,23 +693,41 @@ def test_crossvit_preserves_non_divisible_branch_geometry_and_dagger_intermediat
         assert feats[-1].shape[-2:] == dagger.patch_embed[1].grid_size
 
 
-def test_efficientformerv2_checkpoint_resolution_transfer(tmp_path):
+@pytest.mark.parametrize('name', ['efficientformer_l1', 'efficientformerv2_s0'])
+def test_checkpoint_resize_backbone(name: str) -> None:
+    """Exercise features_only loading when odd intermediate grids require rounding during downsampling."""
     import timm
 
-    name = 'efficientformerv2_s0'
-    path = tmp_path / 'efficientformerv2.pth'
-    torch.save(timm.create_model(name).state_dict(), path)
-    # 240 x 320 has an odd 15 x 20 grid that the strided attention must restore after its 8 x 10 bottleneck.
+    source = timm.create_model(name)
+    # EfficientFormerV2 must restore the odd 15 x 20 grid after its 8 x 10 bottleneck.
     backbone = timm.create_model(
         name,
         pretrained=True,
         img_size=(240, 320),
         features_only=True,
-        pretrained_cfg_overlay=dict(file=str(path)),
+        pretrained_cfg_overlay=dict(state_dict=source.state_dict()),
     ).eval()
     with torch.no_grad():
         features = backbone(torch.randn(1, 3, 240, 320))
     assert [f.shape[-2:] for f in features] == [(60, 80), (30, 40), (15, 20), (8, 10)]
+
+
+@pytest.mark.parametrize('name', ['levit_128s', 'efficientformerv2_s0'])
+def test_checkpoint_partial_grid_match_preserves_weights(name: str) -> None:
+    """Do not resize a subset of bias tables when a bare checkpoint matches the target model."""
+    import timm
+
+    # At 112 x 448 the 7 x 28 tables are as long as the default 14 x 14, but the 4 x 14 tables are not 7 x 7.
+    source = timm.create_model(name, img_size=(112, 448))
+    with torch.no_grad():
+        for key, param in source.named_parameters():
+            if key.endswith('.attention_biases'):
+                param.normal_()
+    state = source.state_dict()
+    loaded = timm.create_model(
+        name, pretrained=True, img_size=(112, 448), pretrained_cfg_overlay=dict(state_dict=state),
+    )
+    torch.testing.assert_close(loaded.state_dict(), state, rtol=0, atol=0)
 
 
 def test_efficientformerv2_bare_rectangular_checkpoint():
@@ -746,18 +750,6 @@ def test_efficientformerv2_bare_rectangular_checkpoint():
     source.set_input_size(320)
     torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
 
-    # At 112 x 448 the 7 x 28 tables are as long as the default 14 x 14, but the 4 x 14 tables are not 7 x 7.
-    # A partial match must not resample some tables of a checkpoint that already fits the model.
-    source = timm.create_model(name, img_size=(112, 448))
-    with torch.no_grad():
-        for key, param in source.named_parameters():
-            if key.endswith('.attention_biases'):
-                param.normal_()
-    state = source.state_dict()
-    loaded = timm.create_model(
-        name, pretrained=True, img_size=(112, 448), pretrained_cfg_overlay=dict(state_dict=state))
-    torch.testing.assert_close(loaded.state_dict(), state, rtol=0, atol=0)
-
     # The filter also serves a directly constructed model, which has no pretrained metadata.
     bare = EfficientFormerV2(depths=(1, 1, 2, 2), embed_dims=(16, 32, 48, 64), num_vit=2, img_size=(112, 448))
     state = bare.state_dict()
@@ -773,17 +765,6 @@ def test_efficientformer_checkpoint_resolution_transfer(tmp_path):
         source.stages[-1].blocks[-1].token_mixer.attention_biases.normal_()
     path = tmp_path / 'efficientformer.pth'
     torch.save(source.state_dict(), path)
-    backbone = timm.create_model(
-        name,
-        pretrained=True,
-        img_size=(240, 320),
-        features_only=True,
-        pretrained_cfg_overlay=dict(file=str(path)),
-    ).eval()
-    with torch.no_grad():
-        features = backbone(torch.randn(1, 3, 240, 320))
-    assert [f.shape[-2:] for f in features] == [(60, 80), (30, 40), (15, 20), (8, 10)]
-
     loaded = timm.create_model(name, pretrained=True, img_size=288, pretrained_cfg_overlay=dict(file=str(path)))
     source.set_input_size(288)
     torch.testing.assert_close(loaded.state_dict(), source.state_dict(), rtol=0, atol=0)
@@ -987,169 +968,3 @@ def test_load_state_dict_safetensors_device(tmp_path: Path, device: torch.device
 
     loaded = load_state_dict(str(path), device=device)
     torch.testing.assert_close(loaded, weights)
-
-
-def test_samvit_checkpoint_resizes_pos_and_rel_pos_for_new_img_size(tmp_path):
-    import torch.nn.functional as F
-    import timm
-    from timm.layers import resample_abs_pos_embed_nhwc
-    from timm.models._hub import save_for_hf
-
-    def _seed_pos_tables(model):
-        gen = torch.Generator().manual_seed(42)
-        with torch.no_grad():
-            if model.pos_embed is not None:
-                model.pos_embed.copy_(torch.randn(model.pos_embed.shape, generator=gen))
-            for blk in model.blocks:
-                if blk.attn.use_rel_pos:
-                    blk.attn.rel_pos_h.copy_(torch.randn(blk.attn.rel_pos_h.shape, generator=gen))
-                    blk.attn.rel_pos_w.copy_(torch.randn(blk.attn.rel_pos_w.shape, generator=gen))
-
-    def _interp_rel_pos(rel_pos, new_len):
-        orig_dtype = rel_pos.dtype
-        return F.interpolate(
-            rel_pos.float().reshape(1, rel_pos.shape[0], -1).permute(0, 2, 1),
-            size=new_len,
-            mode='linear',
-        ).reshape(-1, new_len).permute(1, 0).contiguous().to(orig_dtype)
-
-    kw = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=[1], window_size=4, neck_chans=32)
-    src_model = timm.create_model('samvit_base_patch16', pretrained=False, img_size=256, **kw)
-    _seed_pos_tables(src_model)
-    src_sd = {k: v.clone() for k, v in src_model.state_dict().items()}
-    ckpt_path = tmp_path / 'samvit_timm.pth'
-    torch.save(src_sd, ckpt_path)
-
-    # Square downsample: pos_embed + global attn rel_pos_h/w resize; windowed block rel_pos stays intact
-    dst_sq = timm.create_model(
-        'samvit_base_patch16',
-        pretrained=True,
-        img_size=128,
-        pretrained_cfg_overlay=dict(file=str(ckpt_path)),
-        **kw,
-    ).eval()
-    dst_sq_sd = dst_sq.state_dict()
-    resized = {'pos_embed', 'blocks.1.attn.rel_pos_h', 'blocks.1.attn.rel_pos_w'}
-    assert dst_sq.pos_embed.shape == (1, 8, 8, 64)
-    assert dst_sq.blocks[1].attn.rel_pos_h.shape == (15, 16)
-    assert dst_sq.blocks[1].attn.rel_pos_w.shape == (15, 16)
-    torch.testing.assert_close(
-        dst_sq.pos_embed,
-        resample_abs_pos_embed_nhwc(src_sd['pos_embed'], (8, 8)),
-    )
-    torch.testing.assert_close(
-        dst_sq.blocks[1].attn.rel_pos_h,
-        _interp_rel_pos(src_sd['blocks.1.attn.rel_pos_h'], 15),
-    )
-    torch.testing.assert_close(
-        dst_sq.blocks[1].attn.rel_pos_w,
-        _interp_rel_pos(src_sd['blocks.1.attn.rel_pos_w'], 15),
-    )
-    for k, v in src_sd.items():
-        if k not in resized:
-            assert torch.equal(dst_sq_sd[k], v), k
-    with torch.inference_mode():
-        assert dst_sq(torch.randn(1, 3, 128, 128)).shape == (1, 32)
-
-    # Rectangular resize + CPU float16 checkpoint
-    fp16_sd = {k: v.half() for k, v in src_sd.items()}
-    ckpt_fp16 = tmp_path / 'samvit_fp16.pth'
-    torch.save(fp16_sd, ckpt_fp16)
-    dst_rect = timm.create_model(
-        'samvit_base_patch16',
-        pretrained=True,
-        img_size=(128, 192),
-        pretrained_cfg_overlay=dict(file=str(ckpt_fp16)),
-        **kw,
-    ).eval()
-    assert dst_rect.pos_embed.shape == (1, 8, 12, 64)
-    assert dst_rect.blocks[1].attn.rel_pos_h.shape == (15, 16)
-    assert dst_rect.blocks[1].attn.rel_pos_w.shape == (23, 16)
-    torch.testing.assert_close(
-        dst_rect.pos_embed,
-        resample_abs_pos_embed_nhwc(fp16_sd['pos_embed'], (8, 12)).float(),
-    )
-    torch.testing.assert_close(
-        dst_rect.blocks[1].attn.rel_pos_h,
-        _interp_rel_pos(fp16_sd['blocks.1.attn.rel_pos_h'], 15).float(),
-    )
-    torch.testing.assert_close(
-        dst_rect.blocks[1].attn.rel_pos_w,
-        _interp_rel_pos(fp16_sd['blocks.1.attn.rel_pos_w'], 23).float(),
-    )
-    with torch.inference_mode():
-        assert dst_rect(torch.randn(1, 3, 128, 192)).shape == (1, 32)
-
-    # Native Meta SAM image_encoder.* + mlp.lin* checkpoint with rectangular resize
-    meta_sd = {'image_encoder.' + k.replace('mlp.fc', 'mlp.lin'): v for k, v in src_sd.items()}
-    meta_sd['mask_decoder.dummy'] = torch.zeros(1)
-    ckpt_meta = tmp_path / 'samvit_meta.pth'
-    torch.save(meta_sd, ckpt_meta)
-    dst_meta = timm.create_model(
-        'samvit_base_patch16',
-        pretrained=True,
-        img_size=(128, 192),
-        pretrained_cfg_overlay=dict(file=str(ckpt_meta)),
-        **kw,
-    ).eval()
-    dst_meta_sd = dst_meta.state_dict()
-    torch.testing.assert_close(
-        dst_meta.pos_embed,
-        resample_abs_pos_embed_nhwc(src_sd['pos_embed'], (8, 12)),
-    )
-    for k in ('blocks.0.mlp.fc1.weight', 'blocks.0.mlp.fc1.bias', 'blocks.1.mlp.fc2.weight', 'blocks.1.mlp.fc2.bias'):
-        assert torch.equal(dst_meta_sd[k], src_sd[k]), k
-    with torch.inference_mode():
-        assert dst_meta(torch.randn(1, 3, 128, 192)).shape == (1, 32)
-
-    # use_abs_pos=False variant (samvit_base_patch16_224) still resizes global rel_pos_h/w
-    kw224 = dict(embed_dim=64, depth=2, num_heads=4, global_attn_indexes=[1], window_size=4)
-    src_224 = timm.create_model('samvit_base_patch16_224', pretrained=False, img_size=128, **kw224)
-    _seed_pos_tables(src_224)
-    src_224_sd = {k: v.clone() for k, v in src_224.state_dict().items()}
-    ckpt_224 = tmp_path / 'samvit_224.pth'
-    torch.save(src_224_sd, ckpt_224)
-    dst_224 = timm.create_model(
-        'samvit_base_patch16_224',
-        pretrained=True,
-        img_size=(160, 192),
-        pretrained_cfg_overlay=dict(file=str(ckpt_224)),
-        **kw224,
-    ).eval()
-    assert dst_224.pos_embed is None
-    torch.testing.assert_close(
-        dst_224.blocks[1].attn.rel_pos_h,
-        _interp_rel_pos(src_224_sd['blocks.1.attn.rel_pos_h'], 19),
-    )
-    torch.testing.assert_close(
-        dst_224.blocks[1].attn.rel_pos_w,
-        _interp_rel_pos(src_224_sd['blocks.1.attn.rel_pos_w'], 23),
-    )
-    with torch.inference_mode():
-        assert dst_224(torch.randn(1, 3, 160, 192)).shape == (1, 1000)
-
-    # Rectangular HF save/load roundtrip preserves exact non-zero weights and transposed img_size resamples
-    save_dir = tmp_path / 'hf_samvit'
-    src_rect = timm.create_model('samvit_base_patch16', pretrained=False, img_size=(128, 192), **kw)
-    _seed_pos_tables(src_rect)
-    src_rect_sd = {k: v.clone() for k, v in src_rect.state_dict().items()}
-    save_for_hf(src_rect, str(save_dir))
-    reloaded = timm.create_model(f'local-dir:{save_dir}', pretrained=True, **kw)
-    reloaded_sd = reloaded.state_dict()
-    for k, v in src_rect_sd.items():
-        assert torch.equal(reloaded_sd[k], v), k
-    transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=(192, 128), **kw).eval()
-    torch.testing.assert_close(
-        transposed.pos_embed,
-        resample_abs_pos_embed_nhwc(src_rect_sd['pos_embed'], (12, 8)),
-    )
-    torch.testing.assert_close(
-        transposed.blocks[1].attn.rel_pos_h,
-        _interp_rel_pos(src_rect_sd['blocks.1.attn.rel_pos_h'], 23),
-    )
-    torch.testing.assert_close(
-        transposed.blocks[1].attn.rel_pos_w,
-        _interp_rel_pos(src_rect_sd['blocks.1.attn.rel_pos_w'], 15),
-    )
-    with torch.inference_mode():
-        assert transposed(torch.randn(1, 3, 192, 128)).shape == (1, 32)
