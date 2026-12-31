@@ -405,6 +405,68 @@ def test_naflexvit_factory_remaps_classic_vit_checkpoint(tmp_path):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize('src_size, dst_size, kwargs', [
+    ((8, 8), (12, 12), dict()),  # new resolution
+    ((16, 8), (16, 8), dict()),  # non-square
+    ((8, 4), (8, 4), dict()),  # 4 x 2 patches + class token is also a 3 x 3 square
+    ((8, 8), (12, 8), dict(reg_tokens=4)),  # pos_embed covers class and register tokens
+    ((16, 8), (12, 12), dict(reg_tokens=4, no_embed_class=True)),
+])
+def test_naflexvit_resizes_classic_vit_pos_embed(tmp_path, src_size, dst_size, kwargs):
+    import timm
+    from timm.models._hub import save_for_hf
+    from timm.models.naflexvit import NaFlexVit
+
+    src_model = timm.create_model(
+        'vit_tiny_patch16_224',
+        img_size=src_size,
+        patch_size=2,
+        embed_dim=4,
+        depth=1,
+        num_heads=1,
+        num_classes=3,
+        **kwargs,
+    )
+    with torch.no_grad():
+        for param in src_model.parameters():
+            param.normal_()
+    save_for_hf(src_model, str(tmp_path / 'classic'))
+
+    classic, naflex = [
+        timm.create_model(
+            f'local-dir:{tmp_path / "classic"}', pretrained=True, img_size=dst_size, use_naflex=use_naflex).eval()
+        for use_naflex in (False, True)
+    ]
+    assert isinstance(naflex, NaFlexVit)
+    x = torch.randn(2, 3, *dst_size)
+    with torch.inference_mode():
+        torch.testing.assert_close(naflex(x), classic(x), rtol=1e-4, atol=1e-4)
+
+    # converted weights stay loadable at other resolutions
+    save_for_hf(naflex, str(tmp_path / 'naflex'))
+    restored = timm.create_model(f'local-dir:{tmp_path / "naflex"}', pretrained=True, img_size=(20, 12))
+    assert restored(torch.randn(1, 3, 20, 12)).shape == (1, 3)
+
+
+@pytest.mark.parametrize('pos_embed', ['factorized', 'none'])
+def test_naflexvit_loads_learned_pos_embed_checkpoint_without_pos_embed(tmp_path, pos_embed):
+    import timm
+    from timm.models._hub import save_for_hf
+
+    model_kwargs = dict(img_size=(8, 8), patch_size=2, embed_dim=4, depth=1, num_heads=1, num_classes=3)
+    src_model = timm.create_model('vit_tiny_patch16_224', **model_kwargs)
+    save_for_hf(src_model, str(tmp_path / 'classic'))
+
+    model = timm.create_model(
+        f'local-dir:{tmp_path / "classic"}',
+        pretrained=True,
+        pretrained_strict=False,
+        use_naflex=True,
+        pos_embed=pos_embed,
+    )
+    torch.testing.assert_close(model.blocks[0].attn.qkv.weight, src_model.blocks[0].attn.qkv.weight)
+
+
 @pytest.mark.parametrize('patchify_channels_last', [True, False])
 def test_naflexvit_classic_vit_checkpoint_grayscale_both_layouts(tmp_path, patchify_channels_last):
     import timm
