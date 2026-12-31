@@ -445,6 +445,8 @@ group.add_argument('--model-ema-warmup', action='store_true',
 group = parser.add_argument_group('Miscellaneous parameters')
 group.add_argument('--seed', type=int, default=42, metavar='S',
                    help='random seed (default: 42)')
+group.add_argument('--sampler-seed', type=int, default=None, metavar='S',
+                   help='training sampler seed shared across ranks (defaults to --seed, use 0 for previous DDP order)')
 group.add_argument('--worker-seeding', type=str, default='all',
                    help='worker seed mode (default: all)')
 group.add_argument('--log-interval', type=int, default=50, metavar='N',
@@ -914,6 +916,7 @@ def main():
     multi_label = args.task == 'multilabel'
     target_transform = MultiLabelTarget(args.num_classes, dense=args.target_format == 'multihot') \
         if multi_label else None
+    sampler_seed = args.seed if args.sampler_seed is None else args.sampler_seed
     dataset_train = create_dataset(
         args.dataset,
         root=args.data_dir,
@@ -922,7 +925,7 @@ def main():
         class_map=args.class_map,
         download=args.dataset_download,
         batch_size=args.batch_size,
-        seed=args.seed,
+        seed=sampler_seed,
         repeats=args.epoch_repeats,
         input_img_mode=input_img_mode,
         input_key=args.input_key,
@@ -1055,7 +1058,7 @@ def main():
             channels=data_config['input_size'][0],
             train_seq_lens=args.naflex_train_seq_lens,
             mixup_fn=naflex_mixup_fn,
-            seed=args.seed,
+            seed=sampler_seed,
             rank=args.rank,
             world_size=args.world_size,
             patchify_channels_last=not args.naflex_patchify_channels_first,
@@ -1084,13 +1087,14 @@ def main():
             input_size_choices=args.train_img_sizes,
             batch_size_choices=args.train_batch_sizes,
             batch_choice_weights=args.train_size_probs,
-            batch_choice_seed=args.seed,
+            batch_choice_seed=sampler_seed,
             batch_choice_schedule=args.train_size_schedule,
             batch_schedule_epochs=args.epochs if args.train_size_schedule == 'progressive' else None,
             batch_schedule_spread=args.train_size_schedule_spread,
             batch_schedule_random_mix=args.train_size_random_mix,
             num_batches=args.train_batches_per_epoch,
             collate_fn=collate_fn,
+            sampler_seed=sampler_seed,
             use_multi_epochs_loader=args.use_multi_epochs_loader,
             **common_loader_kwargs,
             **train_loader_kwargs,

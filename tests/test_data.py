@@ -272,6 +272,25 @@ def test_create_loader_disables_persistent_workers_without_workers():
     assert not loader.persistent_workers
 
 
+def test_training_loader_resumes_sample_order():
+    dataset = torch.utils.data.TensorDataset(torch.arange(32))
+
+    def create_train_loader():
+        return create_loader(
+            dataset, input_size=(3, 8, 8), batch_size=4, is_training=True,
+            sampler_seed=17, num_workers=0, use_prefetcher=False,
+        )
+
+    loader = create_train_loader()
+    for epoch in range(3):
+        loader.sampler.set_epoch(epoch)
+        order = torch.cat([x for x, in loader])
+    resumed = create_train_loader()
+    resumed.sampler.set_epoch(2)
+    assert torch.equal(order, torch.cat([x for x, in resumed]))
+    assert torch.equal(order, torch.randperm(len(dataset), generator=torch.Generator().manual_seed(17 + 2)))
+
+
 def test_multi_epochs_loader_follows_sampler_epoch():
     dataset = torch.utils.data.TensorDataset(torch.arange(32))
     sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=1, rank=0, shuffle=True)
