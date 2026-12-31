@@ -338,7 +338,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_q is not None:
             q, q_tok = reshape_pre_pool(q, feat_size, self.has_cls_token)
             q = self.pool_q(q)
-            q, q_size = reshape_post_pool(q, self.num_heads, q_tok)
+            q, q_size = reshape_post_pool(q, fold_dim, q_tok)
         else:
             q_size = feat_size
         if self.norm_q is not None:
@@ -347,7 +347,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_k is not None:
             k, k_tok = reshape_pre_pool(k, feat_size, self.has_cls_token)
             k = self.pool_k(k)
-            k, k_size = reshape_post_pool(k, self.num_heads, k_tok)
+            k, k_size = reshape_post_pool(k, fold_dim, k_tok)
         else:
             k_size = feat_size
         if self.norm_k is not None:
@@ -356,7 +356,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_v is not None:
             v, v_tok = reshape_pre_pool(v, feat_size, self.has_cls_token)
             v = self.pool_v(v)
-            v, v_size = reshape_post_pool(v, self.num_heads, v_tok)
+            v, v_size = reshape_post_pool(v, fold_dim, v_tok)
         else:
             v_size = feat_size
         if self.norm_v is not None:
@@ -368,7 +368,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
 
         k_N = k_size[0] * k_size[1] + int(self.has_cls_token)
         k = k.transpose(1, 2).reshape(B, k_N, -1)
-        k = self.k(k).reshape(B, k_N, self.num_heads, -1)
+        k = self.k(k).reshape(B, k_N, self.num_heads, -1).permute(0, 2, 3, 1)
 
         v_N = v_size[0] * v_size[1] + int(self.has_cls_token)
         v = v.transpose(1, 2).reshape(B, v_N, -1)
