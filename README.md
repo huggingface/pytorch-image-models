@@ -12,10 +12,25 @@
 
 ## What's New
 
-## Unreleased
+## December 31, 2026
 
-* Fix single-process training repeating the first epochs' sample order on resume. Both training scripts now use
-  `--seed` for shuffling. Use `--sampler-seed 0` to restore the previous DDP and repeated augmentation shuffle.
+* Add `AttentionFlex` and [attention backend selection](https://huggingface.co/docs/timm/model_api#attention-backends)
+  for ViT, EVA, NaFlexViT and the Qwen, DeepSeek and Gemma4 vision encoders. Switch between `eager` and `sdpa` with
+  `attn_backend` or `set_attn_backend()`. NaFlexViT also supports packed variable-length attention (`varlen`) and
+  FlexAttention block masks (`flex`) for mixed-resolution batches.
+* Add NVIDIA C-RADIOv5 [Base](https://huggingface.co/timm/naflexvit_base_patch16_radio_v5.c_radio) and
+  [Huge](https://huggingface.co/timm/naflexvit_huge_patch16_radio_v5.c_radio) backbones in NaFlexViT, plus
+  [Qwen4-35B-A3B vision weights](https://huggingface.co/timm/qwen3_vit_416m.qwen4_35b_a3b).
+* Omit `num_classes` from `model_args` in new timm exports to fix duplicate argument errors in Transformers.
+  Safetensors export now handles shared weights (e.g. CoaT).
+* Load pretrained weights at new resolutions across more models, including SAM ViT, MViTv2, Hiera,
+  EfficientFormer/V2, LeViT and GCViT.
+* Remove LeViT-style attention bias caches that could go stale or break `torch.compile`. For eager inference,
+  `reparameterize_model(model, materialize_attention_bias=True)` precomputes the biases at the final resolution.
+* Add layer-wise LR decay support for MetaFormer, PiT and CSATv2. Weight decay exclusions changed for several
+  models, so older optimizer checkpoints may have incompatible parameter groups.
+* Fix sample order when resuming single-process training. Both training scripts now shuffle with `--seed`.
+  Use `--sampler-seed 0` for the previous DDP and repeated augmentation order.
 
 ## December 8, 2026
 

@@ -39,7 +39,15 @@ Each run writes `last.pth.tar` (always the latest epoch, with model, optimizer, 
 * `--stop-epoch N` stops after `N` completed epochs without changing the schedule set by `--epochs`. The final epoch is always evaluated and checkpointed, so a run can be trained in segments.
 * `--save-epochs N [N ...]` keeps immutable `milestone-N.pth.tar` snapshots (N is a completed epoch count) outside the ranked history. They are hardlinked from `last.pth.tar` where the filesystem allows so they cost no extra space, and an evaluation is forced at those epochs.
 
-Together these make warmup-stable-decay (WSD) experiments easy to run by hand: train a stable trunk once, then branch independent cooldowns from its milestones with full optimizer state.
+Both training scripts use `--seed` and the epoch to shuffle training samples. Set `--sampler-seed` to
+control the shuffle independently. To continue a DDP or repeated augmentation run started with timm 1.0.32,
+pass `--sampler-seed 0` to preserve its sample order.
+
+If the optimizer parameter groups changed between versions, for example after a change to weight decay
+exclusions, the saved optimizer state may no longer load. Use the original timm version to preserve that
+state, or pass `--no-resume-opt` to resume with a fresh optimizer and AMP scaler.
+
+For warmup-stable-decay (WSD) experiments, train a stable trunk once, then branch independent cooldowns from its milestones with full optimizer state.
 
 ```bash
 # stable trunk through 30 completed epochs, keeping milestones at 18, 24 and 30. The 1 epoch decay is never reached.

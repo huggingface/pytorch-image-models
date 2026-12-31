@@ -123,6 +123,30 @@ model.set_input_size(img_size=(384, 384))
 model(torch.randn(1, 3, 384, 384))
 ```
 
+## Attention backends
+
+ViT, EVA, NaFlexViT and the Qwen, DeepSeek and Gemma4 vision encoders accept `attn_backend` at creation.
+Use `"eager"` to inspect attention maps with hooks, or `"sdpa"` for PyTorch scaled dot product attention.
+The default `"auto"` follows timm's fused attention setting. You can switch backends without reloading weights.
+
+```python
+import timm
+
+model = timm.create_model('vit_tiny_patch16_224', attn_backend='sdpa').eval()
+model.set_attn_backend('eager')
+```
+
+For mixed-resolution NaFlexViT batches, pass `patch_valid` along with the patches and coordinates to enable
+two additional options on supported GPUs.
+
+- `"varlen"` packs valid tokens before the transformer blocks and restores the padded layout afterwards.
+  It requires PyTorch 2.11 or later, CUDA float16 or bfloat16, and zero `drop_path_rate`.
+- `"flex"` uses a FlexAttention block mask to skip fully padded blocks while keeping the batch layout.
+  It requires PyTorch 2.6 or later and supports stochastic depth.
+
+Both options require zero attention dropout. They fall back to SDPA for ordinary image tensors, dense
+attention masks and CPU execution.
+
 ## Training hooks
 
 - **`set_grad_checkpointing(enable=True)`** enables activation (gradient) checkpointing, recomputing the forward
