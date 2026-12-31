@@ -19,7 +19,11 @@ Hacked together by / copyright Ross Wightman, 2021.
 """
 from typing import Any, Dict, Optional
 
+import torch
+import torch.nn.functional as F
+
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
+from timm.layers import resample_abs_pos_embed_nhwc
 from ._builder import build_model_with_cfg
 from ._registry import register_model, generate_default_cfgs
 from .byobnet import ByoBlockCfg, ByoModelCfg, ByobNet, interleave_blocks
@@ -267,6 +271,24 @@ model_cfgs = dict(
 )
 
 
+def checkpoint_filter_fn(
+        state_dict: Dict[str, torch.Tensor],
+        model: ByobNet,
+) -> Dict[str, torch.Tensor]:
+    """Resize Bottleneck and Lambda attention position embeddings for the target feature maps."""
+    state_dict = state_dict.copy()
+    for k, param in model.named_parameters():
+        if k not in state_dict or state_dict[k].shape == param.shape:
+            continue
+        v = state_dict[k]
+        if k.endswith(('.pos_embed.height_rel', '.pos_embed.width_rel')):
+            resized = F.interpolate(v.T[None].float(), size=param.shape[0], mode='linear', align_corners=False)
+            state_dict[k] = resized[0].T.to(v.dtype)
+        elif k.endswith('.self_attn.pos_emb'):
+            state_dict[k] = resample_abs_pos_embed_nhwc(v[None], param.shape[:2])[0]
+    return state_dict
+
+
 def _create_byoanet(variant: str, cfg_variant: Optional[str] = None, pretrained: bool = False, **kwargs) -> ByobNet:
     """Create a Bring-Your-Own-Attention network model.
 
@@ -282,6 +304,7 @@ def _create_byoanet(variant: str, cfg_variant: Optional[str] = None, pretrained:
     return build_model_with_cfg(
         ByobNet, variant, pretrained,
         model_cfg=model_cfgs[variant] if not cfg_variant else model_cfgs[cfg_variant],
+        pretrained_filter_fn=checkpoint_filter_fn,
         feature_cfg=dict(flatten_sequential=True),
         **kwargs,
     )
