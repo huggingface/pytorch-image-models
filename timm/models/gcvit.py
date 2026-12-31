@@ -22,7 +22,7 @@ Hacked together by / Copyright 2022, Ross Wightman
 """
 import math
 from functools import partial
-from typing import Callable, List, Optional, Tuple, Type, Union
+from typing import Callable, Dict, List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -48,6 +48,7 @@ from timm.layers import (
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
+from ._input import get_pretrained_input_size
 from ._manipulate import named_apply, checkpoint
 from ._registry import register_model, generate_default_cfgs
 
@@ -400,6 +401,20 @@ class GlobalContextVitStage(nn.Module):
         return x
 
 
+_WINDOW_RATIO = (32, 32, 16, 32)
+
+
+def _window_sizes(
+        img_size: Tuple[int, int],
+        num_stages: int,
+        window_ratio: Tuple[int, ...],
+        window_size: Optional[Union[int, Tuple[int, ...]]],
+) -> Tuple[Tuple[int, int], ...]:
+    if window_size is not None:
+        return tuple(to_2tuple(w) for w in to_ntuple(num_stages)(window_size))
+    return tuple((img_size[0] // r, img_size[1] // r) for r in to_ntuple(num_stages)(window_ratio))
+
+
 class GlobalContextVit(nn.Module):
     def __init__(
             self,
@@ -407,7 +422,7 @@ class GlobalContextVit(nn.Module):
             num_classes: int = 1000,
             global_pool: str = 'avg',
             img_size: Union[int, Tuple[int, int]] = 224,
-            window_ratio: Tuple[int, ...] = (32, 32, 16, 32),
+            window_ratio: Tuple[int, ...] = _WINDOW_RATIO,
             window_size: Optional[Union[int, Tuple[int, ...]]] = None,
             embed_dim: int = 64,
             depths: Tuple[int, ...] = (3, 4, 19, 5),
@@ -441,11 +456,7 @@ class GlobalContextVit(nn.Module):
         self.drop_rate = drop_rate
         num_stages = len(depths)
         self.num_features = int(embed_dim * 2 ** (num_stages - 1))
-        if window_size is not None:
-            window_size = to_ntuple(num_stages)(window_size)
-        else:
-            assert window_ratio is not None
-            window_size = tuple([(img_size[0] // r, img_size[1] // r) for r in to_ntuple(num_stages)(window_ratio)])
+        window_size = _window_sizes(img_size, num_stages, window_ratio, window_size)
 
         self.stem = Stem(
             in_chs=in_chans,
@@ -612,24 +623,27 @@ class GlobalContextVit(nn.Module):
         return x
 
 
-def checkpoint_filter_fn(state_dict, model):
-    """Resize the relative position bias tables when loading at a different img_size than the checkpoint.
-
-    The attention window size scales with img_size (window_ratio), so each window's bias table does too.
-    """
+def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: GlobalContextVit) -> Dict[str, torch.Tensor]:
     state_dict = state_dict.get('model', state_dict)
-    out_dict = {}
-    for k, v in state_dict.items():
-        if k.endswith('relative_position_bias_table'):
-            m = model.get_submodule(k.rsplit('.', 1)[0])
-            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
-                v = resize_rel_pos_bias_table(
-                    v,
-                    new_window_size=m.window_size,
-                    new_bias_shape=m.relative_position_bias_table.shape,
-                )
-        out_dict[k] = v
-    return out_dict
+    args = getattr(model, 'pretrained_model_args', {})
+    windows = _window_sizes(
+        get_pretrained_input_size(model), len(model.stages),
+        args.get('window_ratio', _WINDOW_RATIO), args.get('window_size'),
+    )
+    out = dict(state_dict)
+    for i, stage in enumerate(model.stages):
+        h, w = windows[i]
+        for j, block in enumerate(stage.blocks):
+            key = f'stages.{i}.blocks.{j}.attn.rel_pos.relative_position_bias_table'
+            if key not in out:
+                continue
+            if (2 * h - 1) * (2 * w - 1) != out[key].shape[0]:
+                return state_dict
+            m = block.attn.rel_pos
+            out[key] = resize_rel_pos_bias_table(
+                out[key], m.window_size, m.relative_position_bias_table.shape, old_window_size=(h, w),
+            )
+    return out
 
 
 def _create_gcvit(variant, pretrained=False, **kwargs):

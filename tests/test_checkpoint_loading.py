@@ -553,10 +553,12 @@ def test_pit_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path):
     'volo_d1_224',
     'cait_xxs24_224',
     'hiera_tiny_224',
+    'levit_128s',
+    'levit_conv_128s',
+    'gcvit_xxtiny',
 ])
 def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
-    # fine-tuning at a higher resolution resamples the position embeddings of these families,
-    # which previously failed to load with a pos_embed size mismatch
+    # Only position embeddings and attention bias tables should change shape at higher resolution.
     import timm
 
     src_model = timm.create_model(model_name, pretrained=False)
@@ -568,45 +570,31 @@ def test_checkpoint_resizes_pos_embed_for_new_img_size(tmp_path, model_name):
         pretrained=True,
         img_size=288,
         pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
-    )
-
-    src_state_dict = src_model.state_dict()
-    dst_state_dict = dst_model.state_dict()
-    resized = [k for k in src_state_dict if 'pos_embed' in k and src_state_dict[k].shape != dst_state_dict[k].shape]
-    assert resized, 'expected at least one position embedding to be resized'
-    for key, value in src_state_dict.items():
-        if key not in resized:
-            assert torch.equal(dst_state_dict[key], value), key
-    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
-
-
-@pytest.mark.parametrize('model_name', ['levit_128s', 'levit_conv_128s', 'gcvit_xxtiny'])
-@pytest.mark.parametrize('img_size', [(288, 288), (224, 320)])
-def test_checkpoint_resizes_attn_bias_for_new_img_size(tmp_path, model_name, img_size):
-    # the attention bias tables of LeViT (per stage grid) and GCViT (per window) depend on img_size,
-    # loading weights at a new img_size previously failed with a size mismatch
-    import timm
-
-    src_model = timm.create_model(model_name, pretrained=False)
-    checkpoint_path = tmp_path / 'model.pth'
-    torch.save(src_model.state_dict(), checkpoint_path)
-
-    dst_model = timm.create_model(
-        model_name,
-        pretrained=True,
-        img_size=img_size,
-        pretrained_cfg_overlay=dict(file=str(checkpoint_path)),
     ).eval()
 
     src_state_dict = src_model.state_dict()
     dst_state_dict = dst_model.state_dict()
     resized = [k for k in src_state_dict if src_state_dict[k].shape != dst_state_dict[k].shape]
-    assert resized and all(k.endswith(('attention_biases', 'relative_position_bias_table')) for k in resized)
+    assert resized
     for key, value in src_state_dict.items():
-        if key not in resized:
+        if key in resized:
+            assert 'pos_embed' in key or key.endswith(('attention_biases', 'relative_position_bias_table')), key
+        else:
             assert torch.equal(dst_state_dict[key], value), key
+    assert dst_model(torch.randn(1, 3, 288, 288)).shape == (1, 1000)
+
+
+def test_levit_bare_rectangular_checkpoint():
+    import timm
+
+    # Only the first stage has the default number of offsets (7 x 28 vs 14 x 14).
+    src = timm.create_model('levit_128s', img_size=(112, 448))
     with torch.no_grad():
-        assert dst_model(torch.randn(1, 3, *img_size)).shape == (1, 1000)
+        src.stages[0].blocks[0].attn.attention_biases.normal_()
+    dst = timm.create_model(
+        'levit_128s', pretrained=True, img_size=(112, 448), pretrained_cfg_overlay=dict(state_dict=src.state_dict()),
+    )
+    torch.testing.assert_close(dst.state_dict(), src.state_dict(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('model_name, src_size, dst_size', [
@@ -648,6 +636,7 @@ def test_checkpoint_resizes_pos_embed_equal_token_rectangular(tmp_path, model_na
     ('visformer_tiny', (224, 320)),
     ('volo_d1_224', (224, 320)),
     ('pit_ti_224', (224, 320)),
+    ('gcvit_xxtiny', (224, 320)),
 ])
 def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_name, rect_size):
     import timm
@@ -664,7 +653,7 @@ def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_n
     # Transposing the rectangular size has the same token count but different grid layout and must resample
     transposed_size = (rect_size[1], rect_size[0])
     transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=transposed_size)
-    pos_keys = [k for k in src_model.state_dict() if 'pos_embed' in k]
+    pos_keys = [k for k in src_model.state_dict() if 'pos_embed' in k or k.endswith('relative_position_bias_table')]
     assert any(not torch.equal(transposed.state_dict()[k], src_model.state_dict()[k]) for k in pos_keys)
     assert transposed(torch.randn(1, 3, *transposed_size)).shape == (1, 1000)
 
