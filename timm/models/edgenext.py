@@ -10,7 +10,7 @@ Modifications and additions for timm by / Copyright 2022, Ross Wightman
 """
 import math
 from functools import partial
-from typing import List, Optional, Tuple, Type, Union
+from typing import List, Optional, Set, Tuple, Type, Union
 
 import torch
 import torch.nn.functional as F
@@ -461,12 +461,8 @@ class EdgeNeXt(nn.Module):
         named_apply(partial(_init_weights, head_init_scale=head_init_scale), self)
 
     @torch.jit.ignore
-    def no_weight_decay(self):
-        nwd = set()
-        for name, module in self.named_modules():
-            if module is not self and hasattr(module, 'no_weight_decay'):
-                nwd.update(f'{name}.{p}' for p in module.no_weight_decay())
-        return nwd
+    def no_weight_decay(self) -> Set[str]:
+        return {name for name, _ in self.named_parameters() if name.endswith('.temperature')}
 
     @torch.jit.ignore
     def group_matcher(self, coarse=False):
