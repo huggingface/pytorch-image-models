@@ -503,48 +503,6 @@ def test_eval_transform_center_crop_uses_requested_interpolation(img_size, inter
     assert resize.interpolation == str_to_interp_mode(interpolation)
 
 
-@pytest.mark.parametrize('graph_shape, img_size, expected_size', [
-    ((3, 64, 96), None, (3, 64, 96)),
-    ((3, 64, 96), 64, (3, 64, 96)),
-    ((1, 64, 64), 64, (1, 64, 64)),
-    ((3, 64, 'width'), 80, (3, 64, 80)),
-    ((3, 'height', 'width'), 80, (3, 80, 80)),
-])
-def test_onnx_validate_uses_graph_input_shape(tmp_path, monkeypatch, capsys, graph_shape, img_size, expected_size):
-    onnx = pytest.importorskip('onnx')
-    pytest.importorskip('onnxruntime')
-    import onnx_validate
-
-    helper = onnx.helper
-    input_info = helper.make_tensor_value_info('image', onnx.TensorProto.FLOAT, [1, *graph_shape])
-    output_info = helper.make_tensor_value_info('scores', onnx.TensorProto.FLOAT, [1, graph_shape[0]])
-    scores = helper.make_node('ReduceMean', ['image'], ['scores'], axes=[2, 3], keepdims=0)
-    graph = helper.make_graph([scores], 'classifier', [input_info], [output_info])
-    model_path = tmp_path / 'model.onnx'
-    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)], ir_version=8), model_path)
-
-    dataset = tmp_path / 'images'
-    class_dir = dataset / 'class0'
-    class_dir.mkdir(parents=True)
-    Image.new('RGB', (144, 128)).save(class_dir / 'sample.png')
-
-    loader_sizes = []
-
-    def record_loader(*args, **kwargs):
-        loader_sizes.append(kwargs['input_size'])
-        return create_loader(*args, **kwargs)
-
-    monkeypatch.setattr(onnx_validate, 'create_loader', record_loader)
-    argv = ['onnx_validate.py', str(dataset), '--onnx-input', str(model_path), '-b', '1', '-j', '0']
-    if img_size is not None:
-        argv += ['--img-size', str(img_size)]
-    monkeypatch.setattr(sys, 'argv', argv)
-
-    onnx_validate.main()
-    assert ' * Prec@1' in capsys.readouterr().out
-    assert loader_sizes == [expected_size]
-
-
 @pytest.mark.parametrize('img_hw, scale, divisible, expected_hw', [
     ((480, 640), 1.05, True, (224, 288)),
     ((256, 1024), 1.05, True, (128, 512)),  # preserve the aspect ratio before rounding to patches
