@@ -77,6 +77,11 @@ settings against the current model. The existing `resolve_data_config` and
 
 ## Exported Construction Arguments
 
+In exported `config.json` files, `num_classes` lives at the top level. Transformers passes it separately
+when creating the model. If an older export raises a duplicate `num_classes` error, remove only the
+`num_classes` entry inside `model_args` and keep the top-level value. Leave `global_pool` in `model_args`
+when present, since the top-level pooling field is informational.
+
 The factory records construction arguments such as activation, normalization, and
 embedding dimensions. Export excludes device/dtype placement and captured training
 regularization: `drop_rate`, `drop_path_rate`, `drop_block_rate`, and `*_drop_rate`.
