@@ -571,7 +571,6 @@ def test_param_groups_layer_decay_trunk_layer(model_name, param_name, expected_n
 def test_param_groups_layer_decay_metaformer_head():
     from timm.models import create_model
 
-    # the whole MLP head (norm, fc1, fc2) is newly initialized when fine-tuning, it must get the full lr
     model = create_model('caformer_s18', num_classes=3)
     param_groups = param_groups_layer_decay(model, layer_decay=0.75)
     lr_scale = {id(p): g['lr_scale'] for g in param_groups for p in g['params']}
