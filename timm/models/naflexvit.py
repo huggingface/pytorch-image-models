@@ -42,6 +42,10 @@ from timm.layers import (
     LayerNorm,
     PatchDropoutWithIndices,
     PatchEmbedInterpolator,
+    RotaryEmbeddingCat,
+    RotaryEmbeddingDinoV3,
+    RotaryEmbeddingMixed,
+    RotaryEmbeddingMRope,
     _assert,
     to_2tuple,
     get_act_layer,
@@ -1062,6 +1066,20 @@ class NaFlexEmbeds(nn.Module):
 
 
 @register_notrace_function
+def get_naflex_rope(
+        rope: nn.Module,
+        num_prefix_tokens: int,
+        x: torch.Tensor,
+        grid_size: Optional[Tuple[int, int]],
+        patch_coord: Optional[torch.Tensor],
+) -> Union[torch.Tensor, NaFlexRopeIterator]:
+    """Keep image vs NaFlex dispatch at runtime as FX represents optional inputs with proxies."""
+    if patch_coord is None:
+        return rope.get_embed(shape=grid_size)
+    return NaFlexVit._generate_rope_naflex(rope, num_prefix_tokens, x, patch_coord)
+
+
+@register_notrace_function
 def create_attention_mask(
         patch_valid: torch.Tensor,
         num_prefix_tokens: int = 0,
@@ -1331,9 +1349,6 @@ class NaFlexVit(nn.Module):
         self.rope: Optional[nn.Module] = None
         self.rope_is_mixed = False
         if cfg.rope_type and cfg.rope_type != 'none':
-            from timm.layers.pos_embed_sincos import (
-                RotaryEmbeddingCat, RotaryEmbeddingDinoV3, RotaryEmbeddingMixed, RotaryEmbeddingMRope,
-            )
             rope_aug_kwargs = dict(
                 shift_coords=cfg.rope_shift_coords,
                 jitter_coords=cfg.rope_jitter_coords,
@@ -1590,23 +1605,26 @@ class NaFlexVit(nn.Module):
         """
         return self.head
 
+    @staticmethod
     @disable_compiler
     def _generate_rope_naflex(
-            self,
+            rope: nn.Module,
+            num_prefix_tokens: int,
             x: torch.Tensor,
             patch_coord: torch.Tensor,
-    ) -> Union[torch.Tensor, List[torch.Tensor], Any]:
+    ) -> Union[torch.Tensor, NaFlexRopeIterator]:
         """Generate ROPE position embeddings for NaFlex batch with variable grid sizes.
 
         Args:
+            rope: Rotary embedding module.
+            num_prefix_tokens: Number of prefix tokens excluded from rotation.
             x: Input tensor [B, N, C]
             patch_coord: Patch coordinates [B, N, 2] with (y, x) values
 
         Returns:
             ROPE embeddings:
             - Axial mode: Tensor of shape [B, 1, N, dim*2]
-            - Mixed mode: List of tensors, each of shape [B, num_heads, N, dim], one per depth layer
-            - Mixed mode with iterator: Iterator yielding tensors per depth
+            - Mixed mode: Iterator yielding tensors per depth
         """
         # Calculate grid sizes for each sample
         naflex_grid_sizes = calculate_naflex_grid_sizes(patch_coord)
@@ -1621,12 +1639,12 @@ class NaFlexVit(nn.Module):
             size_to_indices[grid_size].append(bi)
 
         B, N, C = x.shape
-        seq_len = N - self.num_prefix_tokens
+        seq_len = N - num_prefix_tokens
 
-        if self.rope_is_mixed:
+        if isinstance(rope, RotaryEmbeddingMixed):
             # Use an iterator for Mixed mode, returns [batch_size, depth, num_heads, seq_len, dim]
             return NaFlexRopeIterator(
-                self.rope,
+                rope,
                 size_to_indices,
                 unique_sizes,
                 B,
@@ -1636,11 +1654,11 @@ class NaFlexVit(nn.Module):
             )
 
         # Axial mode: [batch_size, seq_len, dim*2]
-        rope_embeds = torch.zeros(B, seq_len, self.rope.dim * 2, dtype=x.dtype, device=x.device)
+        rope_embeds = torch.zeros(B, seq_len, rope.dim * 2, dtype=x.dtype, device=x.device)
 
-        if hasattr(self.rope, 'get_batch_embeds'):
+        if hasattr(rope, 'get_batch_embeds'):
             # Batch mode - generate unique embeds from one grid and then assign
-            unique_embeds = self.rope.get_batch_embeds(unique_sizes, dtype=x.dtype)
+            unique_embeds = rope.get_batch_embeds(unique_sizes, dtype=x.dtype)
             for grid_size, embed, batch_indices in zip(unique_sizes, unique_embeds, size_to_indices.values()):
                 h, w = grid_size
                 actual_len = h * w
@@ -1650,7 +1668,7 @@ class NaFlexVit(nn.Module):
         else:
             # Generate each unique size separately and assign
             for grid_size, bi in size_to_indices.items():
-                rope_embed = self.rope.get_embed(shape=grid_size, dtype=x.dtype)
+                rope_embed = rope.get_embed(shape=grid_size, dtype=x.dtype)
                 h, w = grid_size
                 actual_len = h * w
                 rope_embeds[bi, :actual_len] = rope_embed[:actual_len]
@@ -1702,14 +1720,7 @@ class NaFlexVit(nn.Module):
         # Generate ROPE embeddings at model level
         rope_embeds = None
         if self.rope is not None:
-            if patch_coord is not None:
-                # NaFlex mode - variable grid sizes
-                rope_embeds = self._generate_rope_naflex(x, patch_coord)
-            elif grid_size is not None:
-                # Standard mode - fixed grid size
-                rope_embeds = self.rope.get_embed(shape=grid_size)
-            else:
-                assert False, 'Expected one of patch_coord or grid_size to be valid'
+            rope_embeds = get_naflex_rope(self.rope, self.num_prefix_tokens, x, grid_size, patch_coord)
 
         # Apply patch dropout with coordinated updates
         keep_indices: Optional[torch.Tensor] = None
