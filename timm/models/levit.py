@@ -23,18 +23,23 @@ Modifications and additions for timm hacked together by / Copyright 2021, Ross W
 # Modified from
 # https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/vision_transformer.py
 # Copyright 2020 Ross Wightman, Apache-2.0 License
+import math
 from collections import OrderedDict
 from functools import partial
-from typing import List, Optional, Tuple, Type, Union
+from typing import Dict, List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
 
 from timm.data import IMAGENET_DEFAULT_STD, IMAGENET_DEFAULT_MEAN
-from timm.layers import to_ntuple, to_2tuple, get_act_layer, DropPath, trunc_normal_, ndgrid, get_device_dtype
+from timm.layers import (
+    to_ntuple, to_2tuple, get_act_layer, DropPath, trunc_normal_, ndgrid, get_device_dtype,
+    resize_rel_pos_bias_table_levit,
+)
 from timm.layers.pos_embed_rel import LevitAttentionBias
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import get_pretrained_input_size
 from ._manipulate import checkpoint, checkpoint_seq
 from ._registry import generate_default_cfgs, register_model
 
@@ -896,24 +901,31 @@ class LevitDistilled(Levit):
             return (x + x_dist) / 2
 
 
-def checkpoint_filter_fn(state_dict, model):
-    if 'model' in state_dict:
-        state_dict = state_dict['model']
-
-    # filter out attn biases, should not have been persistent
-    state_dict = {k: v for k, v in state_dict.items() if 'attention_bias_idxs' not in k}
-
-    # NOTE: old weight conversion code, disabled
-    # D = model.state_dict()
-    # out_dict = {}
-    # for ka, kb, va, vb in zip(D.keys(), state_dict.keys(), D.values(), state_dict.values()):
-    #     if va.ndim == 4 and vb.ndim == 2:
-    #         vb = vb[:, :, None, None]
-    #     if va.shape != vb.shape:
-    #         # head or first-conv shapes may change for fine-tune
-    #         assert 'head' in ka or 'stem.conv1.linear' in ka
-    #     out_dict[ka] = vb
-
+def checkpoint_filter_fn(state_dict: Dict[str, torch.Tensor], model: Levit) -> Dict[str, torch.Tensor]:
+    # Older checkpoints persisted the derived indices.
+    state_dict = {k: v for k, v in state_dict.get('model', state_dict).items() if 'attention_bias_idxs' not in k}
+    stride = model.feature_info[0]['reduction']
+    grid = tuple(s // stride for s in get_pretrained_input_size(model))
+    resized = {}
+    for name, m in model.named_modules():
+        if not isinstance(m, LevitAttentionBias):
+            continue
+        old_grid = grid
+        if isinstance(m, AttentionDownsample):
+            # The downsampling attention still indexes offsets on its input grid.
+            grid = tuple((s - 1) // m.stride + 1 for s in grid)
+        key = f'{name}.attention_biases'
+        bias = state_dict.get(key)
+        if bias is None:
+            continue
+        # A bare checkpoint can match the default grid area in only some stages. Never resize a subset.
+        if math.prod(old_grid) != bias.shape[1]:
+            return state_dict
+        if old_grid != m.resolution:
+            resized[key] = resize_rel_pos_bias_table_levit(
+                bias.T, m.attention_biases.T.shape, old_grid_size=old_grid, new_grid_size=m.resolution,
+            ).T.contiguous()
+    state_dict.update(resized)
     return state_dict
 
 
