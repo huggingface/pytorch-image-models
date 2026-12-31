@@ -356,6 +356,8 @@ group.add_argument('--model-ema-warmup', action='store_true',
 group = parser.add_argument_group('Miscellaneous parameters')
 group.add_argument('--seed', type=int, default=42, metavar='S',
                    help='random seed (default: 42)')
+group.add_argument('--sampler-seed', type=int, default=None, metavar='S',
+                   help='training sampler seed shared across ranks (defaults to --seed, use 0 for previous DDP order)')
 group.add_argument('--worker-seeding', type=str, default='all',
                    help='worker seed mode (default: all)')
 group.add_argument('--log-interval', type=int, default=50, metavar='N',
@@ -652,6 +654,7 @@ def main():
     else:
         input_img_mode = args.input_img_mode
 
+    sampler_seed = args.seed if args.sampler_seed is None else args.sampler_seed
     dataset_train = create_dataset(
         args.dataset,
         root=args.data_dir,
@@ -660,7 +663,7 @@ def main():
         class_map=args.class_map,
         download=args.dataset_download,
         batch_size=args.batch_size,
-        seed=args.seed,
+        seed=sampler_seed,
         repeats=args.epoch_repeats,
         input_img_mode=input_img_mode,
         input_key=args.input_key,
@@ -785,7 +788,7 @@ def main():
             channels=data_config['input_size'][0],
             train_seq_lens=args.naflex_train_seq_lens,
             mixup_fn=naflex_mixup_fn,
-            seed=args.seed,
+            seed=sampler_seed,
             rank=args.rank,
             world_size=args.world_size,
             **patch_loader_kwargs,
@@ -811,6 +814,7 @@ def main():
             dataset_train,
             input_size=data_config['input_size'],
             collate_fn=collate_fn,
+            sampler_seed=sampler_seed,
             use_multi_epochs_loader=args.use_multi_epochs_loader,
             **common_loader_kwargs,
             **train_loader_kwargs,
@@ -961,7 +965,7 @@ def main():
             # loader dataset, not dataset_train, so the NaFlex loader's batching wrapper gets the epoch
             if hasattr(loader_train.dataset, 'set_epoch'):
                 loader_train.dataset.set_epoch(epoch)
-            elif args.distributed and hasattr(loader_train.sampler, 'set_epoch'):
+            if hasattr(loader_train.sampler, 'set_epoch'):
                 loader_train.sampler.set_epoch(epoch)
 
             train_metrics = train_one_epoch(

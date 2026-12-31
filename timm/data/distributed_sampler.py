@@ -68,6 +68,7 @@ class RepeatAugSampler(Sampler):
             num_repeats=3,
             selected_round=256,
             selected_ratio=0,
+            seed: int = 0,
     ):
         if num_replicas is None:
             if not dist.is_available():
@@ -82,6 +83,7 @@ class RepeatAugSampler(Sampler):
         self.rank = rank
         self.shuffle = shuffle
         self.num_repeats = num_repeats
+        self.seed = seed
         self.epoch = 0
         self.num_samples = int(math.ceil(len(self.dataset) * num_repeats / self.num_replicas))
         self.total_size = self.num_samples * self.num_replicas
@@ -99,7 +101,7 @@ class RepeatAugSampler(Sampler):
     def __iter__(self):
         # deterministically shuffle based on epoch
         g = torch.Generator()
-        g.manual_seed(self.epoch)
+        g.manual_seed(self.seed + self.epoch)
         if self.shuffle:
             indices = torch.randperm(len(self.dataset), generator=g)
         else:

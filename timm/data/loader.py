@@ -220,6 +220,19 @@ def _worker_init(worker_id, worker_seeding='all'):
             np.random.seed(worker_info.seed % (2 ** 32 - 1))
 
 
+class _EpochRandomSampler(torch.utils.data.RandomSampler):
+    """Shuffle from the epoch seed even when training starts from a checkpoint."""
+
+    def __init__(self, dataset: torch.utils.data.Dataset, seed: int) -> None:
+        super().__init__(dataset, generator=torch.Generator())
+        self.seed = seed
+        self.set_epoch(0)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+        self.generator.manual_seed(self.seed + epoch)
+
+
 def create_loader(
         dataset: Union[ImageDataset, IterableImageDataset],
         input_size: Union[int, Tuple[int, int], Tuple[int, int, int]],
@@ -269,6 +282,7 @@ def create_loader(
         batch_schedule_spread: float = 0.65,
         batch_schedule_random_mix: float = 0.1,
         num_batches: Optional[int] = None,
+        sampler_seed: Optional[int] = None,
 ):
     """
 
@@ -324,6 +338,8 @@ def create_loader(
             progressive schedule.
         num_batches: Fixed number of loader batches per epoch. Inferred from the schedule-average batch size
             for progressive schedules when not specified.
+        sampler_seed: Base seed for training sample order, shared across ranks. Call the sampler's
+            ``set_epoch()`` before each epoch. Omit to keep the default PyTorch sampler behavior.
 
     Returns:
         DataLoader
@@ -413,12 +429,14 @@ def create_loader(
         dataset.set_loader_cfg(num_workers=num_workers)
 
     sampler = None
-    if distributed and not isinstance(dataset, torch.utils.data.IterableDataset):
+    is_iterable = isinstance(dataset, torch.utils.data.IterableDataset)
+    if distributed and not is_iterable:
         if is_training:
+            seed = sampler_seed if sampler_seed is not None else 0
             if num_aug_repeats:
-                sampler = RepeatAugSampler(dataset, num_repeats=num_aug_repeats)
+                sampler = RepeatAugSampler(dataset, num_repeats=num_aug_repeats, seed=seed)
             else:
-                sampler = torch.utils.data.distributed.DistributedSampler(dataset)
+                sampler = torch.utils.data.distributed.DistributedSampler(dataset, seed=seed)
         else:
             # This will add extra duplicate entries to result in equal num
             # of samples per-process, will slightly alter validation results
@@ -426,8 +444,10 @@ def create_loader(
     else:
         assert num_aug_repeats == 0, "RepeatAugment not currently supported in non-distributed or IterableDataset use"
 
-    if scheduled_batching and sampler is None:
-        sampler = torch.utils.data.RandomSampler(dataset)
+        if is_training and not is_iterable and sampler_seed is not None:
+            sampler = _EpochRandomSampler(dataset, sampler_seed)
+        elif scheduled_batching:
+            sampler = torch.utils.data.RandomSampler(dataset)
 
     if collate_fn is None:
         collate_fn = fast_collate if use_prefetcher else torch.utils.data.dataloader.default_collate
@@ -459,7 +479,7 @@ def create_loader(
     else:
         loader_args.update(
             batch_size=batch_size,
-            shuffle=not isinstance(dataset, torch.utils.data.IterableDataset) and sampler is None and is_training,
+            shuffle=is_training and not is_iterable and sampler is None,
             sampler=sampler,
             drop_last=is_training,
         )
