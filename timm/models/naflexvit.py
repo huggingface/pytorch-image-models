@@ -49,8 +49,9 @@ from timm.layers import (
     apply_keep_indices_nlc,
     disable_compiler,
     calculate_drop_path_rates,
+    resample_abs_pos_embed_nchw,
 )
-from ._input import update_model_args
+from ._input import get_pretrained_grid_size, update_model_args
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function, register_notrace_module
@@ -2138,6 +2139,34 @@ def get_init_weights_vit(mode: str = 'jax', head_bias: float = 0.0, needs_reset:
         return partial(init_weights_vit_timm, needs_reset=needs_reset)
 
 
+def _get_source_grid(
+        model: NaFlexVit,
+        patch_weight: Optional[torch.Tensor],
+        num_tokens: int,
+        num_prefix_tokens: int,
+) -> Tuple[int, Tuple[int, int]]:
+    """Find the patch grid of a classic (1, N, C) position embedding and how many prefix tokens it covers.
+
+    Class and register tokens may or may not be part of the embedding. Checkpoint metadata decides, then the
+    grid of the model, then a square grid.
+    """
+    grid_size = tuple(model.embeds.pos_embed.shape[1:3])
+    candidates = {num_prefix: num_tokens - num_prefix for num_prefix in (0, num_prefix_tokens)}
+    for num_prefix, num_patches in candidates.items():
+        source_size = get_pretrained_grid_size(model, patch_weight, num_patches)
+        if source_size is not None:
+            return num_prefix, source_size
+    for num_prefix, num_patches in candidates.items():
+        if grid_size[0] * grid_size[1] == num_patches:
+            return num_prefix, grid_size
+    for num_prefix, num_patches in candidates.items():
+        size = math.isqrt(num_patches)
+        if size * size == num_patches:
+            return num_prefix, (size, size)
+    raise ValueError(
+        f'Cannot infer the grid of a position embedding with {num_tokens} tokens for a model with grid {grid_size}.')
+
+
 def checkpoint_filter_fn(state_dict: Dict[str, Any], model: NaFlexVit) -> Dict[str, Any]:
     """Handle state dict conversion from original ViT to the new version with combined embedding."""
     if 'radio_model.model.patch_generator.embedder.weight' in state_dict:
@@ -2147,56 +2176,38 @@ def checkpoint_filter_fn(state_dict: Dict[str, Any], model: NaFlexVit) -> Dict[s
     out_dict = {}
     for k, v in state_dict.items():
         # Convert tokens and embeddings to combined_embed structure
-        if k == 'pos_embed':
-            # Handle position embedding format conversion - from (1, N, C) to (1, H, W, C)
-            if hasattr(model.embeds, 'pos_embed') and v.ndim == 3:
-                num_cls_token = 0
-                num_reg_token = 0
-                if 'reg_token' in state_dict:
-                    num_reg_token = state_dict['reg_token'].shape[1]
-                if 'cls_token' in state_dict:
-                    num_cls_token = state_dict['cls_token'].shape[1]
-                num_prefix_tokens = num_cls_token + num_reg_token
-
-                # Original format is (1, N, C), need to reshape to (1, H, W, C)
-                num_patches = v.shape[1]
-                num_patches_no_prefix = num_patches - num_prefix_tokens
-                grid_size_no_prefix = math.sqrt(num_patches_no_prefix)
-                grid_size = math.sqrt(num_patches)
-                if (grid_size_no_prefix != grid_size
-                        and (grid_size_no_prefix.is_integer() and not grid_size.is_integer())
-                ):
-                    # make a decision, did the pos_embed of the original include the prefix tokens?
-                    num_patches = num_patches_no_prefix
-                    cls_token_emb = v[:, 0:num_cls_token]
-                    if cls_token_emb.numel():
-                        state_dict['cls_token'] += cls_token_emb
-                    reg_token_emb = v[:, num_cls_token:num_reg_token]
-                    if reg_token_emb.numel():
-                        state_dict['reg_token'] += reg_token_emb
-                    v = v[:, num_prefix_tokens:]
-                    grid_size = grid_size_no_prefix
-                grid_size = int(grid_size)
-
-                # Check if it's a perfect square for a standard grid
-                if grid_size * grid_size == num_patches:
-                    # Reshape from (1, N, C) to (1, H, W, C)
-                    v = v.reshape(1, grid_size, grid_size, v.shape[2])
-                else:
-                    # Not a square grid, we need to get the actual dimensions
-                    if hasattr(model.embeds.patch_embed, 'grid_size'):
-                        h, w = model.embeds.patch_embed.grid_size
-                        if h * w == num_patches:
-                            # We have the right dimensions
-                            v = v.reshape(1, h, w, v.shape[2])
-                        else:
-                            # Dimensions don't match, use interpolation
-                            _logger.warning(
-                                f"Position embedding size mismatch: checkpoint={num_patches}, model={(h * w)}. "
-                                f"Using default initialization and will resize in forward pass."
-                            )
-                            # Keep v as is, the forward pass will handle resizing
-
+        if k in ('pos_embed', 'embeds.pos_embed'):
+            if model.embeds.pos_embed is not None:
+                new_size = tuple(model.embeds.pos_embed.shape[1:3])
+                if v.ndim == 3:
+                    # Handle position embedding format conversion - from (1, N, C) to (1, H, W, C)
+                    num_cls_token = state_dict['cls_token'].shape[1] if 'cls_token' in state_dict else 0
+                    num_reg_token = state_dict['reg_token'].shape[1] if 'reg_token' in state_dict else 0
+                    num_prefix_tokens, old_size = _get_source_grid(
+                        model,
+                        state_dict.get('patch_embed.proj.weight'),
+                        num_tokens=v.shape[1],
+                        num_prefix_tokens=num_cls_token + num_reg_token,
+                    )
+                    if num_prefix_tokens:
+                        # the original pos_embed covers the prefix tokens, fold those values into the tokens
+                        cls_token_emb, reg_token_emb, v = v.split(
+                            [num_cls_token, num_reg_token, v.shape[1] - num_prefix_tokens], dim=1)
+                        if num_cls_token:
+                            state_dict['cls_token'] += cls_token_emb
+                        if num_reg_token:
+                            state_dict['reg_token'] += reg_token_emb
+                    v = v.reshape(1, *old_size, v.shape[2])
+                if v.shape[1:3] != new_size:
+                    # e.g. pretrained weights loaded at a new img_size
+                    v = resample_abs_pos_embed_nchw(
+                        v.permute(0, 3, 1, 2),
+                        new_size=new_size,
+                        interpolation=model.embeds.pos_embed_interp_mode,
+                        antialias=model.embeds.pos_embed_antialias,
+                        align_corners=model.embeds.pos_embed_align_corners,
+                        verbose=True,
+                    ).permute(0, 2, 3, 1)
             out_dict['embeds.pos_embed'] = v
         elif k == 'cls_token':
             out_dict['embeds.cls_token'] = v
