@@ -2159,18 +2159,22 @@ def test_naflexvit_key_only_attn_mask_output_parity(global_pool):
 @pytest.mark.base
 @pytest.mark.parametrize('model_name,use_naflex', [
     ('naflexvit_base_patch16_radio_v3', None),
+    ('naflexvit_huge_patch16_radio_v5', None),
     ('vit_base_patch16_radio_v3', False),
     ('vit_base_patch16_radio_v3', True),
 ])
 @pytest.mark.parametrize('grid_size', [(3, 5), (16, 64)])  # (16, 64) has the token count of the 512px default
 def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
-    """RADIO backbone keys remap and load strictly, embeds match RADIO's bias-free (C, ph, pw) patch linear
-    and its eval-mode pos embed (bilinear, no antialias, resize to square of max grid dim then crop top-left).
-    NaFlexVit keeps the full 128x128 grid, ViT resamples it once at load for its fixed img_size.
-    """
-    D, num_tokens = 32, 8
+    """Check strict RADIO loading, patch layout and eval position embeddings for images and NaFlex inputs."""
+    crop = model_name.endswith('_radio_v5')
+    D = 32
+    num_tokens = 9 if crop else 8
     gh, gw = grid_size
     model_kwargs = dict(embed_dim=D, depth=1, num_heads=2, img_size=(gh * 16, gw * 16))
+    side = 128
+    if crop:
+        side = 32  # Exercise both direct crop and oversized fallback with small inputs.
+        model_kwargs['pos_embed_grid_size'] = (side, side)
     if use_naflex is not None:
         model_kwargs['use_naflex'] = use_naflex
     is_naflex = model_name.startswith('naflexvit') or use_naflex
@@ -2179,7 +2183,7 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
         'radio_model.input_conditioner.norm_mean': torch.zeros(3, 1, 1),
         'radio_model.summary_idxs': torch.tensor([0, 1, 2]),
         'radio_model.model.patch_generator.embedder.weight': torch.randn(D, 3 * 16 * 16),
-        'radio_model.model.patch_generator.pos_embed': torch.randn(1, 128 * 128, D),
+        'radio_model.model.patch_generator.pos_embed': torch.randn(1, side * side, D),
         'radio_model.model.patch_generator.cls_token.token': torch.randn(num_tokens, D),
     }
     for k, v in model.blocks.state_dict().items():
@@ -2196,9 +2200,16 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
     x = torch.randn(2, 3, gh * 16, gw * 16)
     patches = x.reshape(2, 3, gh, 16, gw, 16).permute(0, 2, 4, 1, 3, 5).reshape(2, gh * gw, -1)
     expected = patches @ radio_sd['radio_model.model.patch_generator.embedder.weight'].t()
-    pos_embed = radio_sd['radio_model.model.patch_generator.pos_embed'].reshape(1, 128, 128, D).permute(0, 3, 1, 2)
-    # C-RADIOv3 release behaviour is align_corners=True
-    pos_embed = torch.nn.functional.interpolate(pos_embed, size=(gw, gw), mode='bilinear', align_corners=True)
+    pos_embed = radio_sd['radio_model.model.patch_generator.pos_embed'].reshape(1, side, side, D).permute(0, 3, 1, 2)
+    if crop:
+        # v5-H crops first and only interpolates when the input exceeds the table.
+        if max(grid_size) > side:
+            rows, cols = (max(1, round(side * d / max(grid_size))) for d in grid_size)
+            pos_embed = torch.nn.functional.interpolate(
+                pos_embed[:, :, :rows, :cols], grid_size, mode='bilinear', align_corners=True)
+    else:
+        # v3 resizes to a square before cropping.
+        pos_embed = torch.nn.functional.interpolate(pos_embed, size=(gw, gw), mode='bilinear', align_corners=True)
     pos_embed = pos_embed[:, :, :gh, :gw]
     expected = expected + pos_embed.flatten(2).transpose(1, 2)
     expected = torch.cat([radio_sd['radio_model.model.patch_generator.cls_token.token'].expand(2, -1, -1), expected], 1)
@@ -2218,6 +2229,33 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
         with torch.no_grad():
             actual, _ = model.embeds(patches, patch_coord=patch_coord)
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.base
+def test_radio_v5_navit_checkpoint_filter():
+    from timm.models.naflexvit import checkpoint_filter_fn
+
+    model = create_model('naflexvit_base_patch16_radio_v5', embed_dim=32, depth=1, num_heads=2)
+    prefix = 'radio_model.model.'
+    tokens = torch.randn(1, 9, 32)
+    weight = torch.randn(32, 3 * 16 * 16)
+    bias = torch.randn(32)
+    state_dict = {
+        prefix + 'cls_token': tokens,
+        prefix + 'patch_embed.proj.weight': weight,
+        prefix + 'patch_embed.proj.bias': bias,
+    }
+    for k, v in model.blocks.state_dict().items():
+        k = k.replace('.norm1.', '.norm_attn_pre.').replace('.norm2.', '.norm_mlp_pre.')
+        state_dict[prefix + 'blocks.' + k] = v
+    model.load_state_dict(checkpoint_filter_fn(state_dict, model), strict=True)
+    x = torch.randn(1, 3, 16, 16)
+    actual, _ = model.embeds(x)
+    patch = torch.nn.functional.linear(x.flatten(1), weight, bias)
+    torch.testing.assert_close(actual, torch.cat([tokens, patch[:, None]], dim=1), rtol=1e-4, atol=1e-4)
+    # The first patch has offset (1, 1), with the last quarter of each axis unrotated.
+    phase = torch.tensor([1., 1000 ** -0.25, 1000 ** -0.5, 0.]).repeat(4)
+    torch.testing.assert_close(model.rope.get_embed([1, 1])[0], torch.cat([phase.sin(), phase.cos()]))
 
 
 @pytest.mark.base
