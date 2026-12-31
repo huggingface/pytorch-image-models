@@ -634,6 +634,7 @@ def test_checkpoint_resizes_pos_embed_equal_token_rectangular(tmp_path, model_na
     ('crossvit_9_dagger_240', (240, 480)),
     ('hiera_tiny_224', (224, 320)),
     ('hiera_tiny_224', (512, 128)),
+    ('mvitv2_tiny', (241, 319)),  # odd patch and pooling grids
     ('visformer_tiny', (224, 320)),
     ('volo_d1_224', (224, 320)),
     ('pit_ti_224', (224, 320)),
@@ -654,7 +655,10 @@ def test_checkpoint_rectangular_hf_roundtrip_preserves_weights(tmp_path, model_n
     # Transposing the rectangular size has the same token count but different grid layout and must resample
     transposed_size = (rect_size[1], rect_size[0])
     transposed = timm.create_model(f'local-dir:{save_dir}', pretrained=True, img_size=transposed_size)
-    pos_keys = [k for k in src_model.state_dict() if 'pos_embed' in k or k.endswith('relative_position_bias_table')]
+    pos_keys = [
+        k for k in src_model.state_dict()
+        if 'pos_embed' in k or k.endswith(('relative_position_bias_table', 'rel_pos_h', 'rel_pos_w'))
+    ]
     assert any(not torch.equal(transposed.state_dict()[k], src_model.state_dict()[k]) for k in pos_keys)
     assert transposed(torch.randn(1, 3, *transposed_size)).shape == (1, 1000)
 

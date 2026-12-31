@@ -24,12 +24,17 @@ from typing import Union, List, Tuple, Optional, Any, Type
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.layers import Mlp, DropPath, calculate_drop_path_rates, trunc_normal_tf_, get_norm_layer, to_2tuple, get_device_dtype
+from timm.layers import (
+    Mlp, DropPath, calculate_drop_path_rates, trunc_normal_tf_, get_norm_layer, to_2tuple, get_device_dtype,
+    resample_abs_pos_embed,
+)
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
+from ._input import get_pretrained_input_size
 from ._manipulate import checkpoint
 from ._registry import register_model, generate_default_cfgs
 
@@ -87,6 +92,28 @@ class MultiScaleVitCfg:
 
 def prod(iterable):
     return reduce(operator.mul, iterable, 1)
+
+
+def _pool_out_size(feat_size: Tuple[int, int], pool: Optional[nn.Module]) -> Tuple[int, int]:
+    if pool is None:
+        return feat_size
+    return tuple(
+        (size + 2 * pad - kernel) // stride + 1
+        for size, pad, kernel, stride in zip(feat_size, pool.padding, pool.kernel_size, pool.stride)
+    )
+
+
+def _init_rel_pos(
+        q_size: Tuple[int, int],
+        kv_size: Tuple[int, int],
+        head_dim: int,
+        **kwargs,
+) -> Tuple[nn.Parameter, nn.Parameter]:
+    rel_h = nn.Parameter(torch.empty(2 * max(q_size[0], kv_size[0]) - 1, head_dim, **kwargs))
+    rel_w = nn.Parameter(torch.empty(2 * max(q_size[1], kv_size[1]) - 1, head_dim, **kwargs))
+    trunc_normal_tf_(rel_h, std=0.02)
+    trunc_normal_tf_(rel_w, std=0.02)
+    return rel_h, rel_w
 
 
 class PatchEmbed(nn.Module):
@@ -293,19 +320,11 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         else:
             raise NotImplementedError(f"Unsupported model {mode}")
 
-        # relative pos embedding
+        self.feat_size_out = _pool_out_size(feat_size, self.pool_q)
         self.rel_pos_type = rel_pos_type
         if self.rel_pos_type == 'spatial':
-            assert feat_size[0] == feat_size[1]
-            size = feat_size[0]
-            q_size = size // stride_q[1] if len(stride_q) > 0 else size
-            kv_size = size // stride_kv[1] if len(stride_kv) > 0 else size
-            rel_sp_dim = 2 * max(q_size, kv_size) - 1
-
-            self.rel_pos_h = nn.Parameter(torch.zeros(rel_sp_dim, self.head_dim, **dd))
-            self.rel_pos_w = nn.Parameter(torch.zeros(rel_sp_dim, self.head_dim, **dd))
-            trunc_normal_tf_(self.rel_pos_h, std=0.02)
-            trunc_normal_tf_(self.rel_pos_w, std=0.02)
+            kv_size = _pool_out_size(feat_size, self.pool_k)
+            self.rel_pos_h, self.rel_pos_w = _init_rel_pos(self.feat_size_out, kv_size, self.head_dim, **dd)
 
         self.residual_pooling = residual_pooling
 
@@ -319,7 +338,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_q is not None:
             q, q_tok = reshape_pre_pool(q, feat_size, self.has_cls_token)
             q = self.pool_q(q)
-            q, q_size = reshape_post_pool(q, self.num_heads, q_tok)
+            q, q_size = reshape_post_pool(q, fold_dim, q_tok)
         else:
             q_size = feat_size
         if self.norm_q is not None:
@@ -328,7 +347,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_k is not None:
             k, k_tok = reshape_pre_pool(k, feat_size, self.has_cls_token)
             k = self.pool_k(k)
-            k, k_size = reshape_post_pool(k, self.num_heads, k_tok)
+            k, k_size = reshape_post_pool(k, fold_dim, k_tok)
         else:
             k_size = feat_size
         if self.norm_k is not None:
@@ -337,7 +356,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
         if self.pool_v is not None:
             v, v_tok = reshape_pre_pool(v, feat_size, self.has_cls_token)
             v = self.pool_v(v)
-            v, v_size = reshape_post_pool(v, self.num_heads, v_tok)
+            v, v_size = reshape_post_pool(v, fold_dim, v_tok)
         else:
             v_size = feat_size
         if self.norm_v is not None:
@@ -349,7 +368,7 @@ class MultiScaleAttentionPoolFirst(nn.Module):
 
         k_N = k_size[0] * k_size[1] + int(self.has_cls_token)
         k = k.transpose(1, 2).reshape(B, k_N, -1)
-        k = self.k(k).reshape(B, k_N, self.num_heads, -1)
+        k = self.k(k).reshape(B, k_N, self.num_heads, -1).permute(0, 2, 3, 1)
 
         v_N = v_size[0] * v_size[1] + int(self.has_cls_token)
         v = v.transpose(1, 2).reshape(B, v_N, -1)
@@ -467,19 +486,11 @@ class MultiScaleAttention(nn.Module):
         else:
             raise NotImplementedError(f"Unsupported model {mode}")
 
-        # relative pos embedding
+        self.feat_size_out = _pool_out_size(feat_size, self.pool_q)
         self.rel_pos_type = rel_pos_type
         if self.rel_pos_type == 'spatial':
-            assert feat_size[0] == feat_size[1]
-            size = feat_size[0]
-            q_size = size // stride_q[1] if len(stride_q) > 0 else size
-            kv_size = size // stride_kv[1] if len(stride_kv) > 0 else size
-            rel_sp_dim = 2 * max(q_size, kv_size) - 1
-
-            self.rel_pos_h = nn.Parameter(torch.zeros(rel_sp_dim, self.head_dim, **dd))
-            self.rel_pos_w = nn.Parameter(torch.zeros(rel_sp_dim, self.head_dim, **dd))
-            trunc_normal_tf_(self.rel_pos_h, std=0.02)
-            trunc_normal_tf_(self.rel_pos_w, std=0.02)
+            kv_size = _pool_out_size(feat_size, self.pool_k)
+            self.rel_pos_h, self.rel_pos_w = _init_rel_pos(self.feat_size_out, kv_size, self.head_dim, **dd)
 
         self.residual_pooling = residual_pooling
 
@@ -701,8 +712,7 @@ class MultiScaleVitStage(nn.Module):
             )
             dim = out_dims[i]
             self.blocks.append(attention_block)
-            if i == 0:
-                feat_size = tuple([size // stride for size, stride in zip(feat_size, stride_q)])
+            feat_size = attention_block.attn.feat_size_out
 
         self.feat_size = feat_size
 
@@ -764,8 +774,8 @@ class MultiScaleVit(nn.Module):
             padding=cfg.patch_padding,
             **dd,
         )
-        patch_dims = (img_size[0] // cfg.patch_stride[0], img_size[1] // cfg.patch_stride[1])
-        num_patches = prod(patch_dims)
+        self.patch_dims = _pool_out_size(img_size, self.patch_embed.proj)
+        num_patches = prod(self.patch_dims)
 
         if cfg.use_cls_token:
             self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim, **dd))
@@ -782,7 +792,7 @@ class MultiScaleVit(nn.Module):
             self.pos_embed = None
 
         num_stages = len(cfg.embed_dim)
-        feat_size = patch_dims
+        feat_size = self.patch_dims
         curr_stride = max(cfg.patch_stride)
         dpr = calculate_drop_path_rates(drop_path_rate, cfg.depths, stagewise=True)
         self.stages = nn.ModuleList()
@@ -987,50 +997,35 @@ class MultiScaleVit(nn.Module):
         return x
 
 
-def checkpoint_filter_fn(state_dict, model):
-    if 'stages.0.blocks.0.norm1.weight' in state_dict:
-        # native checkpoint, look for rel_pos interpolations
-        for k in state_dict.keys():
-            if 'rel_pos' in k:
-                rel_pos = state_dict[k]
-                dest_rel_pos_shape = model.state_dict()[k].shape
-                if rel_pos.shape[0] != dest_rel_pos_shape[0]:
-                    rel_pos_resized = torch.nn.functional.interpolate(
-                        rel_pos.reshape(1, rel_pos.shape[0], -1).permute(0, 2, 1),
-                        size=dest_rel_pos_shape[0],
-                        mode="linear",
-                    )
-                    state_dict[k] = rel_pos_resized.reshape(-1, dest_rel_pos_shape[0]).permute(1, 0)
-        return state_dict
-
-    import re
-    if 'model_state' in state_dict:
-        state_dict = state_dict['model_state']
-
-    depths = getattr(model, 'depths', None)
-    expand_attn = getattr(model, 'expand_attn', True)
-    assert depths is not None, 'model requires depth attribute to remap checkpoints'
-    depth_map = {}
-    block_idx = 0
-    for stage_idx, d in enumerate(depths):
-        depth_map.update({i: (stage_idx, i - block_idx) for i in range(block_idx, block_idx + d)})
-        block_idx += d
-
+def checkpoint_filter_fn(state_dict: dict, model: MultiScaleVit) -> dict:
+    state_dict = state_dict.get('model_state', state_dict)
+    # Meta checkpoints number blocks consecutively across stages.
+    block_names = [f'stages.{i}.blocks.{j}' for i, depth in enumerate(model.depths) for j in range(depth)]
+    shortcut = 'shortcut_proj_attn' if model.expand_attn else 'shortcut_proj_mlp'
+    model_state = model.state_dict()
     out_dict = {}
     for k, v in state_dict.items():
-        k = re.sub(
-            r'blocks\.(\d+)',
-            lambda x: f'stages.{depth_map[int(x.group(1))][0]}.blocks.{depth_map[int(x.group(1))][1]}',
-            k)
+        if k.startswith('blocks.'):
+            _, index, name = k.split('.', 2)
+            if name.startswith('proj.'):
+                name = name.replace('proj', shortcut, 1)
+            k = f'{block_names[int(index)]}.{name}'
+        elif k.startswith('head.projection.'):
+            k = k.replace('head.projection', 'head.fc', 1)
 
-        if expand_attn:
-            k = re.sub(r'stages\.(\d+).blocks\.(\d+).proj', f'stages.\\1.blocks.\\2.shortcut_proj_attn', k)
-        else:
-            k = re.sub(r'stages\.(\d+).blocks\.(\d+).proj', f'stages.\\1.blocks.\\2.shortcut_proj_mlp', k)
-        if 'head' in k:
-            k = k.replace('head.projection', 'head.fc')
+        if k.endswith(('rel_pos_h', 'rel_pos_w')) and k in model_state:
+            length = model_state[k].shape[0]
+            if v.shape[0] != length:
+                resized = F.interpolate(v.T[None].float(), size=length, mode='linear', align_corners=False)
+                v = resized[0].T.to(v.dtype)
+        elif k == 'pos_embed' and model.pos_embed is not None:
+            old_size = _pool_out_size(get_pretrained_input_size(model), model.patch_embed.proj)
+            if prod(old_size) != v.shape[1] - model.num_prefix_tokens:
+                old_size = None
+            if v.shape[1] != model.pos_embed.shape[1] or (old_size is not None and old_size != model.patch_dims):
+                v = resample_abs_pos_embed(
+                    v, new_size=model.patch_dims, old_size=old_size, num_prefix_tokens=model.num_prefix_tokens)
         out_dict[k] = v
-
     return out_dict
 
 
