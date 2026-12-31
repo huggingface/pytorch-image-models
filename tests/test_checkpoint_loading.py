@@ -612,6 +612,11 @@ def test_checkpoint_resize_equal_token_count(
     ('crossvit_9_dagger_240', (240, 480)),
     ('hiera_tiny_224', (224, 320)),
     ('hiera_tiny_224', (512, 128)),
+    ('beit_base_patch16_224', (224, 320)),
+    ('test_vit_relpos', (224, 320)),
+    ('test_maxvit', (224, 320)),
+    ('test_coatnet', (224, 320)),
+    ('swin_base_patch4_window12_384', (224, 320)),
     ('tnt_s_patch16_224', (224, 320)),
     ('resnet50_clip', (224, 320)),
     ('samvit_base_patch16', (128, 192)),
@@ -632,7 +637,12 @@ def test_checkpoint_resize_rectangular_hf_roundtrip(
     import timm
     from timm.models._hub import save_for_hf
 
-    kwargs = _SAM_SMALL if model_name == 'samvit_base_patch16' else {}
+    kwargs = {
+        'samvit_base_patch16': _SAM_SMALL,
+        'beit_base_patch16_224': dict(embed_dim=64, depth=2, num_heads=4),
+        'test_vit_relpos': dict(rel_pos_type='bias'),
+        'swin_base_patch4_window12_384': dict(embed_dim=16, depths=(1, 1, 1, 1), num_heads=(1, 1, 1, 1)),
+    }.get(model_name, {})
     src = timm.create_model(model_name, img_size=rect_size, **kwargs).eval()
     # Zero-initialized tables (e.g. SAM and LeViT) would hide a skipped resize.
     for key, param in src.named_parameters():

@@ -26,11 +26,11 @@ import torch.nn as nn
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 from timm.layers import PatchEmbed, Mlp, DropPath, calculate_drop_path_rates, ClassifierHead, to_2tuple, to_ntuple, trunc_normal_, \
     use_fused_attn, resize_rel_pos_bias_table, resample_patch_embed, ndgrid, get_device_dtype
-from ._input import update_model_input_size
+from ._input import get_pretrained_grid_size, update_model_input_size
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
 from ._features_fx import register_notrace_function
-from ._manipulate import checkpoint_seq, named_apply
+from ._manipulate import resize_rel_pos_bias_from_checkpoint, checkpoint_seq, named_apply
 from ._registry import generate_default_cfgs, register_model, register_model_deprecations
 from .vision_transformer import get_init_weights_vit
 
@@ -1186,6 +1186,15 @@ def checkpoint_filter_fn(state_dict: dict, model: nn.Module) -> Dict[str, torch.
     # original checkpoints downsample at the end of a stage (stage 0 has one), timm at the start (stage 0 has none),
     # the classifier can't be used to tell them apart, it is absent in headless checkpoints
     old_weights = 'layers.0.downsample.reduction.weight' in state_dict
+    old_grid = get_pretrained_grid_size(model, state_dict.get('patch_embed.proj.weight'))
+    args = getattr(model, 'pretrained_model_args', {})
+    windows = list(resolve_stage_window_sizes(args.get('window_size', model._ref_window_sizes), len(model.layers)))
+    if old_grid is not None and not args.get('always_partition', False):
+        # Each stage caps its windows at the feature map size after patch merging.
+        for i, window in enumerate(windows):
+            windows[i] = tuple(min(w, g) for w, g in zip(window, old_grid))
+            old_grid = tuple((g + 1) // 2 for g in old_grid)
+
     for k, v in state_dict.items():
         if any([n in k for n in ('relative_position_index', 'attn_mask')]):
             continue  # skip buffers that should not be persistent
@@ -1202,13 +1211,9 @@ def checkpoint_filter_fn(state_dict: dict, model: nn.Module) -> Dict[str, torch.
                 )
 
         if k.endswith('relative_position_bias_table'):
-            m = model.get_submodule(k[:-29])
-            if v.shape != m.relative_position_bias_table.shape or m.window_size[0] != m.window_size[1]:
-                v = resize_rel_pos_bias_table(
-                    v,
-                    new_window_size=m.window_size,
-                    new_bias_shape=m.relative_position_bias_table.shape,
-                )
+            m = model.get_submodule(k.rsplit('.', 1)[0])
+            stage = int(k.split('.')[1])
+            v = resize_rel_pos_bias_from_checkpoint(v, m, windows[stage])
 
         if old_weights:
             k = re.sub(r'layers.(\d+).downsample', lambda x: f'layers.{int(x.group(1)) + 1}.downsample', k)

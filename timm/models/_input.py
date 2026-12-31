@@ -189,16 +189,16 @@ def get_pretrained_input_size(
 def get_pretrained_grid_size(
         model: nn.Module,
         patch_weight: Optional[Tensor],
-        num_tokens: int,
+        num_tokens: Optional[int] = None,
 ) -> Optional[Tuple[int, int]]:
     """Recover a source positional grid from checkpoint construction metadata and its patch kernel."""
     if patch_weight is None or patch_weight.ndim != 4:
         return None
     size = get_pretrained_input_size(model)
     grid = tuple(s // p for s, p in zip(size, patch_weight.shape[-2:]))
-    # Older/custom checkpoints may lack accurate size metadata. Preserve the
-    # caller's existing fallback unless the source grid accounts for every token.
-    return grid if grid[0] * grid[1] == num_tokens else None
+    # For absolute embeddings, reject stale metadata that cannot account for every token.
+    # Relative bias tables are checked against their window size instead.
+    return grid if num_tokens is None or grid[0] * grid[1] == num_tokens else None
 
 
 def _get_global_pool(model: nn.Module) -> Optional[str]:
