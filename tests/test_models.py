@@ -2228,7 +2228,12 @@ def test_radio_checkpoint_filter(model_name, use_naflex, grid_size, tmp_path):
         model.embeds.pos_embed_use_grid_sample = True
         with torch.no_grad():
             actual, _ = model.embeds(patches, patch_coord=patch_coord)
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+            if crop and max(grid_size) > side:
+                model.embeds.pos_embed_align_corners = False
+                expected, _ = model.embeds(x)
+                actual, _ = model.embeds(patches, patch_coord=patch_coord)
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.base
