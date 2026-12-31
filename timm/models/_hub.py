@@ -24,7 +24,7 @@ except ImportError:
 
 from timm import __version__
 from ._helpers import _save_safetensors, _torch_load, load_state_dict
-from ._input import _get_global_pool, _validate_input_size, get_model_args, get_model_input_config
+from ._input import _validate_input_size, get_model_args, get_model_input_config
 from ._pretrained import filter_pretrained_cfg
 
 try:
@@ -408,6 +408,10 @@ def save_config_for_hf(
     if current_input['fixed_input_size']:
         pretrained_cfg.pop('test_input_size', None)
 
+    # RGB is the default. Keep other channel counts for wrappers that only pass model_args.
+    if current_args.get('in_chans') == 3:
+        current_args.pop('in_chans')
+
     # Transformers passes num_classes explicitly alongside **model_args.
     num_classes = current_args.pop('num_classes')
     if model_config.pop('num_classes', num_classes) != num_classes:
@@ -423,7 +427,7 @@ def save_config_for_hf(
 
     # NOTE these attr saved for informational purposes, do not impact model build
     hf_config['num_features'] = model_config.pop('num_features', model.num_features)
-    global_pool_type = model_config.pop('global_pool', _get_global_pool(model))
+    global_pool_type = model_config.pop('global_pool', current_args.get('global_pool'))
     if isinstance(global_pool_type, str) and global_pool_type:
         hf_config['global_pool'] = global_pool_type
 

@@ -141,6 +141,7 @@ def test_adapted_resized_model_hub_roundtrip(tmp_path, legacy_metadata):
     save_for_hf(source, tmp_path, data_config=data_config)
     cfg = json.loads((tmp_path / 'config.json').read_text())
     assert cfg['pretrained_cfg']['input_size'] == [4, 48, 64]
+    assert cfg['model_args']['in_chans'] == 4
     assert cfg['pretrained_cfg']['mean'] == list(data_config['mean'])
     assert cfg['pretrained_cfg']['num_classes'] == cfg['num_classes'] == 7
     assert source.pretrained_cfg == cfg_before
@@ -413,7 +414,8 @@ def test_export_omits_num_classes_from_model_args(tmp_path):
     save_for_hf(model, tmp_path)
     cfg = json.loads((tmp_path / 'config.json').read_text())
     assert cfg['num_classes'] == cfg['pretrained_cfg']['num_classes'] == 7
-    assert 'num_classes' not in cfg['model_args']
+    assert cfg['global_pool'] == 'avg'
+    assert cfg['model_args'] == {'global_pool': 'avg'}
     wrapped = timm.create_model(cfg['architecture'], num_classes=cfg['num_classes'], **cfg['model_args'])
     assert wrapped.num_classes == 7
     restored = timm.create_model('local-dir:' + str(tmp_path), pretrained=True)
