@@ -19,6 +19,7 @@ from timm.data import IMAGENET_INCEPTION_MEAN, IMAGENET_INCEPTION_STD
 from timm.layers import Mlp, DropPath, calculate_drop_path_rates, trunc_normal_, _assert, to_2tuple, resample_abs_pos_embed, get_device_dtype
 from ._builder import build_model_with_cfg
 from ._features import feature_take_indices
+from ._input import get_pretrained_input_size
 from ._manipulate import checkpoint
 from ._registry import generate_default_cfgs, register_model
 
@@ -548,13 +549,13 @@ def checkpoint_filter_fn(state_dict, model):
                 v = v.permute(0, 2, 1).reshape(B, C, H, W)
             out_dict[k] = v
 
-    """ convert patch embedding weight from manual patchify + linear proj to conv"""
-    if out_dict['patch_pos'].shape != model.patch_pos.shape:
-        out_dict['patch_pos'] = resample_abs_pos_embed(
-            out_dict['patch_pos'],
-            new_size=model.pixel_embed.grid_size,
-            num_prefix_tokens=1,
-        )
+    pos = out_dict['patch_pos']
+    old_size = tuple(s // p for s, p in zip(get_pretrained_input_size(model), model.pixel_embed.patch_size))
+    if math.prod(old_size) != pos.shape[1] - 1:
+        old_size = None
+    new_size = model.pixel_embed.grid_size
+    if pos.shape != model.patch_pos.shape or (old_size is not None and old_size != new_size):
+        out_dict['patch_pos'] = resample_abs_pos_embed(pos, new_size, old_size=old_size, num_prefix_tokens=1)
     return out_dict
 
 

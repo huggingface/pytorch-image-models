@@ -574,6 +574,7 @@ def test_checkpoint_resize_new_resolution(model_name: str, new_size: int, kwargs
     ('convit_tiny', 224, (448, 112)),
     ('crossvit_9_240', 240, (480, 120)),
     ('hiera_tiny_224', 256, (512, 128)),
+    ('tnt_s_patch16_224', 224, (448, 112)),
 ])
 @torch.no_grad()
 def test_checkpoint_resize_equal_token_count(
@@ -611,6 +612,7 @@ def test_checkpoint_resize_equal_token_count(
     ('crossvit_9_dagger_240', (240, 480)),
     ('hiera_tiny_224', (224, 320)),
     ('hiera_tiny_224', (512, 128)),
+    ('tnt_s_patch16_224', (224, 320)),
     ('resnet50_clip', (224, 320)),
     ('samvit_base_patch16', (128, 192)),
     ('mvitv2_tiny', (241, 319)),  # odd patch and pooling grids
