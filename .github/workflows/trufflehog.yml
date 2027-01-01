@@ -16,7 +16,7 @@ jobs:
       with:
         fetch-depth: 0
     - name: Secret Scanning
-      uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+      uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # v3.100.2
       with:
         # Pin the scanner image, the action otherwise runs ghcr.io/trufflesecurity/trufflehog:latest
         # and detector / verifier changes can start failing CI without any repo change.
