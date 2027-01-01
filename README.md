@@ -12,6 +12,9 @@
 
 ## What's New
 
+## Jan 1, 2027
+* Release 1.1.0
+
 ## December 31, 2026
 
 * Add `AttentionFlex` and [attention backend selection](https://huggingface.co/docs/timm/model_api#attention-backends)
