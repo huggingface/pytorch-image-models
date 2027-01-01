@@ -141,6 +141,8 @@ def _get_model_cfgs(
 def main():
     args = parser.parse_args()
     cmd, cmd_args = cmd_from_args(args)
+    # benchmark.py has no --crop-pct arg
+    is_benchmark = 'benchmark' in args.script
 
     model_cfgs = []
     if args.model_list == 'all':
@@ -150,7 +152,8 @@ def main():
         model_cfgs = [(n, None) for n in model_names]
     elif args.model_list == 'all_in1k':
         model_names = list_models(pretrained=True)
-        model_cfgs = _get_model_cfgs(model_names, num_classes=1000, expand_train_test=True)
+        model_cfgs = _get_model_cfgs(
+            model_names, num_classes=1000, expand_train_test=True, include_crop=not is_benchmark)
     elif args.model_list == 'all_res':
         model_names = list_models()
         model_cfgs = _get_model_cfgs(model_names, expand_train_test=True, include_crop=False, expand_arch=True)
@@ -166,7 +169,7 @@ def main():
                 model_names,
                 #num_classes=1000,
                 expand_train_test=True,
-                #include_crop=False,
+                include_crop=not is_benchmark,
             )
 
     if len(model_cfgs):
@@ -176,7 +179,7 @@ def main():
         model_strings = '\n'.join([f'{x[0]}, {x[1]}' for x in model_cfgs])
         print(f"Running script on these models:\n {model_strings}")
         if not args.sort_key:
-            if 'benchmark' in args.script:
+            if is_benchmark:
                 if any(['train' in a for a in args.script_args]):
                     sort_key = 'train_samples_per_sec'
                 else:
