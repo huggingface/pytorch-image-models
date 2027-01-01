@@ -2338,6 +2338,94 @@ def test_gemma4_forward_intermediates_dict_output():
 
 
 @pytest.mark.base
+@pytest.mark.parametrize('encoder_pool,standardize', [('', False), ('soft', False), ('soft', True)])
+def test_gemma4_classifier_features_and_intermediates(encoder_pool, standardize):
+    """Gemma4VitClassifier prefixes feature_info with 'encoder.' for hook extraction and
+    aligns forward_intermediates (including output_dict and soft pooling) with forward_features."""
+    kwargs = dict(
+        num_classes=5,
+        embed_dim=32,
+        depth=2,
+        num_heads=4,
+        head_dim=8,
+        intermediate_size=64,
+        position_embedding_size=16,
+        pooling_kernel_size=2,
+        patch_size=8,
+        encoder_pool=encoder_pool,
+        standardize=standardize,
+    )
+    model = create_model('gemma4_vit_167m', **kwargs).eval()
+    if standardize:
+        with torch.no_grad():
+            model.encoder.std_bias.fill_(0.25)
+            model.encoder.std_scale.fill_(1.5)
+
+    assert [info['module'] for info in model.feature_info] == ['encoder.blocks.0', 'encoder.blocks.1']
+    assert model.feature_info is not model.encoder.feature_info
+
+    # Dense 4D image: forward_intermediates matches forward_features and supports output_dict.
+    img = torch.randn(2, 3, 64, 96)
+    with torch.no_grad():
+        feats = model.forward_features(img)
+        final, inter = model.forward_intermediates(img)
+        out = model.forward_intermediates(img, output_dict=True)
+        out_only = model.forward_intermediates(img, intermediates_only=True, output_dict=True)
+        inter_only = model.forward_intermediates(img, intermediates_only=True)
+
+    torch.testing.assert_close(final, feats)
+    assert set(out.keys()) == {'image_intermediates', 'image_features', 'patch_valid'}
+    assert set(out_only.keys()) == {'image_intermediates', 'patch_valid'}
+    torch.testing.assert_close(out['image_features'], feats)
+    assert out['patch_valid'].shape == (2, 96) and out['patch_valid'].all()
+    assert torch.equal(out_only['patch_valid'], out['patch_valid'])
+    assert len(inter) == len(out['image_intermediates']) == len(inter_only) == 2
+    for a, b in zip(inter, inter_only):
+        torch.testing.assert_close(a, b)
+
+    # NaFlex padded batch: soft-pooled final features match forward_features and forward_head matches forward.
+    n, pad = 16, 8
+    patches = torch.randn(2, n + pad, 8 * 8 * 3)
+    coord = torch.full((2, n + pad, 2), -1, dtype=torch.long)
+    coord[:, :n, 0] = torch.arange(n) // 4
+    coord[:, :n, 1] = torch.arange(n) % 4
+    valid = torch.zeros(2, n + pad, dtype=torch.bool)
+    valid[:, :n] = True
+    batch = {'patches': patches, 'patch_coord': coord, 'patch_valid': valid}
+
+    with torch.no_grad():
+        expected_logits = model(batch)
+        expected_feats = model.forward_features(batch)
+        out_naflex = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True)
+        logits_from_inter = model.forward_head(out_naflex['image_features'], patch_valid=out_naflex['patch_valid'])
+
+    torch.testing.assert_close(out_naflex['image_features'], expected_feats)
+    torch.testing.assert_close(logits_from_inter, expected_logits)
+    assert torch.equal(out_naflex['patch_valid'], valid)
+
+    # FeatureHookNet extraction works via create_model(feature_cls='hook') and no_rewrite=False.
+    from timm.models._features import FeatureHookNet
+
+    hook_net = create_model(
+        'gemma4_vit_167m',
+        features_only=True,
+        feature_cls='hook',
+        out_indices=(0, 1),
+        **{k: v for k, v in kwargs.items() if k != 'num_classes'},
+    ).eval()
+    assert hook_net.feature_info.module_name() == ['encoder.blocks.0', 'encoder.blocks.1']
+    with torch.no_grad():
+        hook_outs = hook_net(img)
+    assert [tuple(t.shape) for t in hook_outs] == [(2, 96, 32), (2, 96, 32)]
+
+    hook_rewrite = FeatureHookNet(copy.deepcopy(model), out_indices=(0, 1), no_rewrite=False).eval()
+    assert hook_rewrite.feature_info.module_name() == ['encoder.blocks.0', 'encoder.blocks.1']
+    with torch.no_grad():
+        hook_rewrite_outs = hook_rewrite(img)
+    assert [tuple(t.shape) for t in hook_rewrite_outs] == [(2, 96, 32), (2, 96, 32)]
+
+
+@pytest.mark.base
 @pytest.mark.parametrize('model_name,encoder_pool', [
     ('gemma4_vit_167m', ''),
     ('gemma4_vit_167m', 'soft'),

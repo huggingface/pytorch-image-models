@@ -929,6 +929,18 @@ class Gemma4VitEncoder(nn.Module):
     def forward_head(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
         raise NotImplementedError("Gemma4VitEncoder does not support classification use cases.")
 
+    def _apply_soft_pool(
+            self,
+            x: torch.Tensor,
+            position_ids: torch.Tensor,
+            padding_positions: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        x, _ = self.pooler(x, position_ids, padding_positions)
+        # Standardization is applied post-pooler as per contract for ``'soft'`` from original
+        if self.std_bias is not None:
+            x = (x - self.std_bias) * self.std_scale
+        return x
+
     def forward(
             self,
             x: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -947,10 +959,7 @@ class Gemma4VitEncoder(nn.Module):
         x = self._encode(x, position_ids, padding_positions)
 
         if self.global_pool == 'soft':
-            x, _ = self.pooler(x, position_ids, padding_positions)
-            # Standardization is applied post-pooler as per contract for ``'soft'`` from original
-            if self.std_bias is not None:
-                x = (x - self.std_bias) * self.std_scale
+            x = self._apply_soft_pool(x, position_ids, padding_positions)
             # (B, num_soft_tokens, D).
         elif self.global_pool == 'avg':
             # Masked mean over patch tokens; skips the pooler's √D scale.
@@ -963,7 +972,7 @@ class Gemma4VitEncoder(nn.Module):
         # 'none' / '': return raw (B, N, D) patch tokens unchanged.
         return x
 
-    def forward_intermediates(
+    def _forward_intermediates(
             self,
             x: Union[torch.Tensor, Dict[str, torch.Tensor]],
             patch_coord: Optional[torch.Tensor] = None,
@@ -972,25 +981,7 @@ class Gemma4VitEncoder(nn.Module):
             norm: bool = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
-            intermediates_only: bool = False,
-            output_dict: bool = False,
-    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
-        """Forward features returning intermediates.
-
-        Args:
-            x: Input tensor ``(B, C, H, W)`` or NaFlex pre-patchified tensor/dict.
-            patch_coord: ``(B, N, 2)`` patch coords in NaFlex external (y, x) convention.
-            patch_valid: ``(B, N)`` boolean mask, True for valid tokens.
-            indices: Block indices to return intermediates for.
-            norm: Not used (no final norm in Gemma4 encoder).
-            stop_early: Stop iterating after last needed intermediate.
-            output_fmt: Output format ('NCHW' or 'NLC'). NCHW requires a fixed full grid.
-            intermediates_only: Only return intermediate features.
-            output_dict: Return a dict matching the NaFlexVit intermediates contract:
-                'image_intermediates' (+ 'image_features' unless ``intermediates_only``) and
-                'patch_valid' aligned with the token sequence (all-True for dense image input;
-                gemma4 has no patch dropout, so it always equals the input validity).
-        """
+    ) -> Tuple[torch.Tensor, List[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
         assert output_fmt in ('NCHW', 'NLC')
         reshape = output_fmt == 'NCHW'
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
@@ -1027,6 +1018,17 @@ class Gemma4VitEncoder(nn.Module):
             pH = int(position_ids[..., 1].max().item()) + 1
             intermediates = [y.reshape(B, pH, pW, -1).permute(0, 3, 1, 2).contiguous() for y in intermediates]
 
+        return x, intermediates, position_ids, padding_positions
+
+    def _format_intermediates(
+            self,
+            x: torch.Tensor,
+            intermediates: List[torch.Tensor],
+            position_ids: torch.Tensor,
+            padding_positions: Optional[torch.Tensor],
+            intermediates_only: bool = False,
+            output_dict: bool = False,
+    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         if output_dict:
             result_dict: Dict[str, Any] = {'image_intermediates': intermediates}
             if not intermediates_only:
@@ -1034,13 +1036,61 @@ class Gemma4VitEncoder(nn.Module):
             if padding_positions is not None:
                 result_dict['patch_valid'] = ~padding_positions
             else:
-                result_dict['patch_valid'] = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+                result_dict['patch_valid'] = torch.ones(
+                    position_ids.shape[:2], dtype=torch.bool, device=position_ids.device,
+                )
             return result_dict
 
         if intermediates_only:
             return intermediates
 
         return x, intermediates
+
+    def forward_intermediates(
+            self,
+            x: Union[torch.Tensor, Dict[str, torch.Tensor]],
+            patch_coord: Optional[torch.Tensor] = None,
+            patch_valid: Optional[torch.Tensor] = None,
+            indices: Optional[Union[int, List[int]]] = None,
+            norm: bool = False,
+            stop_early: bool = False,
+            output_fmt: str = 'NCHW',
+            intermediates_only: bool = False,
+            output_dict: bool = False,
+    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
+        """Forward features returning intermediates.
+
+        Args:
+            x: Input tensor ``(B, C, H, W)`` or NaFlex pre-patchified tensor/dict.
+            patch_coord: ``(B, N, 2)`` patch coords in NaFlex external (y, x) convention.
+            patch_valid: ``(B, N)`` boolean mask, True for valid tokens.
+            indices: Block indices to return intermediates for.
+            norm: Not used (no final norm in Gemma4 encoder).
+            stop_early: Stop iterating after last needed intermediate.
+            output_fmt: Output format ('NCHW' or 'NLC'). NCHW requires a fixed full grid.
+            intermediates_only: Only return intermediate features.
+            output_dict: Return a dict matching the NaFlexVit intermediates contract:
+                'image_intermediates' (+ 'image_features' unless ``intermediates_only``) and
+                'patch_valid' aligned with the token sequence (all-True for dense image input;
+                gemma4 has no patch dropout, so it always equals the input validity).
+        """
+        x, intermediates, position_ids, padding_positions = self._forward_intermediates(
+            x,
+            patch_coord=patch_coord,
+            patch_valid=patch_valid,
+            indices=indices,
+            norm=norm,
+            stop_early=stop_early,
+            output_fmt=output_fmt,
+        )
+        return self._format_intermediates(
+            x,
+            intermediates,
+            position_ids,
+            padding_positions,
+            intermediates_only=intermediates_only,
+            output_dict=output_dict,
+        )
 
     def prune_intermediate_layers(
             self,
@@ -1158,7 +1208,7 @@ class Gemma4VitClassifier(nn.Module):
         self.num_features = self.head_hidden_size = self.encoder.num_features
         self.embed_dim = self.encoder.embed_dim
         self.patch_size = self.encoder.patch_size
-        self.feature_info = self.encoder.feature_info
+        self.feature_info = [dict(info, module=f'encoder.{info["module"]}') for info in self.encoder.feature_info]
         self._traits = dict(first_conv_linear_patch=dict(self.encoder._traits['first_conv_linear_patch']))
 
         self.weight_init_mode = self.encoder.weight_init_mode
@@ -1298,8 +1348,16 @@ class Gemma4VitClassifier(nn.Module):
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
-    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
-        return self.encoder.forward_intermediates(
+            output_dict: bool = False,
+    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
+        """Return backbone intermediates and the configured pre-head features.
+
+        When ``encoder_pool='soft'``, the soft-token pooler (and optional
+        ``std_bias``/``std_scale``) is applied only to the final features so they
+        match ``forward_features``, not to intermediate feature maps.
+        ``output_dict`` matches ``Gemma4VitEncoder``'s NaFlexVit intermediates contract.
+        """
+        x, intermediates, position_ids, padding_positions = self.encoder._forward_intermediates(
             x,
             patch_coord=patch_coord,
             patch_valid=patch_valid,
@@ -1307,7 +1365,16 @@ class Gemma4VitClassifier(nn.Module):
             norm=norm,
             stop_early=stop_early,
             output_fmt=output_fmt,
+        )
+        if not intermediates_only and self.encoder_pool == 'soft':
+            x = self.encoder._apply_soft_pool(x, position_ids, padding_positions)
+        return self.encoder._format_intermediates(
+            x,
+            intermediates,
+            position_ids,
+            padding_positions,
             intermediates_only=intermediates_only,
+            output_dict=output_dict,
         )
 
     def prune_intermediate_layers(
