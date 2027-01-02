@@ -218,14 +218,15 @@ class MultiScaleBlock(nn.Module):
 
         # Window Attention + Q Pooling (if stage change)
         x = self.attn(x)
-        if self.q_stride is not None:
-            # Shapes have changed due to Q pooling
-            window_size = (self.window_size[0] // self.q_stride[0], self.window_size[1] // self.q_stride[1])
-            H, W = shortcut.shape[1:3]
-            Hp, Wp, pad_h, pad_w = _calc_pad(H, W, window_size)
 
         # Reverse window partition
         if self.is_windowed:
+            if self.q_stride is not None:
+                # Shapes have changed due to Q pooling
+                window_size = (self.window_size[0] // self.q_stride[0], self.window_size[1] // self.q_stride[1])
+                H, W = shortcut.shape[1:3]
+                Hp = (Hp // self.window_size[0]) * window_size[0]
+                Wp = (Wp // self.window_size[1]) * window_size[1]
             x = window_unpartition(x, window_size, (Hp, Wp))
             x = x[:, :H, :W, :].contiguous()  # unpad
 
@@ -438,9 +439,10 @@ class HieraDet(nn.Module):
         h, w = x.shape[1:3]
         window_embed = self.pos_embed_window
         pos_embed = F.interpolate(self.pos_embed, size=(h, w), mode="bicubic")
-        tile_h = pos_embed.shape[-2] // window_embed.shape[-2]
-        tile_w = pos_embed.shape[-1] // window_embed.shape[-1]
-        pos_embed = pos_embed + window_embed.tile((tile_h, tile_w))
+        wh, ww = window_embed.shape[-2], window_embed.shape[-1]
+        tile_h = (h + wh - 1) // wh
+        tile_w = (w + ww - 1) // ww
+        pos_embed = pos_embed + window_embed.tile((tile_h, tile_w))[:, :, :h, :w]
         pos_embed = pos_embed.permute(0, 2, 3, 1)
         return x + pos_embed
 

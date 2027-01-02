@@ -3167,3 +3167,92 @@ def test_eval_attention_forward_after_dtype_change():
         attention.to(dtype=torch.bfloat16)
         actual = attention(x.to(dtype=torch.bfloat16))
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('img_size, window_spec', [
+    ((240, 240), (8, 4, 14, 7)),
+    ((272, 272), (8, 4, 16, 8)),
+    ((224, 336), (8, 4, 14, 7)),
+    ((300, 196), (8, 4, 14, 7)),
+])
+def test_hieradet_non_multiple_of_32_resolutions(
+        img_size: tuple[int, int],
+        window_spec: tuple[int, ...],
+) -> None:
+    model = create_model(
+        'sam2_hiera_tiny',
+        pretrained=False,
+        embed_dim=32,
+        num_heads=1,
+        stages=(1, 1, 2, 1),
+        global_att_blocks=(3,),
+        window_spec=window_spec,
+    ).eval()
+    h, w = (img_size[0] - 1) // 4 + 1, (img_size[1] - 1) // 4 + 1
+    expected_hw = [(h, w), (h // 2, w // 2), (h // 4, w // 4), (h // 8, w // 8)]
+    with torch.no_grad():
+        x = torch.randn(2, 3, *img_size)
+        out_b1 = model(x[:1])
+        out_b2 = model(x)
+        assert out_b1.shape == (1, model.num_features)
+        assert out_b2.shape == (2, model.num_features)
+        assert torch.isfinite(out_b2).all()
+        torch.testing.assert_close(out_b2[:1], out_b1)
+        feats = model.forward_intermediates(x, intermediates_only=True)
+        assert [tuple(f.shape[-2:]) for f in feats] == expected_hw
+        assert all(f.shape[0] == 2 and torch.isfinite(f).all() for f in feats)
+        if _HAS_TORCHSCRIPT and img_size == (240, 240):
+            scripted = torch.jit.script(model)
+            for script_hw in ((240, 240), (224, 336)):
+                xs = torch.randn(1, 3, *script_hw)
+                torch.testing.assert_close(scripted(xs), model(xs))
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('hw', [(5, 7), (13, 19)])
+def test_hieradet_pos_embed_window_tiling(hw: tuple[int, int]) -> None:
+    model = create_model(
+        'sam2_hiera_tiny',
+        pretrained=False,
+        embed_dim=16,
+        num_heads=1,
+        stages=(1, 1, 1, 1),
+        global_att_blocks=(),
+    ).eval()
+    with torch.no_grad():
+        model.pos_embed.zero_()
+        out = model._pos_embed(torch.zeros(1, hw[0], hw[1], 16))
+        win = model.pos_embed_window.permute(0, 2, 3, 1)
+        wh, ww = win.shape[1], win.shape[2]
+        rows = torch.arange(hw[0]) % wh
+        cols = torch.arange(hw[1]) % ww
+        expected = win[:, rows[:, None], cols[None, :], :]
+        torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize('window_size, batch_size, hw', [
+    (14, 1, (15, 15)),
+    (14, 2, (15, 15)),
+    (14, 2, (15, 29)),
+    (4, 2, (65, 65)),
+    (0, 2, (15, 15)),
+])
+def test_hieradet_multiscale_block_q_pool_unpartition(
+        window_size: int,
+        batch_size: int,
+        hw: tuple[int, int],
+) -> None:
+    from timm.models.hieradet_sam2 import MultiScaleBlock
+
+    block = MultiScaleBlock(dim=16, dim_out=32, num_heads=2, q_stride=(2, 2), window_size=window_size).eval()
+    x = torch.randn(batch_size, hw[0], hw[1], 16, requires_grad=True)
+    out = block(x)
+    assert out.shape == (batch_size, hw[0] // 2, hw[1] // 2, 32)
+    assert torch.isfinite(out).all()
+    if batch_size > 1:
+        with torch.no_grad():
+            torch.testing.assert_close(out[:1], block(x[:1]))
+    out.square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
