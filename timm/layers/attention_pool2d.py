@@ -76,7 +76,7 @@ class RotAttentionPool2d(nn.Module):
         self.rope_type = rope_type
 
         if class_token:
-            self.cls_token = nn.Parameter(torch.zeros(1, embed_dim, **dd))
+            self.cls_token = nn.Parameter(torch.zeros(1, in_features, **dd))
         else:
             self.cls_token = None
 
@@ -246,7 +246,7 @@ class AttentionPool2d(nn.Module):
         self.fused_attn = use_fused_attn()
 
         if class_token:
-            self.cls_token = nn.Parameter(torch.zeros(1, embed_dim, **dd))
+            self.cls_token = nn.Parameter(torch.zeros(1, in_features, **dd))
         else:
             self.cls_token = None
 

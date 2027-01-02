@@ -361,6 +361,31 @@ class TestAttentionPool:
         ('RotAttentionPool2d', {'in_features': 64, 'ref_feat_size': 7}, (2, 64, 7, 7)),
         ('AttentionPool2d', {'in_features': 64, 'feat_size': 7}, (2, 64, 7, 7)),
     ])
+    @pytest.mark.parametrize('qkv_separate', [False, True])
+    @pytest.mark.parametrize('out_features,expected_out', [(None, 64), (0, 128)])
+    def test_attention_pool2d_class_token_embed_dim(
+            self, pool_cls, base_kwargs, input_shape, qkv_separate, out_features, expected_out,
+    ):
+        import timm.layers as layers
+        pool = getattr(layers, pool_cls)(
+            **base_kwargs,
+            embed_dim=128,
+            out_features=out_features,
+            class_token=True,
+            qkv_separate=qkv_separate,
+        ).to(torch_device)
+        assert pool.cls_token.shape == (1, 64)
+        x = torch.randn(*input_shape, device=torch_device, requires_grad=True)
+        out = pool(x)
+        assert out.shape == (2, expected_out)
+        out.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert pool.cls_token.grad is not None and torch.isfinite(pool.cls_token.grad).all()
+
+    @pytest.mark.parametrize('pool_cls,base_kwargs,input_shape', [
+        ('RotAttentionPool2d', {'in_features': 64, 'ref_feat_size': 7}, (2, 64, 7, 7)),
+        ('AttentionPool2d', {'in_features': 64, 'feat_size': 7}, (2, 64, 7, 7)),
+    ])
     def test_attention_pool2d_pre_logits(self, pool_cls, base_kwargs, input_shape):
         import timm.layers as layers
         pool = getattr(layers, pool_cls)(**base_kwargs, out_features=32).to(torch_device)
