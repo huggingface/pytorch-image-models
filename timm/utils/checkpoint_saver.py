@@ -116,6 +116,11 @@ class CheckpointSaver:
             save_state['state_dict'] = get_state_dict(self.model, self.unwrap_fn)
             if self.model_ema is not None:
                 save_state['state_dict_ema'] = get_state_dict(self.model_ema, self.unwrap_fn)
+        ema = self.task.get_trainable_module(ema=True) if self.task is not None else None
+        if ema is not None and hasattr(ema, 'sr_state_dict'):
+            sr_state = ema.sr_state_dict()
+            if sr_state:
+                save_state['ema_sr_generator_states'] = sr_state
         if metric is not None:
             save_state['metric'] = metric
         save_state['saver'] = self.state_dict(epoch, metric)

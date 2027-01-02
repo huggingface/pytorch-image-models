@@ -215,6 +215,7 @@ def test_task_checkpoint_omits_empty_task_state_and_keeps_legacy_paths(tmp_path)
     assert 'state_dict_ema' in checkpoint
     assert 'task_state' not in checkpoint
     assert 'task_state_ema' not in checkpoint
+    assert 'ema_sr_generator_states' not in checkpoint
 
     legacy_save_path = tmp_path / 'legacy-save.pth.tar'
     CheckpointSaver(
@@ -341,3 +342,47 @@ def test_compiled_eval_checkpoint_load_uses_unwrapped_state_dict_target():
     assert hasattr(task.get_eval_model(), '_orig_mod')
 
     task.load_checkpoint_state(state_dict)
+
+
+def test_bf16_ema_checkpoint_resumes_rounding_rng(tmp_path):
+    torch.manual_seed(10)
+    model = TinyClassifier().to(torch.bfloat16)
+    task = ClassificationTask(model, nn.CrossEntropyLoss(), verbose=False)
+    ema = task.setup_ema(decay=0.9)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    with torch.no_grad():
+        model.fc.weight.add_(0.125)
+    ema.update(model)
+    path = tmp_path / 'ema.pth.tar'
+    CheckpointSaver(model, optimizer, task=task)._save(path, epoch=0)
+    checkpoint = _load(path)
+    assert 'ema_sr_generator_states' in checkpoint
+    assert set(checkpoint['state_dict_ema']) == set(model.state_dict())
+
+    fresh = ClassificationTask(TinyClassifier().to(torch.bfloat16), nn.CrossEntropyLoss(), verbose=False)
+    fresh_ema = fresh.setup_ema(decay=0.9)
+    resume_task_checkpoint(fresh, path, log_info=False)
+    load_task_ema_checkpoint(fresh, path)
+    assert torch.equal(fresh_ema.sr_state_dict()['cpu'], checkpoint['ema_sr_generator_states']['cpu'])
+    pending_path = tmp_path / 'pending.pth.tar'
+    CheckpointSaver(fresh.get_trainable_module(), optimizer, task=fresh)._save(pending_path, epoch=0)
+    assert torch.equal(_load(pending_path)['ema_sr_generator_states']['cpu'], checkpoint['ema_sr_generator_states']['cpu'])
+    ema.update(model)
+    fresh_ema.update(fresh.get_trainable_module())
+    for key, value in ema.module.state_dict().items():
+        assert torch.equal(value, fresh_ema.module.state_dict()[key])
+
+    del checkpoint['ema_sr_generator_states']
+    torch.save(checkpoint, path)
+    load_task_ema_checkpoint(fresh, path)
+    assert not fresh_ema.sr_state_dict()
+    fresh_ema.module.load_state_dict(checkpoint['state_dict_ema'], strict=True)
+
+
+def test_bf16_ema_rng_state_ignores_other_backend():
+    task = ClassificationTask(TinyClassifier().to(torch.bfloat16), nn.CrossEntropyLoss(), verbose=False)
+    ema = task.setup_ema()
+    ema.load_sr_state_dict({'cuda:0': torch.get_rng_state()})
+    generator = ema._sr_generator(torch.device('cpu'))
+    expected = torch.Generator(device='cpu').manual_seed(ema.stochastic_rounding_seed)
+    assert torch.equal(generator.get_state(), expected.get_state())

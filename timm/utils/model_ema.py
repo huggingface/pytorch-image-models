@@ -203,6 +203,8 @@ class ModelEmaV3(nn.Module):
 
     Stochastic rounding uses a private RNG seeded with stochastic_rounding_seed, the global RNG is untouched
     and all ranks in distributed training round identically (keeping EMA weights in sync) given the same seed.
+    Training checkpoints can preserve this RNG state for continuation with the same backend and configuration;
+    this alone does not restore other sources of training randomness.
 
     This class is sensitive where it is initialized in the sequence of model init,
     GPU assignment and distributed training wrappers.
@@ -247,14 +249,32 @@ class ModelEmaV3(nn.Module):
         # private RNGs for stochastic rounding, leaves global RNG untouched and keeps ranks in sync. Created lazily
         # per device so the EMA can be built on meta / cpu and moved (to, to_empty) before the first update.
         self._sr_generators: Dict[torch.device, torch.Generator] = {}
+        self._sr_pending_states: Dict[str, torch.Tensor] = {}
 
     def _sr_generator(self, device: torch.device) -> torch.Generator:
         generator = self._sr_generators.get(device)
         if generator is None:
             generator = torch.Generator(device=device)
             generator.manual_seed(self.stochastic_rounding_seed)
+            state = self._sr_pending_states.pop(str(device), None)
+            if state is None:
+                matches = [k for k in self._sr_pending_states if torch.device(k).type == device.type]
+                current = {v.device for v in self.module.state_dict().values() if v.dtype == torch.bfloat16}
+                if len(matches) == 1 and len(current) == 1:
+                    state = self._sr_pending_states.pop(matches[0])
+            if state is not None:
+                generator.set_state(state)
             self._sr_generators[device] = generator
         return generator
+
+    def sr_state_dict(self) -> Dict[str, torch.Tensor]:
+        """Return private stochastic-rounding RNG states for training checkpoints."""
+        return {**self._sr_pending_states, **{str(k): v.get_state() for k, v in self._sr_generators.items()}}
+
+    def load_sr_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
+        """Restore RNG states lazily on matching backends."""
+        self._sr_generators.clear()
+        self._sr_pending_states = dict(state)
 
     def get_decay(self, step: Optional[int] = None) -> float:
         """
