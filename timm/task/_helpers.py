@@ -103,4 +103,7 @@ def load_task_ema_checkpoint(task, checkpoint_path, weights_only=True):
         checkpoint.get(task_state_key) if isinstance(checkpoint, dict) and task_state_key else None,
         ema=True,
     )
+    ema = task.get_trainable_module(ema=True)
+    if hasattr(ema, 'load_sr_state_dict'):
+        ema.load_sr_state_dict(checkpoint.get('ema_sr_generator_states', {}) if isinstance(checkpoint, dict) else {})
     _logger.info("Loaded {} from checkpoint '{}'".format(state_dict_key or 'checkpoint', checkpoint_path))
